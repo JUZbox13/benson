@@ -29,3 +29,7 @@ Vendor/
 Sources/COnnxShim/
 Sources/Jarvis/LipSync/
 Resources/Darian/
+.local/
+.dotnet/
+.nuget/
+Library/
