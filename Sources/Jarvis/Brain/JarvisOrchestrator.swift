@@ -413,6 +413,9 @@ public final class JarvisOrchestrator {
         liveScrollChain = Task { @MainActor in
             await prev?.value
             guard !Task.isCancelled else { return }
+            if !state.drawings.isEmpty {
+                state.clearEphemeralDrawings()
+            }
             await Task.detached(priority: .high) {
                 InputInjector.shared.scrollSmooth(totalPixelsY: pixels, steps: ticks)
             }.value
@@ -1826,8 +1829,9 @@ public final class JarvisOrchestrator {
                 continue
             }
 
-            // Render clamped Skydive-style on-screen drawings immediately
+            // Render clamped Skydive-style on-screen drawings immediately (replacing stale previous annotations)
             if let planAnns = plan.annotate, !planAnns.isEmpty {
+                state.clearEphemeralDrawings()
                 let mapped = mapDrawings(planAnns, frame: lastFrame)
                 state.addDrawings(mapped, defaultFadeSeconds: 8.0)
             }
@@ -3417,6 +3421,9 @@ public final class JarvisOrchestrator {
             let dy = Int32(a.dy ?? -6)
             let dx = Int32(a.dx ?? 0)
             let bgMode = state.backgroundModeEnabled
+            if !state.drawings.isEmpty {
+                state.clearEphemeralDrawings()
+            }
             if let pt, bgMode {
                 state.moveAgentCursor(to: pt, clicked: false, autoHideAfter: 0.7)
             }

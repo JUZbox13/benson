@@ -704,25 +704,32 @@ private struct AnimatedDrawingItemView: View {
         Group {
             switch item.kind {
             case .circle, .ripple:
-                let w = max(32, item.width)
-                let h = max(32, item.height)
+                let w = min(max(32, item.width), cgScreenFrame.width - 24)
+                let h = min(max(32, item.height), cgScreenFrame.height - 48)
+                let cx = min(max(sx, w / 2 + 12), max(w / 2 + 12, cgScreenFrame.width - w / 2 - 12))
+                let cy = min(max(sy, h / 2 + 28), max(h / 2 + 28, cgScreenFrame.height - h / 2 - 12))
+                let chipX = min(max(cx, 110), max(110, cgScreenFrame.width - 110))
                 HandDrawnCircleShape(seed: seed)
                     .trim(from: 0, to: drawProgress)
                     .stroke(strokeColor, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
                     .frame(width: w, height: h)
                     .shadow(color: Color.black.opacity(0.28), radius: 2, y: 1)
-                    .position(x: sx, y: sy)
+                    .position(x: cx, y: cy)
                     .overlay {
                         if let label = item.label, !label.isEmpty {
                             skydiveCalloutChip(label, accent: strokeColor)
                                 .opacity(labelOpacity)
-                                .position(x: sx, y: max(30, sy - h / 2 - 22))
+                                .position(x: chipX, y: max(30, cy - h / 2 - 22))
                         }
                     }
 
             case .box:
-                let w = max(28, item.width)
-                let h = max(22, item.height)
+                let w = min(max(28, item.width), cgScreenFrame.width - 24)
+                let h = min(max(22, item.height), cgScreenFrame.height - 48)
+                // Treat (x, y) consistently as CENTER (matching click, circle, and guide_steps) and keep inside screen bounds
+                let cx = min(max(sx, w / 2 + 12), max(w / 2 + 12, cgScreenFrame.width - w / 2 - 12))
+                let cy = min(max(sy, h / 2 + 28), max(h / 2 + 28, cgScreenFrame.height - h / 2 - 12))
+                let chipX = min(max(cx, 110), max(110, cgScreenFrame.width - 110))
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(strokeColor.opacity(0.06 * Double(drawProgress)))
@@ -733,23 +740,26 @@ private struct AnimatedDrawingItemView: View {
                         .frame(width: w, height: h)
                         .shadow(color: Color.black.opacity(0.28), radius: 2, y: 1)
                 }
-                .position(x: sx + w / 2, y: sy + h / 2)
+                .position(x: cx, y: cy)
                 .overlay {
                     if let label = item.label, !label.isEmpty {
                         skydiveCalloutChip(label, accent: strokeColor)
                             .opacity(labelOpacity)
-                            .position(x: sx + w / 2, y: max(30, sy - 20))
+                            .position(x: chipX, y: max(30, cy - h / 2 - 20))
                     }
                 }
 
             case .highlight:
-                let w = max(36, item.width)
-                let h = max(20, item.height)
+                let w = min(max(36, item.width), cgScreenFrame.width - 24)
+                let h = min(max(20, item.height), cgScreenFrame.height - 48)
+                let cx = min(max(sx, w / 2 + 12), max(w / 2 + 12, cgScreenFrame.width - w / 2 - 12))
+                let cy = min(max(sy, h / 2 + 28), max(h / 2 + 28, cgScreenFrame.height - h / 2 - 12))
+                let leftX = cx - w / 2
                 Capsule()
                     .fill(strokeColor.opacity(0.26))
                     .overlay(Capsule().strokeBorder(strokeColor.opacity(0.48), lineWidth: 1.0))
                     .frame(width: max(8, w * drawProgress), height: h)
-                    .position(x: sx + (w * drawProgress) / 2, y: sy + h / 2)
+                    .position(x: leftX + (w * drawProgress) / 2, y: cy)
 
             case .arrow:
                 let ex = (item.endX ?? (item.x + 70)) - cgScreenFrame.minX

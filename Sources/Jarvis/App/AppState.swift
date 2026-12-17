@@ -890,6 +890,12 @@ public final class AppState: ObservableObject {
         drawings.removeAll()
     }
 
+    public func clearEphemeralDrawings() {
+        drawingFadeTask?.cancel()
+        drawingFadeTask = nil
+        drawings.removeAll { !$0.persist }
+    }
+
     public func moveAgentCursor(to point: CGPoint, clicked: Bool = false, autoHideAfter seconds: Double = 0.55) {
         agentCursorPoint = point
         if clicked {

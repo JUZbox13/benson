@@ -987,7 +987,7 @@ public enum JarvisPrompts {
             "escalate_deep": ["type": "boolean", "description": "True to hand off to deeper reasoning model (Sonnet 5.5 / Sol)."],
             "annotate": [
                 "type": "array",
-                "description": "Direct on-screen drawings (circles, boxes, arrows, lines, highlights, labels).",
+                "description": "Direct on-screen drawings (circles, boxes, arrows, lines, highlights, labels) in the attached screenshot's exact pixel coordinates. For circle/box/highlight/label, (x, y) is ALWAYS the CENTER point; for arrow/line, (x, y) is start and (end_x, end_y) is end.",
                 "items": [
                     "type": "object",
                     "properties": [
