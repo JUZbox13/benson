@@ -39,7 +39,7 @@ public final class StatusPillController {
     private var spaceObserver: NSObjectProtocol?
     private var hideDebounceTask: Task<Void, Never>?
     private var isTemporarilyDodged: Bool = false
-    private let panelWidth: CGFloat = 340
+    private let panelWidth: CGFloat = 368
 
     private init() {}
 
@@ -142,7 +142,7 @@ public final class StatusPillController {
 
     private func desiredPanelHeight(for appState: AppState) -> CGFloat {
         if appState.pendingConfirmation != nil {
-            return 225
+            return 248
         }
         if appState.backgroundPiPThumbnail != nil {
             return 250
@@ -643,82 +643,151 @@ private struct SkydiveStatusWidgetView: View {
     }
 
     private func confirmPill(_ pending: PendingConfirmation) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(pending.summary)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(Color.white)
-                .lineLimit(2)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(Color(red: 1.0, green: 0.74, blue: 0.30).opacity(0.16))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.36))
+                }
+                .padding(.top, 1)
 
-            if !pending.reason.isEmpty {
-                Text(pending.reason)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color(red: 1.0, green: 0.74, blue: 0.34))
-                    .lineLimit(2)
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text(pending.summary)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if !pending.reason.isEmpty {
+                        Text(pending.reason)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(Color.white.opacity(0.68))
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 0)
             }
 
             if !pending.commandPreview.isEmpty {
                 Text(pending.commandPreview)
-                    .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.82))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.86))
                     .lineLimit(2)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.white.opacity(0.06))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.7)
+                            )
+                    )
             }
 
+            Rectangle()
+                .fill(Color.white.opacity(0.09))
+                .frame(height: 0.7)
+
             HStack(spacing: 6) {
-                Button {
-                    SafetyGate.shared.resolveConfirmation(approved: true)
-                } label: {
-                    Text("Confirm")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 4.5)
-                        .background(Color(red: 0.14, green: 0.70, blue: 0.38), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    SafetyGate.shared.resolveConfirmation(approved: true, allowSession: true)
-                } label: {
-                    Text("Allow this session")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.50, green: 0.80, blue: 1.0))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(Color(red: 0.39, green: 0.70, blue: 1.0).opacity(0.18), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
                 Button {
                     SafetyGate.shared.resolveConfirmation(approved: false)
                 } label: {
                     Text("Cancel")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.85))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4.5)
-                        .background(Color.white.opacity(0.14), in: Capsule())
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.78))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background(Color.white.opacity(0.09), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    SafetyGate.shared.resolveConfirmation(approved: true, allowSession: true)
+                } label: {
+                    Text("This session")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.90))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.08))
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Allow this action for the rest of the session")
+
+                Button {
+                    SafetyGate.shared.resolveConfirmation(approved: true)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("Confirm")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Color(red: 0.06, green: 0.07, blue: 0.09))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 5.5)
+                    .background(Color.white, in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.top, 2)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(maxWidth: 324)
-        .background {
-            ZStack {
-                DarkGlassPillBackdrop(cornerRadius: 18, isActive: visibility.isVisible)
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color.black.opacity(0.90))
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(Color(red: 1.0, green: 0.70, blue: 0.25).opacity(0.55), lineWidth: 1.0)
+
+            if appState.requireVoiceConfirmation {
+                Text("Or say \"confirm\" or \"cancel\"")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.42))
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.top, -5)
             }
         }
-        .shadow(color: Color.black.opacity(0.32), radius: 16, y: 6)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(width: 344)
+        .background {
+            ZStack {
+                DarkGlassPillBackdrop(cornerRadius: 20, isActive: visibility.isVisible)
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.09, green: 0.10, blue: 0.13).opacity(0.94),
+                                Color(red: 0.05, green: 0.06, blue: 0.08).opacity(0.96)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.22),
+                                Color.white.opacity(0.08)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.8
+                    )
+            }
+        }
+        .shadow(color: Color.black.opacity(0.44), radius: 24, y: 10)
     }
 }
 

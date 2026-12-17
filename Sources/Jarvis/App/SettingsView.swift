@@ -698,9 +698,9 @@ public struct SettingsView: View {
 
                 Divider()
 
-                // Optional Fast Triage & Icon Grounding Models
+                // Optional Speed & Accuracy Helpers
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Optional Fast Decision Models")
+                    Text("Optional Speed & Accuracy Helpers")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
 
@@ -727,8 +727,8 @@ public struct SettingsView: View {
                             }
                         )
                         let geminiNote = appState.hasGeminiDecisionKey
-                            ? "Active · ~140ms audio-tonality chatter filter, AX picker & injection shield" + (appState.geminiDecisionCallsCount > 0 ? " (\(appState.geminiDecisionCallsCount) calls)" : "")
-                            : "Optional · Google AI Studio key for chatter filter, AX picker & injection guard"
+                            ? "Active · ~140 ms side-talk filter, faster button picking & injection guard" + (appState.geminiDecisionCallsCount > 0 ? " (\(appState.geminiDecisionCallsCount) calls)" : "")
+                            : "Optional · filters background chatter, picks buttons faster & checks for prompt injection"
                         Text(geminiNote)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -757,29 +757,43 @@ public struct SettingsView: View {
                             }
                         )
                         let jevNote = appState.hasJevKey
-                            ? "Active · ~90ms visual icon box grounding, chatter filter & injection shield" + (appState.jevCallsCount > 0 ? " (\(appState.jevCallsCount) calls)" : "")
-                            : "Optional · TypeSafe Jev key for visual icon box grounding, chatter filter & injection guard"
+                            ? "Active · ~90 ms icon finder, side-talk filter & injection guard" + (appState.jevCallsCount > 0 ? " (\(appState.jevCallsCount) calls)" : "")
+                            : "Optional · finds unlabeled icons faster, filters side-talk & checks for prompt injection"
                         Text(jevNote)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                Toggle("Auto 1-turn effort bump on repetition recovery", isOn: $appState.autoEffortBump)
+                Toggle(isOn: $appState.autoEffortBump) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Auto-Boost Effort When Stuck")
+                        Text("Temporarily bumps reasoning to Medium if a step stalls")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
 
                 Divider()
 
                 // Audio, VAD & Push-to-Talk
-                Toggle("Subtle Chimes", isOn: $appState.enableChimes)
+                Toggle("Subtle Sound Chimes", isOn: $appState.enableChimes)
 
                 if appState.voiceReplyChoice != .off {
-                    Toggle("Voice Barge-In (AEC — interrupt mid-sentence)", isOn: $appState.enableTTSBargeIn)
+                    Toggle(isOn: $appState.enableTTSBargeIn) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Interrupt While Speaking")
+                            Text("Cut off Benson mid-reply by speaking (echo cancellation)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
                 HStack(spacing: 8) {
                     Toggle(isOn: $appState.useSileroVAD) {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("CoreML Silero VAD")
+                            Text("Smart Speech Detection (Recommended)")
                             Text(sileroVADSubtitle)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -841,16 +855,39 @@ public struct SettingsView: View {
                     value: $appState.screenshotHistoryTurns,
                     in: 1...10
                 )
-                Toggle("Allow Shell & AppleScript Fast Hands", isOn: $appState.enableShellAndAppleScript)
-                HStack {
-                    Toggle("Chrome/Brave/Arc CDP Bridge (Opt-In)", isOn: $appState.enableBrowserCDP)
-                    Spacer()
-                    TextField("9222", value: $appState.cdpPort, format: .number)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 64)
-                        .focused($focusedField, equals: .cdpPort)
+                Toggle(isOn: $appState.enableShellAndAppleScript) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Instant App & Tab Shortcuts")
+                        Text("Switches and reuses browser tabs fast (terminal commands still ask first)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                Toggle("Verbal \"Confirm\" on Destructive Actions", isOn: $appState.requireVoiceConfirmation)
+                HStack(alignment: .center, spacing: 8) {
+                    Toggle(isOn: $appState.enableBrowserCDP) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Background Browser Control (CDP)")
+                            Text("Optional · lets Brave, Chrome or Arc run in background tabs (needs debug port)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if appState.enableBrowserCDP {
+                        TextField("9222", value: $appState.cdpPort, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 60)
+                            .focused($focusedField, equals: .cdpPort)
+                            .help("Local debugging port (default 9222)")
+                    }
+                }
+                Toggle(isOn: $appState.requireVoiceConfirmation) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Confirm Before Risky Actions")
+                        Text("Asks you to click Confirm (or say \"confirm\") before deleting, sending, or running commands")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
 
                 // C17a: Stealth on Screen Share
                 Toggle(isOn: $appState.stealthOnScreenShare) {
@@ -888,8 +925,8 @@ public struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle(isOn: $appState.enableSystemAudioEar) {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("On-Device System Audio Ear (Opt-In)")
-                            Text("RAM-only Mac audio buffer (purged on sleep; transcribed ONLY when asked)")
+                            Text("Remember Recent Mac Audio")
+                            Text("Optional · private RAM-only buffer (cleared on sleep; only transcribed when asked)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -1026,15 +1063,15 @@ public struct SettingsView: View {
 
     private var sileroVADSubtitle: String {
         if !appState.useSileroVAD {
-            return "Off · using local capped RMS speech detector"
+            return "Off · using basic local volume detection"
         }
         if appState.isSileroVADLoaded {
-            return "Active on Apple Neural Engine (rejects clicks & room noise)"
+            return "Silero VAD active · ignores keyboard clicks & background noise"
         }
         if appState.isSileroVADInstalled {
-            return "Cached locally · warms automatically on listen"
+            return "Silero VAD installed · activates automatically when listening"
         }
-        return "Not cached yet · using local RMS VAD fallback"
+        return "Silero VAD not downloaded yet · using basic fallback"
     }
 
     private func presetChip(_ title: String, url: String, model: String) -> some View {
