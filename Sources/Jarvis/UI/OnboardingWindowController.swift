@@ -670,7 +670,7 @@ private struct OnboardingRootView: View {
                 primaryTitle: hasKeyOrLocalReady ? "Continue" : "Skip for now",
                 primaryHighlighted: hasKeyOrLocalReady,
                 primaryDisabled: false,
-                primaryAction: commitProviderAndContinue
+                primaryAction: { commitProviderAndContinue() }
             )
         }
     }
@@ -734,21 +734,21 @@ private struct OnboardingRootView: View {
                     title: "Microphone",
                     detail: "Listen for your wake word and voice commands locally",
                     granted: appState.permissions.microphone,
-                    onAllow: requestMicPermission
+                    onAllow: { requestMicPermission() }
                 )
                 permissionRow(
                     icon: "hand.point.up.left.fill",
                     title: "Accessibility",
                     detail: "Click, type, scroll, and read UI labels for you",
                     granted: appState.permissions.accessibility,
-                    onAllow: requestAccessibilityPermission
+                    onAllow: { requestAccessibilityPermission() }
                 )
                 permissionRow(
                     icon: "macwindow",
                     title: "Screen Recording",
                     detail: "View your screen only when a task needs it",
                     granted: appState.permissions.screenRecording,
-                    onAllow: requestScreenPermission
+                    onAllow: { requestScreenPermission() }
                 )
             }
             .padding(.top, 24)
@@ -930,7 +930,7 @@ private struct OnboardingRootView: View {
                     Spacer()
                     Toggle("", isOn: Binding(
                         get: { launchAtLogin },
-                        set: toggleLaunchAtLogin
+                        set: { enabled in toggleLaunchAtLogin(enabled) }
                     ))
                     .toggleStyle(.switch)
                     .labelsHidden()

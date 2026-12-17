@@ -924,9 +924,10 @@ public struct SettingsView: View {
         isExpanded: Binding<Bool>,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        DisclosureGroup(title, isExpanded: isExpanded) {
+        let inner = content()
+        return DisclosureGroup(title, isExpanded: isExpanded) {
             VStack(alignment: .leading, spacing: 10) {
-                content()
+                inner
             }
             .padding(.top, 8)
             .font(.subheadline)
