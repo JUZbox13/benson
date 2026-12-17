@@ -32,6 +32,12 @@ https://github.com/user-attachments/assets/a097c641-787c-4eeb-92fe-eb5b4cdb278a
 
 Requires Apple Silicon Mac running macOS 14+ and Xcode / Swift 6.2. Prebuilt Apple Silicon release zips (unsigned/ad-hoc signed, with `SHA256SUMS.txt`) are also attached on [GitHub Releases](https://github.com/kenveroworks/benson/releases).
 
+> **Opening the prebuilt zip:** Because CI builds aren't Apple-notarized yet, macOS may say it can't verify `Benson.app`. Move it to `/Applications` and either click **Open Anyway** in **System Settings -> Privacy & Security**, or run:
+> ```zsh
+> xattr -dr com.apple.quarantine /Applications/Benson.app
+> ```
+> Building from source below avoids this prompt completely.
+
 ```zsh
 git clone https://github.com/kenveroworks/benson.git
 cd benson
