@@ -578,6 +578,10 @@ public final class AppState: ObservableObject {
     @Published public var useDeepEscalation: Bool {
         didSet { UserDefaults.standard.set(useDeepEscalation, forKey: "jarvis.useDeepEscalation") }
     }
+    /// Tracks whether the user has finished the first-run setup / voice-pack window.
+    @Published public var hasCompletedOnboarding: Bool {
+        didSet { UserDefaults.standard.set(hasCompletedOnboarding, forKey: "jarvis.hasCompletedOnboarding") }
+    }
     /// Opt-in speculative buffered LLM stream overlapped with open-mic triage (default OFF).
     @Published public var useSpeculativeTriageOverlap: Bool {
         didSet { UserDefaults.standard.set(useSpeculativeTriageOverlap, forKey: "jarvis.useSpeculativeTriageOverlap") }
@@ -700,6 +704,7 @@ public final class AppState: ObservableObject {
         self.requireVoiceConfirmation = defaults.object(forKey: "jarvis.confirmDestructive") as? Bool ?? true
         self.useSileroVAD = defaults.object(forKey: "jarvis.useSileroVAD") as? Bool ?? true
         self.useSmartTurn = defaults.object(forKey: "jarvis.useSmartTurn") as? Bool ?? false
+        self.hasCompletedOnboarding = defaults.object(forKey: "jarvis.hasCompletedOnboarding") as? Bool ?? false
         self.useDeepEscalation = defaults.object(forKey: "jarvis.useDeepEscalation") as? Bool ?? false
         self.useSpeculativeTriageOverlap = defaults.object(forKey: "jarvis.useSpeculativeTriageOverlap") as? Bool ?? false
         self.useOpenAIFastMode = defaults.object(forKey: "jarvis.useOpenAIFastMode") as? Bool ?? false

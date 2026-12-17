@@ -114,7 +114,6 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             state.permissions.screenRecording = ScreenVisionEngine.shared.hasScreenRecordingPermission()
             state.refreshMemoryUsage()
 
-            // First-run polish: open the menu-bar popover automatically only if setup/permissions still need attention.
             let needsSetup = Self.needsSetup(
                 providerChoice: state.providerChoice,
                 hasAnthropicKey: state.hasAnthropicKey,
@@ -125,9 +124,26 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 hasAccessibility: state.permissions.accessibility,
                 hasScreenRecording: state.permissions.screenRecording
             )
-            if needsSetup {
+            let needsVoicePack = OnboardingWindowController.needsVoicePack(
+                sttMode: state.sttMode,
+                isParakeetInstalled: state.isParakeetInstalled,
+                isSileroVADInstalled: state.isSileroVADInstalled
+            )
+            if let startStep = OnboardingWindowController.autoPresentStep(
+                hasCompletedOnboarding: state.hasCompletedOnboarding,
+                needsSetup: needsSetup,
+                needsVoicePack: needsVoicePack
+            ) {
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                self.showPopover()
+                OnboardingWindowController.shared.show(startStep: startStep)
+            } else {
+                if !state.hasCompletedOnboarding && !needsSetup && !needsVoicePack {
+                    state.hasCompletedOnboarding = true
+                }
+                if needsSetup {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    self.showPopover()
+                }
             }
         }
 
@@ -408,6 +424,10 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 let prior = self?.appBeforePopover
                 self?.closePopover()
                 NotchCommandBarController.shared.show(preferredPreviousApp: prior)
+            },
+            onRerunSetup: { [weak self] in
+                self?.closePopover()
+                OnboardingWindowController.shared.show(startStep: 0)
             },
             onQuit: { [weak self] in
                 self?.quitApp()

@@ -190,4 +190,17 @@ final class Tier2Tests: XCTestCase {
             "com.kenveroworks.benson.settingsPopoverClosed"
         )
     }
+
+    func testOnboardingVoicePackAndAutoPresentRules() {
+        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: false, isSileroVADInstalled: true))
+        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: true, isSileroVADInstalled: false))
+        XCTAssertFalse(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: true, isSileroVADInstalled: true))
+        XCTAssertFalse(OnboardingWindowController.needsVoicePack(sttMode: .groq, isParakeetInstalled: false, isSileroVADInstalled: true))
+        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .openAI, isParakeetInstalled: false, isSileroVADInstalled: false))
+
+        XCTAssertEqual(OnboardingWindowController.autoPresentStep(hasCompletedOnboarding: false, needsSetup: true, needsVoicePack: true), 0)
+        XCTAssertEqual(OnboardingWindowController.autoPresentStep(hasCompletedOnboarding: false, needsSetup: false, needsVoicePack: true), 3)
+        XCTAssertNil(OnboardingWindowController.autoPresentStep(hasCompletedOnboarding: false, needsSetup: false, needsVoicePack: false))
+        XCTAssertNil(OnboardingWindowController.autoPresentStep(hasCompletedOnboarding: true, needsSetup: true, needsVoicePack: true))
+    }
 }
