@@ -27,15 +27,21 @@ public enum KeychainStore {
         case custom = "custom_api_key"
         case jev = "jev_api_key"
         case geminiDecision = "gemini_decision_api_key"
+        case groq = "groq_api_key"
     }
 
     @discardableResult
     public static func save(_ value: String, for account: Account) -> Bool {
+        saveWithStatus(value, for: account) == errSecSuccess
+    }
+
+    @discardableResult
+    public static func saveWithStatus(_ value: String, for account: Account) -> OSStatus {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            return delete(account)
+            return deleteWithStatus(account)
         }
-        guard let data = trimmed.data(using: .utf8) else { return false }
+        guard let data = trimmed.data(using: .utf8) else { return errSecParam }
 
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -50,7 +56,10 @@ public enum KeychainStore {
         let updateStatus = SecItemUpdate(baseQuery as CFDictionary, updateAttributes as CFDictionary)
         if updateStatus == errSecSuccess {
             cache.set(account, value: trimmed)
-            return true
+            return errSecSuccess
+        }
+        guard updateStatus == errSecItemNotFound else {
+            return updateStatus
         }
 
         var addQuery = baseQuery
@@ -59,9 +68,29 @@ public enum KeychainStore {
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
         if addStatus == errSecSuccess {
             cache.set(account, value: trimmed)
-            return true
         }
-        return false
+        return addStatus
+    }
+
+    public static func describeError(_ status: OSStatus) -> String {
+        switch status {
+        case errSecAuthFailed:
+            return "Keychain denied access (click Always Allow or rebuild with Benson Local Dev cert)"
+        case errSecUserCanceled:
+            return "Keychain prompt canceled"
+        case errSecDuplicateItem:
+            return "Duplicate Keychain entry"
+        case errSecInteractionNotAllowed:
+            return "Keychain is locked or unavailable"
+        default:
+            if let cfMessage = SecCopyErrorMessageString(status, nil) {
+                let message = cfMessage as String
+                if !message.isEmpty {
+                    return message
+                }
+            }
+            return "Keychain error (OSStatus \(status))"
+        }
     }
 
     /// Check whether a key is stored in Keychain WITHOUT decrypting or loading the secret into memory.
@@ -89,6 +118,7 @@ public enum KeychainStore {
             return cached
         }
         var loaded: String? = nil
+        var allNotFound = true
         for svc in [service, legacyService] {
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
@@ -105,15 +135,23 @@ public enum KeychainStore {
                !str.isEmpty {
                 loaded = str
                 break
+            } else if status != errSecItemNotFound {
+                allNotFound = false
             }
         }
-        cache.set(account, value: loaded)
+        if loaded != nil || allNotFound {
+            cache.set(account, value: loaded)
+        }
         return loaded
     }
 
     @discardableResult
     public static func delete(_ account: Account) -> Bool {
-        var allOK = true
+        deleteWithStatus(account) == errSecSuccess
+    }
+
+    private static func deleteWithStatus(_ account: Account) -> OSStatus {
+        var firstError: OSStatus = errSecSuccess
         for svc in [service, legacyService] {
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
@@ -121,13 +159,13 @@ public enum KeychainStore {
                 kSecAttrAccount as String: account.rawValue
             ]
             let status = SecItemDelete(query as CFDictionary)
-            if status != errSecSuccess && status != errSecItemNotFound {
-                allOK = false
+            if status != errSecSuccess && status != errSecItemNotFound && firstError == errSecSuccess {
+                firstError = status
             }
         }
-        if allOK {
+        if firstError == errSecSuccess {
             cache.set(account, value: nil)
         }
-        return allOK
+        return firstError
     }
 }

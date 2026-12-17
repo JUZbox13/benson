@@ -32,6 +32,8 @@ public enum PrivacyRedactor {
             #"npm_[A-Za-z0-9]{20,}"#,                                                // npm tokens
             #"pypi-[A-Za-z0-9_\-]{20,}"#,                                            // PyPI tokens
             #"AIza[0-9A-Za-z\-_]{25,}"#,                                             // Google API keys
+            #"vck_[A-Za-z0-9_\-]{20,}"#,                                             // Vercel AI Gateway keys
+            #"AWS_SECRET_ACCESS_KEY\s*[:=]\s*['"]?[A-Za-z0-9/+=]{32,}['"]?"#,        // AWS Secret Access Key assignments
             #"(?:AKIA|ASIA)[0-9A-Z]{16}"#,                                           // AWS Access / STS Key IDs
             #"xox[baprs]-[0-9A-Za-z\-]{12,}"#,                                       // Slack tokens
             #"gsk_[A-Za-z0-9]{20,}"#,                                                // Groq keys
@@ -132,10 +134,11 @@ public enum PrivacyRedactor {
                         if matchesASCII(bytes, at: i, "npm_") { mayHavePattern = true }
                     case 0x70: // 'p' -> pypi-
                         if matchesASCII(bytes, at: i, "pypi-") { mayHavePattern = true }
-                    case 0x41: // 'A' -> AIza, AKIA, ASIA
+                    case 0x41: // 'A' -> AIza, AKIA, ASIA, AWS_SECRET_ACCESS_KEY
                         if matchesASCII(bytes, at: i, "AIza")
                             || matchesASCII(bytes, at: i, "AKIA")
-                            || matchesASCII(bytes, at: i, "ASIA") {
+                            || matchesASCII(bytes, at: i, "ASIA")
+                            || matchesASCII(bytes, at: i, "AWS_SECRET_ACCESS_KEY") {
                             mayHavePattern = true
                         }
                     case 0x78: // 'x' -> xox[baprs]-, xai-
@@ -153,6 +156,8 @@ public enum PrivacyRedactor {
                         } else if matchesASCII(bytes, at: i, "Basic") && i + 5 < len && isASCIIWhitespace(bytes[i + 5]) {
                             mayHavePattern = true
                         }
+                    case 0x76: // 'v' -> vck_
+                        if matchesASCII(bytes, at: i, "vck_") { mayHavePattern = true }
                     case 0x65: // 'e' -> eyJ
                         if matchesASCII(bytes, at: i, "eyJ") { mayHavePattern = true }
                     default:
@@ -375,13 +380,27 @@ public enum PrivacyRedactor {
         let req = VNRecognizeTextRequest { request, _ in
             guard let results = request.results as? [VNRecognizedTextObservation] else { return }
             observations = results
-            for obs in results {
-                guard let candidate = obs.topCandidates(1).first else { continue }
-                if containsSecret(candidate.string) {
-                    let bb = obs.boundingBox
-                    let padX: CGFloat = 6
-                    let padY: CGFloat = 4
-                    let isPEMHeader = candidate.string.uppercased().contains("BEGIN") && candidate.string.uppercased().contains("PRIVATE KEY")
+            let padX: CGFloat = 6
+            let padY: CGFloat = 4
+            func lineRect(for bb: CGRect) -> CGRect {
+                CGRect(
+                    x: max(0, bb.origin.x * imgW - padX),
+                    y: max(0, bb.origin.y * imgH - padY),
+                    width: min(imgW, bb.width * imgW + padX * 2),
+                    height: min(imgH, bb.height * imgH + padY * 2)
+                )
+            }
+            let lines: [(obs: VNRecognizedTextObservation, text: String)] = results.compactMap { obs in
+                guard let str = obs.topCandidates(1).first?.string else { return nil }
+                return (obs, str)
+            }
+            var maskedIndices: Set<Int> = []
+            for (idx, line) in lines.enumerated() {
+                let bb = line.obs.boundingBox
+                let upper = line.text.uppercased()
+                let isPEMFooter = upper.contains("-----END") && upper.contains("PRIVATE KEY-----")
+                if containsSecret(line.text) {
+                    let isPEMHeader = upper.contains("BEGIN") && upper.contains("PRIVATE KEY")
                     if isPEMHeader {
                         let dropHeight = min(bb.origin.y * imgH, max(160, bb.height * imgH * 14))
                         let rect = CGRect(
@@ -392,13 +411,48 @@ public enum PrivacyRedactor {
                         )
                         boxesToMask.append(rect)
                     } else {
-                        let rect = CGRect(
-                            x: max(0, bb.origin.x * imgW - padX),
-                            y: max(0, bb.origin.y * imgH - padY),
-                            width: min(imgW, bb.width * imgW + padX * 2),
-                            height: min(imgH, bb.height * imgH + padY * 2)
-                        )
-                        boxesToMask.append(rect)
+                        boxesToMask.append(lineRect(for: bb))
+                    }
+                    maskedIndices.insert(idx)
+                } else if isPEMFooter {
+                    let topEdge = bb.maxY * imgH
+                    let riseHeight = min(max(0, imgH - topEdge), max(160, bb.height * imgH * 14))
+                    let rectY = max(0, bb.origin.y * imgH - padY)
+                    let rect = CGRect(
+                        x: max(0, bb.origin.x * imgW - padX),
+                        y: rectY,
+                        width: min(imgW, max(bb.width * imgW * 1.4, 380) + padX * 2),
+                        height: min(max(0, imgH - rectY), riseHeight + bb.height * imgH + padY * 2)
+                    )
+                    boxesToMask.append(rect)
+                    maskedIndices.insert(idx)
+                }
+            }
+            // Scan adjacent vertically-consecutive lines (top-to-bottom in Vision bottom-left coords)
+            // so soft-wrapped API keys/JWTs get both lines masked.
+            let sortedIndices = lines.indices.sorted { a, b in
+                let ba = lines[a].obs.boundingBox
+                let bb = lines[b].obs.boundingBox
+                if abs(ba.midY - bb.midY) > 0.002 { return ba.midY > bb.midY }
+                return ba.minX < bb.minX
+            }
+            if sortedIndices.count >= 2 {
+                for pos in 0..<(sortedIndices.count - 1) {
+                    let i = sortedIndices[pos]
+                    let j = sortedIndices[pos + 1]
+                    if maskedIndices.contains(i) && maskedIndices.contains(j) { continue }
+                    let bi = lines[i].obs.boundingBox
+                    let bj = lines[j].obs.boundingBox
+                    let avgH = max(0.004, (bi.height + bj.height) * 0.5)
+                    let verticalGap = bi.midY - bj.midY
+                    guard verticalGap >= 0, verticalGap <= avgH * 2.2 else { continue }
+                    if containsSecret(lines[i].text + lines[j].text) {
+                        if maskedIndices.insert(i).inserted {
+                            boxesToMask.append(lineRect(for: bi))
+                        }
+                        if maskedIndices.insert(j).inserted {
+                            boxesToMask.append(lineRect(for: bj))
+                        }
                     }
                 }
             }

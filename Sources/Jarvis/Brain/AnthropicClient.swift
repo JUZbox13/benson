@@ -110,7 +110,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
+        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
 
         let (status, chunkStream) = try await LLMNetworking.streamData(for: req)
         guard (200..<300).contains(status) else {
@@ -253,7 +253,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         req.setValue(payload.apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
+        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
 
         let (data, response) = try await session.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -262,7 +262,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
 
     public func buildRequestBody(_ payload: LLMRequestPayload, effortOverride: String? = nil) -> [String: Any] {
         let normalized = Self.normalizeAlternatingMessages(payload.messages)
-        let cacheIdx = normalized.count >= 2 ? normalized.count - 2 : -1
+        let cacheIdx = normalized.isEmpty ? -1 : normalized.count - 1
 
         var apiMessages: [[String: Any]] = []
         apiMessages.reserveCapacity(normalized.count)
@@ -307,7 +307,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                 [
                     "type": "text",
                     "text": payload.systemPrompt,
-                    "cache_control": ["type": "ephemeral"]
+                    "cache_control": ["type": "ephemeral", "ttl": "1h"]
                 ]
             ],
             "tools": [

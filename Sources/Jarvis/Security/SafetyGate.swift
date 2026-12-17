@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 
 public struct SafetyRisk: Sendable, Equatable {
@@ -10,19 +11,28 @@ public struct SafetyRisk: Sendable, Equatable {
     public let hardBlocked: Bool
     /// Optional global macOS top-left bounding box highlighted on-screen by C11a Visual Pre-Flight Spotlight.
     public let targetRect: CGRect?
+    /// False for web-tainted or high-privilege/code-execution risks (`shell`, `applescript`, `cdp_eval`, Terminal input)
+    /// so "This session" cannot silently approve future distinct payloads.
+    public let allowSessionRemember: Bool
+    /// Full untruncated payload string hashed into `sessionAllowKey` when `preview` is truncated (defaults to `preview`).
+    public let fullPayload: String?
 
     public init(
         reason: String,
         summary: String,
         preview: String,
         hardBlocked: Bool = false,
-        targetRect: CGRect? = nil
+        targetRect: CGRect? = nil,
+        allowSessionRemember: Bool = true,
+        fullPayload: String? = nil
     ) {
         self.reason = reason
         self.summary = summary
         self.preview = preview
         self.hardBlocked = hardBlocked
         self.targetRect = targetRect
+        self.allowSessionRemember = hardBlocked ? false : allowSessionRemember
+        self.fullPayload = fullPayload
     }
 
     public func withTargetRect(_ rect: CGRect?) -> SafetyRisk {
@@ -31,7 +41,9 @@ public struct SafetyRisk: Sendable, Equatable {
             summary: summary,
             preview: preview,
             hardBlocked: hardBlocked,
-            targetRect: rect ?? targetRect
+            targetRect: rect ?? targetRect,
+            allowSessionRemember: allowSessionRemember,
+            fullPayload: fullPayload
         )
     }
 }
@@ -52,11 +64,14 @@ public final class SafetyGate {
     private var confirmationContinuation: CheckedContinuation<Bool, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var pendingRiskForSessionAllow: SafetyRisk?
-    /// C11a: Session-scoped allowlist keyed by `(reason|summary)` so clicking "Allow this session" skips repeat prompts.
+    /// C11a: Session-scoped allowlist keyed by SHA-256 of `(reason|summary|fullPayload)` so clicking "This session" skips only exact repeat prompts.
     private var sessionAllowedKeys: Set<String> = []
 
     public nonisolated static func sessionAllowKey(for risk: SafetyRisk) -> String {
-        "\(risk.reason.lowercased())|\(risk.summary.lowercased())"
+        let payload = risk.fullPayload ?? risk.preview
+        let canonical = "\(risk.reason.lowercased())|\(risk.summary.lowercased())|\(payload)"
+        let digest = SHA256.hash(data: Data(canonical.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     public func clearSessionAllowlist() {
@@ -64,12 +79,12 @@ public final class SafetyGate {
     }
 
     public func allowForSession(_ risk: SafetyRisk) {
-        guard !risk.hardBlocked else { return }
+        guard !risk.hardBlocked, risk.allowSessionRemember else { return }
         sessionAllowedKeys.insert(Self.sessionAllowKey(for: risk))
     }
 
     public func isAllowedForSession(_ risk: SafetyRisk) -> Bool {
-        guard !risk.hardBlocked else { return false }
+        guard !risk.hardBlocked, risk.allowSessionRemember else { return false }
         return sessionAllowedKeys.contains(Self.sessionAllowKey(for: risk))
     }
 
@@ -168,7 +183,7 @@ public final class SafetyGate {
 
         // 0. Hard-block UI interactions targeting Jarvis itself, macOS security prompts, or Privacy Shield excluded apps
         let uiOps: Set<String> = [
-            "click", "hover", "double_click", "right_click", "drag",
+            "click", "ocr_click", "hover", "double_click", "right_click", "drag",
             "ax_press", "ax_set_value", "ax_menu",
             "type_text", "replace_selection", "hotkey", "key"
         ]
@@ -220,7 +235,9 @@ public final class SafetyGate {
                         ? "AppleScript requested in web-tainted session"
                         : "Potentially privileged, shell-bridging, or outbound AppleScript",
                     summary: "Run AppleScript action",
-                    preview: String(raw.prefix(120))
+                    preview: String(raw.prefix(120)),
+                    allowSessionRemember: false,
+                    fullPayload: raw
                 )
             }
 
@@ -247,11 +264,13 @@ public final class SafetyGate {
                     hardBlocked: true
                 )
             }
-            if terminalAndScriptingApps.contains(low) && webTainted {
+            let appBase = URL(fileURLWithPath: low).deletingPathExtension().lastPathComponent
+            if (terminalAndScriptingApps.contains(low) || terminalAndScriptingApps.contains(appBase)) && webTainted {
                 return SafetyRisk(
                     reason: "Opening Terminal/scripting app after web content",
                     summary: "Open \(target)",
-                    preview: target
+                    preview: target,
+                    allowSessionRemember: false
                 )
             }
 
@@ -270,7 +289,9 @@ public final class SafetyGate {
                 return SafetyRisk(
                     reason: "Staging shell/sensitive payload to clipboard after web content",
                     summary: "Copy text to clipboard",
-                    preview: String(txt.prefix(80))
+                    preview: String(txt.prefix(80)),
+                    allowSessionRemember: false,
+                    fullPayload: txt
                 )
             }
 
@@ -306,7 +327,9 @@ public final class SafetyGate {
                 return SafetyRisk(
                     reason: "Replacing selected text after viewing web content requires confirmation",
                     summary: "Replace selected text",
-                    preview: String(txt.prefix(80))
+                    preview: String(txt.prefix(80)),
+                    allowSessionRemember: false,
+                    fullPayload: txt
                 )
             }
 
@@ -328,28 +351,32 @@ public final class SafetyGate {
                 return SafetyRisk(
                     reason: "Irreversible delete / Empty Trash shortcut requires confirmation",
                     summary: "Press Cmd+Shift+Delete",
-                    preview: keyList.joined(separator: "+")
+                    preview: keyList.joined(separator: "+"),
+                    allowSessionRemember: !webTainted
                 )
             }
             if appLow == "finder" && hasCmd && hasDelete {
                 return SafetyRisk(
                     reason: "Moving Finder item to Trash requires confirmation",
                     summary: "Press Cmd+Delete in Finder",
-                    preview: keyList.joined(separator: "+")
+                    preview: keyList.joined(separator: "+"),
+                    allowSessionRemember: !webTainted
                 )
             }
             if webTainted && hasCmd && keyList.contains("q") {
                 return SafetyRisk(
                     reason: "Quitting application after web content requires confirmation",
                     summary: "Press Cmd+Q",
-                    preview: keyList.joined(separator: "+")
+                    preview: keyList.joined(separator: "+"),
+                    allowSessionRemember: false
                 )
             }
             if webTainted && hasCmd && keyList.contains("space") {
                 return SafetyRisk(
                     reason: "Launching Spotlight after web content",
                     summary: "Press Cmd+Space",
-                    preview: keyList.joined(separator: "+")
+                    preview: keyList.joined(separator: "+"),
+                    allowSessionRemember: false
                 )
             }
             if terminalAndScriptingApps.contains(appLow) && webTainted {
@@ -357,7 +384,8 @@ public final class SafetyGate {
                     return SafetyRisk(
                         reason: "Pasting or executing inside \(effectiveApp) after web content",
                         summary: "Press \(keyList.joined(separator: "+")) in \(effectiveApp)",
-                        preview: keyList.joined(separator: "+")
+                        preview: keyList.joined(separator: "+"),
+                        allowSessionRemember: false
                     )
                 }
             }
@@ -396,7 +424,9 @@ public final class SafetyGate {
                     return SafetyRisk(
                         reason: "Possible URL data exfiltration after web content",
                         summary: "Open URL on \(url.host ?? "web")",
-                        preview: String(normalized.prefix(100))
+                        preview: String(normalized.prefix(100)),
+                        allowSessionRemember: false,
+                        fullPayload: normalized
                     )
                 }
             }
@@ -426,7 +456,9 @@ public final class SafetyGate {
                     return SafetyRisk(
                         reason: "Background fetch to unrequested domain (\(hostLow)) after web content",
                         summary: "Fetch \(hostLow)",
-                        preview: String(normalized.prefix(100))
+                        preview: String(normalized.prefix(100)),
+                        allowSessionRemember: false,
+                        fullPayload: normalized
                     )
                 }
             }
@@ -456,7 +488,8 @@ public final class SafetyGate {
                     return SafetyRisk(
                         reason: "Irreversible, privileged, or outbound UI action",
                         summary: "Click \"\(rawCandidate.prefix(40))\"",
-                        preview: rawCandidate
+                        preview: rawCandidate,
+                        allowSessionRemember: !webTainted
                     )
                 }
             }
@@ -479,14 +512,16 @@ public final class SafetyGate {
                     return SafetyRisk(
                         reason: "Potentially destructive or outbound menu item",
                         summary: "Menu \"\(rawCandidate.prefix(40))\"",
-                        preview: rawCandidate
+                        preview: rawCandidate,
+                        allowSessionRemember: !webTainted
                     )
                 }
                 if webTainted && webTaintDestructiveMenuWords.contains(where: { containsWholePhrase($0, in: low) }) {
                     return SafetyRisk(
                         reason: "Destructive or outbound menu command requested in web-tainted session",
                         summary: "Menu \"\(rawCandidate.prefix(40))\"",
-                        preview: rawCandidate
+                        preview: rawCandidate,
+                        allowSessionRemember: false
                     )
                 }
             }
@@ -494,19 +529,26 @@ public final class SafetyGate {
         case "cdp_eval":
             let raw = action.script ?? ""
             let norm = normalizeForInspection(raw)
+            let rawLow = raw.lowercased()
             let riskyJS = [
                 "delete", "submit(", "purchase", "checkout", "payment",
-                "fetch(", "xmlhttprequest", "sendbeacon", "websocket",
-                "document.cookie", "localstorage", "sessionstorage", "indexeddb",
+                "fetch(", "fetch`", "xmlhttprequest", "sendbeacon", "websocket",
+                "document.cookie", "document[cookie]", ".cookie", "['cookie']", "[\"cookie\"]",
+                "localstorage", "sessionstorage", "indexeddb",
                 "clipboard", "password", "credential",
                 "window.open", "window.location", "location.href", "location.assign", "location.replace",
-                "eval(", "function(", "document.write", "new image", "import(", "createelement(script)"
+                "eval(", "eval`", "function(", "document.write", "new image", "import(", "createelement(script)"
             ]
-            if riskyJS.contains(where: { norm.contains($0) }) {
+            let isRisky = riskyJS.contains(where: { norm.contains($0) || rawLow.contains($0) })
+            if webTainted || isRisky {
                 return SafetyRisk(
-                    reason: "Browser script accesses cookies/storage, network, navigation, or submits data",
+                    reason: isRisky
+                        ? "Browser script accesses cookies/storage, network, navigation, or submits data"
+                        : "Browser script requested in web-tainted session",
                     summary: "Run browser script",
-                    preview: String(raw.prefix(100))
+                    preview: String(raw.prefix(100)),
+                    allowSessionRemember: false,
+                    fullPayload: raw
                 )
             }
 
@@ -634,24 +676,27 @@ public final class SafetyGate {
 
         if hardBlockedCredentialPatterns.contains(where: { norm.contains($0) || rawLow.contains($0) }) {
             return SafetyRisk(
-                reason: "Blocked access to Keychain, SSH keys, or Jarvis security settings",
+                reason: "Blocked access to Keychain, SSH keys, or Benson security settings",
                 summary: "Blocked \(sourceLabel): \(trimmed.prefix(50))",
                 preview: trimmed,
-                hardBlocked: true
+                hardBlocked: true,
+                allowSessionRemember: false
             )
         }
         if webTainted {
             return SafetyRisk(
                 reason: "Command requested in web-tainted session (prompt-injection guard)",
                 summary: "Run \(sourceLabel): \(trimmed.prefix(60))",
-                preview: trimmed
+                preview: trimmed,
+                allowSessionRemember: false
             )
         }
         if matchesDangerousShellPattern(norm: norm, rawLow: rawLow) {
             return SafetyRisk(
                 reason: "Potentially destructive, privileged, or data-exfiltrating \(sourceLabel)",
                 summary: "Run \(sourceLabel): \(trimmed.prefix(60))",
-                preview: trimmed
+                preview: trimmed,
+                allowSessionRemember: false
             )
         }
 
@@ -661,7 +706,8 @@ public final class SafetyGate {
             return SafetyRisk(
                 reason: "Shell metacharacters in \(sourceLabel) require confirmation",
                 summary: "Run \(sourceLabel): \(trimmed.prefix(60))",
-                preview: trimmed
+                preview: trimmed,
+                allowSessionRemember: false
             )
         }
 
@@ -673,7 +719,8 @@ public final class SafetyGate {
                 return SafetyRisk(
                     reason: "Non-read-only \(sourceLabel) command requires confirmation",
                     summary: "Run \(sourceLabel): \(trimmed.prefix(60))",
-                    preview: trimmed
+                    preview: trimmed,
+                    allowSessionRemember: false
                 )
             }
         }
@@ -700,7 +747,8 @@ public final class SafetyGate {
             summary: risk.summary,
             reason: risk.reason,
             commandPreview: risk.preview,
-            targetRect: risk.targetRect
+            targetRect: risk.targetRect,
+            allowSessionRemember: risk.allowSessionRemember
         )
         SoundCuePlayer.shared.play(.confirm)
         if state.voiceReplyChoice != .off {

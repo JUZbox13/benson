@@ -335,6 +335,7 @@ public final class JarvisOrchestrator {
             if let axHit {
                 let tok = InputInjector.shared.beginAgentActing()
                 defer { InputInjector.shared.endAgentActing(token: tok) }
+                ScreenVisionEngine.shared.invalidateBufferedFrame()
                 await self.performClickRespectingBackgroundMode(at: axHit.center, clickCount: 1, rightButton: false)
                 AppState.shared.moveAgentCursor(to: axHit.center, clicked: true)
                 return
@@ -355,6 +356,7 @@ public final class JarvisOrchestrator {
                 }
                 let tok = InputInjector.shared.beginAgentActing()
                 defer { InputInjector.shared.endAgentActing(token: tok) }
+                ScreenVisionEngine.shared.invalidateBufferedFrame()
                 await self.performClickRespectingBackgroundMode(at: ocrHit.center, clickCount: 1, rightButton: false)
                 AppState.shared.moveAgentCursor(to: ocrHit.center, clicked: true)
             } else if !bgMode {
@@ -372,6 +374,7 @@ public final class JarvisOrchestrator {
             guard self.isLiveDictationActive, !Task.isCancelled, !InputInjector.shared.isSecureInputActive() else { return }
             let tok = InputInjector.shared.beginAgentActing()
             defer { InputInjector.shared.endAgentActing(token: tok) }
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
             await Task.detached(priority: .high) {
                 InputInjector.shared.typeText(delta)
             }.value
@@ -407,10 +410,11 @@ public final class JarvisOrchestrator {
             return
         }
         ActionJournal.shared.beginTask(command: "Smart Dictation", priorFrontmostBundleID: frontBundle, priorFrontmostName: frontName)
-        ActionJournal.shared.record(.typedText(charCount: text.count))
+        ActionJournal.shared.record(.typedText(charCount: text.count, bundleID: frontBundle.isEmpty ? nil : frontBundle))
         Task { @MainActor in
             let tok = InputInjector.shared.beginAgentActing()
             defer { InputInjector.shared.endAgentActing(token: tok) }
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
             await Task.detached(priority: .high) {
                 InputInjector.shared.typeText(text)
             }.value
@@ -459,6 +463,9 @@ public final class JarvisOrchestrator {
             }
         }()
 
+        let frontPID = frontApp?.processIdentifier ?? 0
+        let screens = Self.screenVisibleFramesTopLeft()
+        let selfBundle = Bundle.main.bundleIdentifier ?? ""
         let prev = liveScrollChain
         let scrollToken = UUID()
         liveScrollToken = scrollToken
@@ -469,7 +476,20 @@ public final class JarvisOrchestrator {
                 state.clearEphemeralDrawings()
             }
             await Task.detached(priority: .high) {
-                InputInjector.shared.scrollSmooth(totalPixelsY: pixels, steps: ticks)
+                let cursor = InputInjector.shared.currentMouseLocation()
+                let winFrame = frontPID > 0 ? AccessibilityEngine.shared.focusedWindowHint(for: frontPID)?.frame : nil
+                let fallbackPt = Self.resolveFallbackScrollPoint(
+                    cursor: cursor,
+                    screens: screens,
+                    frontmostWindowFrame: winFrame,
+                    selfBundleID: selfBundle
+                )
+                InputInjector.shared.scrollSmooth(
+                    totalPixelsY: pixels,
+                    steps: ticks,
+                    at: fallbackPt,
+                    preserveCursor: true
+                )
             }.value
             ScreenVisionEngine.shared.invalidateBufferedFrame()
             if let self, self.liveScrollToken == scrollToken {
@@ -478,6 +498,78 @@ public final class JarvisOrchestrator {
                 self.lastLiveScrollEndedAt = CFAbsoluteTimeGetCurrent()
             }
         }
+    }
+
+    private static func screenVisibleFramesTopLeft() -> [(frame: CGRect, visible: CGRect)] {
+        let screens = NSScreen.screens
+        guard let primaryH = screens.first?.frame.height else { return [] }
+        return screens.map { s in
+            let full = CGRect(
+                x: s.frame.origin.x,
+                y: primaryH - s.frame.origin.y - s.frame.height,
+                width: s.frame.width,
+                height: s.frame.height
+            )
+            let vis = CGRect(
+                x: s.visibleFrame.origin.x,
+                y: primaryH - s.visibleFrame.origin.y - s.visibleFrame.height,
+                width: s.visibleFrame.width,
+                height: s.visibleFrame.height
+            )
+            return (full, vis)
+        }
+    }
+
+    private nonisolated static let nonScrollableSystemBundles: Set<String> = [
+        "com.apple.windowmanager",
+        "com.apple.dock",
+        "com.apple.systemuiserver",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.loginwindow"
+    ]
+
+    /// Returns a scroll target inside the active window's content area when the cursor is parked on a
+    /// non-scrollable region (macOS menu bar, Dock, window titlebar, or system chrome), while leaving the
+    /// cursor untouched when already hovering inside the active window or a side-by-side app window.
+    private nonisolated static func resolveFallbackScrollPoint(
+        cursor: CGPoint,
+        screens: [(frame: CGRect, visible: CGRect)],
+        frontmostWindowFrame: CGRect?,
+        selfBundleID: String
+    ) -> CGPoint? {
+        let cursorScreen = screens.first(where: { $0.frame.contains(cursor) }) ?? screens.first
+        let fallbackTarget: CGPoint? = {
+            if let wf = frontmostWindowFrame, wf.width >= 80, wf.height >= 80 {
+                let y = wf.height > 120 ? max(wf.minY + 64, wf.midY) : wf.midY
+                return CGPoint(x: wf.midX, y: y)
+            }
+            if let vis = cursorScreen?.visible {
+                return CGPoint(x: vis.midX, y: vis.midY)
+            }
+            return nil
+        }()
+        guard let fallbackTarget else { return nil }
+
+        // 1. Menu bar (including auto-hidden full-screen top edge) or Dock
+        if let cs = cursorScreen, (!cs.visible.contains(cursor) || cursor.y < cs.frame.minY + 26) {
+            return fallbackTarget
+        }
+        // 2. Top titlebar strip of the focused window
+        if let wf = frontmostWindowFrame, wf.height > 140, wf.contains(cursor), cursor.y < wf.minY + 42 {
+            return fallbackTarget
+        }
+        // 3. Outside focused window: only retarget if pointing at empty desktop/system chrome (not a side-by-side app)
+        if let wf = frontmostWindowFrame, !wf.contains(cursor) {
+            let hit = AccessibilityEngine.shared.hitTestElement(at: cursor)
+            let hitBundle = (hit?.bundleID ?? "").lowercased()
+            if hitBundle.isEmpty
+                || nonScrollableSystemBundles.contains(hitBundle)
+                || (!selfBundleID.isEmpty && hitBundle == selfBundleID.lowercased()) {
+                return fallbackTarget
+            }
+        }
+        return nil
     }
 
     // MARK: - Speculative Early Draft-and-Cancel (~190 ms acoustic pause)
@@ -918,6 +1010,7 @@ public final class JarvisOrchestrator {
         // C16b: Record both voice and typed commands in Notch Bar command history
         NotchCommandBarController.shared.recordCommandHistory(trimmed)
         AppState.shared.hideUndoChip()
+        AppState.shared.stopOfflineDemoTour()
 
         // Stop any in-flight live scroll before consuming warm/speculative perception so Turn 1 never sees a mid-scroll frame!
         let nowMono = CFAbsoluteTimeGetCurrent()
@@ -1103,6 +1196,7 @@ public final class JarvisOrchestrator {
         ActionJournal.shared.clear()
         AppState.shared.clearBackgroundPiP()
         AppState.shared.hideUndoChip()
+        AppState.shared.stopOfflineDemoTour()
         if !AppState.shared.isScreenRecording && (AppState.shared.screenRecordingCountdown ?? 0) == 0 {
             AppState.shared.liveStatusText = ""
         }
@@ -1140,6 +1234,7 @@ public final class JarvisOrchestrator {
         SoundCuePlayer.shared.play(.abort)
 
         let state = AppState.shared
+        state.stopOfflineDemoTour()
         pendingZoomRequest = nil
         backgroundCDPTabID = nil
         state.clearBackgroundPiP()
@@ -1175,6 +1270,7 @@ public final class JarvisOrchestrator {
         SoundCuePlayer.shared.play(.abort)
 
         let state = AppState.shared
+        state.stopOfflineDemoTour()
         pendingZoomRequest = nil
         backgroundCDPTabID = nil
         state.clearBackgroundPiP()
@@ -1372,6 +1468,7 @@ public final class JarvisOrchestrator {
             let pendingSteer = steeringQueue
             if !pendingSteer.isEmpty {
                 steeringQueue.removeAll()
+                activeUserCommand += "\n" + pendingSteer.joined(separator: "\n")
             }
 
             let enableCDP = state.enableBrowserCDP
@@ -2036,10 +2133,6 @@ public final class JarvisOrchestrator {
             }
             lastStepResults = combinedResults
 
-            if !plan.actions.isEmpty {
-                ScreenVisionEngine.shared.invalidateBufferedFrame()
-            }
-
             if hitSecureInputBlocker {
                 state.phase = .sleeping
                 WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
@@ -2174,7 +2267,8 @@ public final class JarvisOrchestrator {
                         await ScreenVisionEngine.shared.waitForScreenSettle(
                             windowFrame: desktop.windowFrame,
                             cursorGlobalPoint: InputInjector.shared.currentMouseLocation(),
-                            preActionHash: preActionHash
+                            preActionHash: preActionHash,
+                            idleSettleMs: plan.actions.contains(where: { $0.op == "open_url" }) ? 240 : 160
                         )
                     }
                 }
@@ -2322,6 +2416,7 @@ public final class JarvisOrchestrator {
             NSApp.hide(nil)
             try? await Task.sleep(nanoseconds: 60_000_000)
         }
+        ScreenVisionEngine.shared.invalidateBufferedFrame()
         await Task.detached(priority: .high) {
             block()
         }.value
@@ -2726,6 +2821,7 @@ public final class JarvisOrchestrator {
                 url: nil, query: nil, script: nil, command: nil, ms: nil, label: nil
             )
             if SafetyGate.evaluateRisk(for: step, frontmostApp: frontName, frontmostBundleID: frontBundle, excludedAppNames: excludedApps) == nil {
+                ScreenVisionEngine.shared.invalidateBufferedFrame()
                 InputInjector.shared.typeText(txt)
                 return ""
             }
@@ -2935,6 +3031,7 @@ public final class JarvisOrchestrator {
                         guard await isResolvedTargetSafe(resolvedTitle: axMatch.title, at: axMatch.center) else {
                             return nil
                         }
+                        ScreenVisionEngine.shared.invalidateBufferedFrame()
                         let res = AccessibilityEngine.shared.press(id: axMatch.id, backgroundOnly: state.backgroundModeEnabled)
                         if res.ok {
                             if let pt = res.point {
@@ -2952,6 +3049,7 @@ public final class JarvisOrchestrator {
                             guard await isResolvedTargetSafe(resolvedTitle: chosenNode?.title ?? "", at: chosenNode?.center) else {
                                 return nil
                             }
+                            ScreenVisionEngine.shared.invalidateBufferedFrame()
                             let res = AccessibilityEngine.shared.press(id: chosenID, backgroundOnly: state.backgroundModeEnabled)
                             if res.ok {
                                 if let pt = res.point {
@@ -2972,6 +3070,7 @@ public final class JarvisOrchestrator {
                         guard await isResolvedTargetSafe(resolvedTitle: hit.text, at: hit.center) else {
                             return nil
                         }
+                        ScreenVisionEngine.shared.invalidateBufferedFrame()
                         await performClickRespectingBackgroundMode(at: hit.center, clickCount: 1, rightButton: false)
                         AppState.shared.moveAgentCursor(to: hit.center, clicked: true)
                         return ""
@@ -3134,6 +3233,9 @@ public final class JarvisOrchestrator {
                     orchestrator.sessionWebTainted = true
                 }
 
+                if JarvisOrchestrator.isScreenMutatingOp(action.op) {
+                    ScreenVisionEngine.shared.invalidateBufferedFrame()
+                }
                 let exec = await orchestrator.executeSingle(action, frame: frame, excludedApps: excludedApps)
                 if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
 
@@ -3188,6 +3290,18 @@ public final class JarvisOrchestrator {
             return ("", "", "", CGRect(x: pt.x - 24, y: pt.y - 16, width: 48, height: 32))
         }
         return ("", "", "", nil)
+    }
+
+    private nonisolated static func isScreenMutatingOp(_ op: String) -> Bool {
+        switch op {
+        case "click", "double_click", "right_click", "drag", "hover", "scroll",
+             "type_text", "replace_selection", "hotkey", "key",
+             "ax_press", "ax_set_value", "ax_menu",
+             "open_app", "open_url", "cdp_eval", "applescript", "shell":
+            return true
+        default:
+            return false
+        }
     }
 
     private func executeBatch(
@@ -3286,6 +3400,9 @@ public final class JarvisOrchestrator {
                 sessionWebTainted = true
             }
 
+            if Self.isScreenMutatingOp(action.op) {
+                ScreenVisionEngine.shared.invalidateBufferedFrame()
+            }
             let exec = await executeSingle(action, frame: frame, excludedApps: excludedApps)
             if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
 
@@ -3391,7 +3508,10 @@ public final class JarvisOrchestrator {
             guard !InputInjector.shared.isSecureInputActive() else {
                 return ("Blocked replace_selection inside password field", nil, true, false)
             }
-            ActionJournal.shared.record(.replacedSelection(charCount: txt.count))
+            ActionJournal.shared.record(.replacedSelection(
+                charCount: txt.count,
+                bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            ))
             let ok = await Task.detached(priority: .high) {
                 InputInjector.shared.pasteReplacingSelection(txt)
             }.value
@@ -3476,6 +3596,7 @@ public final class JarvisOrchestrator {
                     || (!excludedApps.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: liveHit.appName, bundleID: liveHit.bundleID, userExcludedApps: excludedApps))) {
                     return ("Blocked OCR click inside protected window", nil, true, false)
                 }
+                ScreenVisionEngine.shared.invalidateBufferedFrame()
                 await StatusPillController.shared.withTemporaryDodge(for: hit.center) {
                     await self.wakeUnfocusedWindowIfNeeded(at: hit.center, excludedApps: excludedApps)
                     _ = await self.performClickRespectingBackgroundMode(at: hit.center, clickCount: 1, rightButton: false)
@@ -3511,6 +3632,7 @@ public final class JarvisOrchestrator {
                         || (!excludedApps.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: liveHit.appName, bundleID: liveHit.bundleID, userExcludedApps: excludedApps))) {
                         return ("Blocked Jev icon click inside protected window", nil, true, false)
                     }
+                    ScreenVisionEngine.shared.invalidateBufferedFrame()
                     await StatusPillController.shared.withTemporaryDodge(for: pt) {
                         await self.wakeUnfocusedWindowIfNeeded(at: pt, excludedApps: excludedApps)
                         _ = await self.performClickRespectingBackgroundMode(at: pt, clickCount: 1, rightButton: false)
@@ -3545,24 +3667,8 @@ public final class JarvisOrchestrator {
             let clickCount = a.op == "double_click" ? 2 : 1
             let isRight = a.op == "right_click"
 
-            // C13: Zero-hijack CDP background click when Background Mode + CDP is active on an unfocused browser tab!
-            if !isRight, state.backgroundModeEnabled, state.enableBrowserCDP, let bgTab = backgroundCDPTabID {
-                let frontLow = (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").lowercased()
-                if !Self.browserAppNames.contains(frontLow) {
-                    let cdpRes = await SystemToolsEngine.shared.cdpDispatchClick(
-                        port: state.cdpPort,
-                        tabID: bgTab,
-                        x: x,
-                        y: y,
-                        doubleClick: clickCount == 2
-                    )
-                    if cdpRes.ok {
-                        await refreshBackgroundPiPThumbnail(tabID: bgTab)
-                        return (cdpRes.output, nil, false, false)
-                    }
-                }
-            }
-
+            // Always execute visual clicks against the foreground frame the model actually observed
+            // (and SafetyGate actually hit-tested); never silently hijack them into a hidden CDP tab.
             let bgDetail: String? = await StatusPillController.shared.withTemporaryDodge(for: pt) {
                 await self.wakeUnfocusedWindowIfNeeded(at: pt, excludedApps: excludedApps)
                 return await self.performClickRespectingBackgroundMode(at: pt, clickCount: clickCount, rightButton: isRight)
@@ -3590,35 +3696,46 @@ public final class JarvisOrchestrator {
             return ("dragged", endPt, false, false)
 
         case "scroll":
-            let pt = (a.x != nil && a.y != nil) ? mapPoint(a.x!, a.y!) : nil
+            let explicitPt = (a.x != nil && a.y != nil) ? mapPoint(a.x!, a.y!) : nil
             let dy = Int32(a.dy ?? -6)
             let dx = Int32(a.dx ?? 0)
             let bgMode = state.backgroundModeEnabled
             if !state.drawings.isEmpty {
                 state.clearEphemeralDrawings()
             }
-            if let pt, bgMode {
-                state.moveAgentCursor(to: pt, clicked: false, autoHideAfter: 0.7)
+            let scrollScreens = explicitPt == nil ? Self.screenVisibleFramesTopLeft() : []
+            let scrollFrontPID = explicitPt == nil ? (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0) : 0
+            let scrollSelfBundle = Bundle.main.bundleIdentifier ?? ""
+            if let explicitPt, bgMode {
+                state.moveAgentCursor(to: explicitPt, clicked: false, autoHideAfter: 0.7)
             }
             await Task.detached(priority: .high) {
-                InputInjector.shared.scroll(deltaY: dy, deltaX: dx, at: pt, preserveCursor: bgMode)
+                let targetPt: CGPoint?
+                let keepCursor: Bool
+                if let explicitPt {
+                    targetPt = explicitPt
+                    keepCursor = bgMode
+                } else {
+                    let cursor = InputInjector.shared.currentMouseLocation()
+                    let winFrame = scrollFrontPID > 0 ? AccessibilityEngine.shared.focusedWindowHint(for: scrollFrontPID)?.frame : nil
+                    targetPt = Self.resolveFallbackScrollPoint(
+                        cursor: cursor,
+                        screens: scrollScreens,
+                        frontmostWindowFrame: winFrame,
+                        selfBundleID: scrollSelfBundle
+                    )
+                    keepCursor = true
+                }
+                InputInjector.shared.scroll(deltaY: dy, deltaX: dx, at: targetPt, preserveCursor: keepCursor)
             }.value
             return ("scrolled", nil, false, false)
 
         case "type_text":
             guard let txt = a.text else { return ("missing text", nil, true, false) }
-            // C13: Zero-hijack CDP background text input when targeting an unfocused browser tab!
-            if state.backgroundModeEnabled, state.enableBrowserCDP, let bgTab = backgroundCDPTabID {
-                let frontLow = (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").lowercased()
-                if !Self.browserAppNames.contains(frontLow) {
-                    let cdpRes = await SystemToolsEngine.shared.cdpInsertText(port: state.cdpPort, tabID: bgTab, text: txt)
-                    if cdpRes.ok {
-                        await refreshBackgroundPiPThumbnail(tabID: bgTab)
-                        return (cdpRes.output, nil, false, false)
-                    }
-                }
-            }
-            ActionJournal.shared.record(.typedText(charCount: txt.count))
+            ActionJournal.shared.record(.typedText(
+                charCount: txt.count,
+                bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            ))
             await Task.detached(priority: .high) {
                 InputInjector.shared.typeText(txt)
             }.value
@@ -3633,16 +3750,6 @@ public final class JarvisOrchestrator {
 
         case "key":
             guard let key = a.key else { return ("missing key", nil, true, false) }
-            if state.backgroundModeEnabled, state.enableBrowserCDP, let bgTab = backgroundCDPTabID {
-                let frontLow = (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").lowercased()
-                if !Self.browserAppNames.contains(frontLow) {
-                    let cdpRes = await SystemToolsEngine.shared.cdpDispatchKey(port: state.cdpPort, tabID: bgTab, key: key)
-                    if cdpRes.ok {
-                        await refreshBackgroundPiPThumbnail(tabID: bgTab)
-                        return (cdpRes.output, nil, false, false)
-                    }
-                }
-            }
             let ok = await Task.detached(priority: .high) {
                 InputInjector.shared.pressKey(key)
             }.value
@@ -3653,6 +3760,9 @@ public final class JarvisOrchestrator {
             let canonical = Self.canonicalAppName(target)
             let r = await SystemToolsEngine.shared.openApp(canonical, excludedAppNames: excludedApps)
             if r.ok {
+                if !Self.browserAppNames.contains(canonical.lowercased()) {
+                    backgroundCDPTabID = nil
+                }
                 await autoFillOpenedAppWindowIfAppropriate(appName: canonical, excludedApps: excludedApps)
             }
             return (r.output, nil, !r.ok, false)
@@ -3666,7 +3776,10 @@ public final class JarvisOrchestrator {
                 cdpPort: state.enableBrowserCDP ? state.cdpPort : nil
             )
             if r.ok {
-                ActionJournal.shared.record(.openedURL(url: url))
+                // Only record newly created tabs so Undo never closes an existing focused/reused tab.
+                if r.output.hasPrefix("Opened ") {
+                    ActionJournal.shared.record(.openedURL(url: url))
+                }
                 if state.backgroundModeEnabled && state.enableBrowserCDP {
                     await refreshBackgroundPiPThumbnail(tabID: nil)
                 }
@@ -3763,9 +3876,9 @@ public final class JarvisOrchestrator {
                 apiKey: $0,
                 customBaseURL: nil,
                 client: OpenAIClient.shared,
-                fastModel: "gpt-6.1-luna",
-                visionModel: "gpt-6.1-luna",
-                deepModel: "gpt-6.1-luna"
+                fastModel: "gpt-6-luna",
+                visionModel: "gpt-6-luna",
+                deepModel: "gpt-6-luna"
             )
         }
         let customRoute: ProviderRoute? = {
@@ -4990,10 +5103,12 @@ public final class JarvisOrchestrator {
         }.value
     }
 
-    private nonisolated static func commandExplicitlyRequestedWatcher(_ command: String) -> Bool {
+    public nonisolated static func commandExplicitlyRequestedWatcher(_ command: String) -> Bool {
         let low = command.lowercased()
         let cues = [
-            "watch ", "watch until", "tell me when", "let me know when", "notify me",
+            "watch the screen", "watch my screen", "watch this screen",
+            "watch for ", "watch this for", "watch it ", "watch over",
+            "watch until", "tell me when", "let me know when", "notify me",
             "alert me", "ping me", "wait until", "when it finishes", "when it's done",
             "when this finishes", "when the build", "when the download", "when the export"
         ]

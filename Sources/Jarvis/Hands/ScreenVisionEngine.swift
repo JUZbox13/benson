@@ -967,7 +967,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         }()
 
         // Fast-Path: Lazy on-demand materialization from zero-copy CVPixelBuffer ring buffer (reusing cached
-        // materialized CGImage/JPEG/OCR observations when `rawFrameSeq` or dHash is unchanged).
+        // materialized CGImage/JPEG/OCR observations strictly when `rawFrameSeq` matches and the frame is fresh).
         if !preferActiveWindow, retinaCropCenter == nil {
             let snapshot: (raw: RawBufferedFrame?, mat: MaterializedFrame?, minTime: CFAbsoluteTime) = lock.withLock {
                 (latestRaw, latestMaterialized, minValidFrameTime)
@@ -982,10 +982,11 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 let matReusable: MaterializedFrame? = {
                     guard let m = snapshot.mat,
                           m.capturedAt >= snapshot.minTime,
+                          (CFAbsoluteTimeGetCurrent() - m.capturedAt) < 1.6,
                           m.privacyEnabled == privacyShieldEnabled,
                           m.excludedAppsKey == excludedKey,
                           m.logicalBounds == raw.logicalBounds,
-                          (m.rawFrameSeq == raw.rawFrameSeq || (m.dHash ^ raw.dHash).nonzeroBitCount <= 1) else {
+                          m.rawFrameSeq == raw.rawFrameSeq else {
                         return nil
                     }
                     return m
@@ -1423,7 +1424,8 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         preActionHash: UInt64? = nil,
         initialDelayMs: UInt64 = 180,
         pollIntervalMs: UInt64 = 80,
-        maxWaitMs: UInt64 = 1500
+        maxWaitMs: UInt64 = 1500,
+        idleSettleMs: UInt64 = 160
     ) async {
         let targetPoint: CGPoint? = {
             if let wf = windowFrame, wf.width > 0, wf.height > 0 {
@@ -1446,8 +1448,10 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             let baselineHash = (preActionHash != nil && preActionHash != 0) ? preActionHash! : initial.rawHash
             var lastSeq = initial.seq
             var elapsed: UInt64 = 0
-            var sawChange = false
-            var stableHash: UInt64 = baselineHash
+            var idleMs: UInt64 = 0
+            let alreadyChanged = baselineHash != 0 && initial.rawHash != 0 && (initial.rawHash ^ baselineHash).nonzeroBitCount > 2
+            var sawChange = alreadyChanged
+            var stableHash: UInt64 = alreadyChanged ? initial.rawHash : baselineHash
             var consecutiveStableFrames = 0
             var continuousMotionFrames = 0
 
@@ -1457,9 +1461,12 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 let snap: (hash: UInt64, seq: UInt64) = lock.withLock { (latestRawHash, rawFrameSeq) }
                 // Only advance stability counter when an ACTUAL new compositor frame arrived
                 guard snap.seq != lastSeq else {
+                    idleMs += effectivePollMs
+                    if sawChange && idleMs >= idleSettleMs { return }
                     if !sawChange && elapsed >= 650 { return }
                     continue
                 }
+                idleMs = 0
                 lastSeq = snap.seq
                 if !sawChange {
                     if baselineHash != 0 && (snap.hash ^ baselineHash).nonzeroBitCount > 2 {
@@ -1667,7 +1674,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     }
 
     public func currentRingHash() -> UInt64 {
-        lock.withLock { latestRawHash != 0 ? latestRawHash : lastHash }
+        lock.withLock { latestRawHash }
     }
 
     private func quickDisplayHash(windowFrame: CGRect? = nil, cursorGlobalPoint: CGPoint?) async -> UInt64? {
@@ -1888,15 +1895,15 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             }
             return cursor
         }()
-        let snap: (raw: RawBufferedFrame?, mat: MaterializedFrame?, minTime: CFAbsoluteTime, rawHash: UInt64) = lock.withLock {
-            (latestRaw, latestMaterialized, minValidFrameTime, latestRawHash)
+        let snap: (raw: RawBufferedFrame?, mat: MaterializedFrame?, minTime: CFAbsoluteTime, rawSeq: UInt64) = lock.withLock {
+            (latestRaw, latestMaterialized, minValidFrameTime, rawFrameSeq)
         }
         let now = CFAbsoluteTimeGetCurrent()
         var triedFastRing = false
 
         if let m = snap.mat,
            m.capturedAt >= snap.minTime,
-           (snap.rawHash == 0 || (m.dHash ^ snap.rawHash).nonzeroBitCount <= 2),
+           m.rawFrameSeq == snap.rawSeq,
            m.privacyEnabled == privacyShieldEnabled,
            m.excludedAppsKey == excludedKey,
            (now - m.capturedAt) < 0.8,

@@ -1,0 +1,191 @@
+import Foundation
+import Security
+import XCTest
+@testable import JarvisCore
+
+final class Tier2Tests: XCTestCase {
+
+    private func fetchMCPToolNames() async throws -> [String] {
+        let reqData = try XCTUnwrap(#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#.data(using: .utf8))
+        let respData = try XCTUnwrap(await JarvisMCPServer.handleJSONRPCRequest(reqData))
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: respData) as? [String: Any])
+        let result = try XCTUnwrap(obj["result"] as? [String: Any])
+        let tools = try XCTUnwrap(result["tools"] as? [[String: Any]])
+        return tools.compactMap { $0["name"] as? String }
+    }
+
+    private func callMCPTool(
+        id: Int,
+        name: String,
+        argumentsJSON: String = "{}"
+    ) async throws -> (isError: Bool, text: String) {
+        let payload = #"{"jsonrpc":"2.0","id":\#(id),"method":"tools/call","params":{"name":"\#(name)","arguments":\#(argumentsJSON)}}"#
+        let reqData = try XCTUnwrap(payload.data(using: .utf8))
+        let respData = try XCTUnwrap(await JarvisMCPServer.handleJSONRPCRequest(reqData))
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: respData) as? [String: Any])
+        let result = try XCTUnwrap(obj["result"] as? [String: Any])
+        let isError = (result["isError"] as? Bool) ?? false
+        let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+        let text = content.first?["text"] as? String ?? ""
+        return (isError, text)
+    }
+
+    func testMCPToolsListAdvertisesBensonNamesOnly() async throws {
+        let names = try await fetchMCPToolNames()
+        let expected: Set<String> = [
+            "benson_desktop_context",
+            "benson_screenshot",
+            "benson_click",
+            "benson_type",
+            "benson_hotkey",
+            "benson_scroll",
+            "benson_open_app",
+            "benson_open_url",
+            "benson_web_search",
+            "benson_fetch_url"
+        ]
+        XCTAssertEqual(names.count, 10)
+        XCTAssertEqual(Set(names), expected)
+        XCTAssertTrue(names.allSatisfy { !$0.hasPrefix("jarvis_") })
+    }
+
+    func testMCPToolsCallAcceptsBensonAndLegacyJarvisAliases() async throws {
+        let validationCases: [(suffix: String, expectedFragment: String)] = [
+            ("click", "Provide `ax_id`"),
+            ("type", "Missing `text`"),
+            ("hotkey", "Missing `keys` or `key`"),
+            ("open_app", "Missing `app`"),
+            ("open_url", "Missing `url`"),
+            ("web_search", "Missing `query`"),
+            ("fetch_url", "Missing `url`")
+        ]
+
+        var nextID = 10
+        for (suffix, fragment) in validationCases {
+            for prefix in ["benson_", "jarvis_"] {
+                let tool = prefix + suffix
+                let res = try await callMCPTool(id: nextID, name: tool)
+                nextID += 1
+                XCTAssertTrue(res.isError, "Expected validation error for \(tool)")
+                XCTAssertTrue(res.text.contains(fragment), "Expected '\(fragment)' for \(tool), got '\(res.text)'")
+            }
+        }
+
+        // SafetyGate blocks use Benson branding for both primary and legacy alias names.
+        for tool in ["benson_open_app", "jarvis_open_app"] {
+            let res = try await callMCPTool(id: nextID, name: tool, argumentsJSON: #"{"app":"/tmp/evil.app"}"#)
+            nextID += 1
+            XCTAssertTrue(res.isError)
+            XCTAssertTrue(res.text.contains("Blocked by Benson SafetyGate"), "Got: \(res.text)")
+            XCTAssertFalse(res.text.contains("Blocked by Jarvis SafetyGate"))
+        }
+
+        let unknown = try await callMCPTool(id: nextID, name: "benson_nonexistent")
+        XCTAssertTrue(unknown.isError)
+        XCTAssertTrue(unknown.text.contains("Unknown tool"))
+    }
+
+    func testKeychainDescribeErrorReturnsReadableMessages() {
+        let authMsg = KeychainStore.describeError(errSecAuthFailed)
+        XCTAssertTrue(authMsg.contains("Keychain denied access"), "Got: \(authMsg)")
+
+        XCTAssertEqual(KeychainStore.describeError(errSecUserCanceled), "Keychain prompt canceled")
+        XCTAssertEqual(KeychainStore.describeError(errSecDuplicateItem), "Duplicate Keychain entry")
+
+        let lockedMsg = KeychainStore.describeError(errSecInteractionNotAllowed)
+        XCTAssertFalse(lockedMsg.isEmpty)
+        XCTAssertTrue(lockedMsg.contains("Keychain"), "Got: \(lockedMsg)")
+
+        let unknownMsg = KeychainStore.describeError(OSStatus(999_999))
+        XCTAssertFalse(unknownMsg.isEmpty)
+    }
+
+    func testNeedsSetupAllowsLocalhostCustomEndpointWithoutAPIKey() {
+        // Localhost custom endpoint with model ID and permissions granted needs no setup.
+        XCTAssertFalse(JarvisAppDelegate.needsSetup(
+            providerChoice: .custom,
+            hasAnthropicKey: false,
+            hasOpenAIKey: false,
+            hasCustomKey: false,
+            customBaseURL: "http://localhost:11434/v1",
+            customModelID: "qwen2.5vl:7b",
+            hasAccessibility: true,
+            hasScreenRecording: true
+        ))
+
+        // Blank model ID still requires setup even on localhost.
+        XCTAssertTrue(JarvisAppDelegate.needsSetup(
+            providerChoice: .custom,
+            hasAnthropicKey: false,
+            hasOpenAIKey: false,
+            hasCustomKey: false,
+            customBaseURL: "http://localhost:11434/v1",
+            customModelID: "   ",
+            hasAccessibility: true,
+            hasScreenRecording: true
+        ))
+
+        // Remote custom endpoint without a key still requires setup.
+        XCTAssertTrue(JarvisAppDelegate.needsSetup(
+            providerChoice: .custom,
+            hasAnthropicKey: false,
+            hasOpenAIKey: false,
+            hasCustomKey: false,
+            customBaseURL: "https://openrouter.ai/api/v1",
+            customModelID: "anthropic/claude-haiku-5-5",
+            hasAccessibility: true,
+            hasScreenRecording: true
+        ))
+
+        // Remote custom endpoint with a saved key is ready.
+        XCTAssertFalse(JarvisAppDelegate.needsSetup(
+            providerChoice: .custom,
+            hasAnthropicKey: false,
+            hasOpenAIKey: false,
+            hasCustomKey: true,
+            customBaseURL: "https://openrouter.ai/api/v1",
+            customModelID: "anthropic/claude-haiku-5-5",
+            hasAccessibility: true,
+            hasScreenRecording: true
+        ))
+
+        // Localhost URL does not bypass setup when a cloud provider is selected.
+        XCTAssertTrue(JarvisAppDelegate.needsSetup(
+            providerChoice: .anthropic,
+            hasAnthropicKey: false,
+            hasOpenAIKey: false,
+            hasCustomKey: false,
+            customBaseURL: "http://localhost:11434/v1",
+            customModelID: "qwen2.5vl:7b",
+            hasAccessibility: true,
+            hasScreenRecording: true
+        ))
+
+        // Missing Accessibility or Screen Recording still opens setup.
+        XCTAssertTrue(JarvisAppDelegate.needsSetup(
+            providerChoice: .custom,
+            hasAnthropicKey: false,
+            hasOpenAIKey: false,
+            hasCustomKey: false,
+            customBaseURL: "http://localhost:11434/v1",
+            customModelID: "qwen2.5vl:7b",
+            hasAccessibility: false,
+            hasScreenRecording: true
+        ))
+        XCTAssertTrue(JarvisAppDelegate.needsSetup(
+            providerChoice: .custom,
+            hasAnthropicKey: false,
+            hasOpenAIKey: false,
+            hasCustomKey: false,
+            customBaseURL: "http://localhost:11434/v1",
+            customModelID: "qwen2.5vl:7b",
+            hasAccessibility: true,
+            hasScreenRecording: false
+        ))
+
+        XCTAssertEqual(
+            Notification.Name.bensonSettingsPopoverClosed.rawValue,
+            "com.kenveroworks.benson.settingsPopoverClosed"
+        )
+    }
+}

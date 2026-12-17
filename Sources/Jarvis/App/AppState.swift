@@ -155,12 +155,20 @@ public struct PendingConfirmation: Sendable, Equatable {
     public let commandPreview: String
     /// Optional global macOS top-left rect highlighted by the pulsing amber Pre-Flight Spotlight (C11a).
     public let targetRect: CGRect?
+    public let allowSessionRemember: Bool
 
-    public init(summary: String, reason: String, commandPreview: String, targetRect: CGRect? = nil) {
+    public init(
+        summary: String,
+        reason: String,
+        commandPreview: String,
+        targetRect: CGRect? = nil,
+        allowSessionRemember: Bool = true
+    ) {
         self.summary = summary
         self.reason = reason
         self.commandPreview = commandPreview
         self.targetRect = targetRect
+        self.allowSessionRemember = allowSessionRemember
     }
 }
 
@@ -457,6 +465,10 @@ public final class AppState: ObservableObject {
     @Published public var isSileroVADInstalled: Bool = false
     @Published public var isSileroVADLoaded: Bool = false
     @Published public var isSileroVADDownloading: Bool = false
+    @Published public var isSmartTurnInstalled: Bool = false
+    @Published public var isSmartTurnLoaded: Bool = false
+    @Published public var isSmartTurnDownloading: Bool = false
+    @Published public var smartTurnStatusNote: String = ""
 
     // Persisted preferences (non-secret)
     @Published public var providerChoice: LLMProviderChoice {
@@ -517,6 +529,10 @@ public final class AppState: ObservableObject {
     /// C1: CoreML neural Silero VAD (default ON with automatic silent fallback to local RMS VAD if weights not cached).
     @Published public var useSileroVAD: Bool {
         didSet { UserDefaults.standard.set(useSileroVAD, forKey: "jarvis.useSileroVAD") }
+    }
+    /// Optional CoreML Smart Turn v3.2 prosodic end-of-turn detector (strictly OFF by default, ~16 MB opt-in download).
+    @Published public var useSmartTurn: Bool {
+        didSet { UserDefaults.standard.set(useSmartTurn, forKey: "jarvis.useSmartTurn") }
     }
     /// C8: Hold-to-Talk push-to-talk trigger (strictly OFF by default so existing Right Option scripts are untouched).
     @Published public var pushToTalkTrigger: PushToTalkTrigger {
@@ -581,6 +597,7 @@ public final class AppState: ObservableObject {
     @Published public var hasCustomKey: Bool = false
     @Published public var hasJevKey: Bool = false
     @Published public var hasGeminiDecisionKey: Bool = false
+    @Published public var hasGroqKey: Bool = false
 
     private var replyHideTask: Task<Void, Never>?
     private var drawingFadeTask: Task<Void, Never>?
@@ -601,9 +618,10 @@ public final class AppState: ObservableObject {
         self.voiceReplyChoice = DarianVoiceChoice(rawValue: defaults.string(forKey: "jarvis.voiceReplyChoice") ?? "") ?? .off
         let earlybirdAvail = EarlybirdLocalSTT.isAvailableOnDisk()
         self.isEarlybirdAvailable = earlybirdAvail
-        self.sttMode = earlybirdAvail ? .earlybird : .appleLocal
+        let savedSTT = STTProviderMode(rawValue: defaults.string(forKey: "jarvis.sttMode") ?? "")
+        self.sttMode = savedSTT ?? (earlybirdAvail ? .earlybird : .appleLocal)
         let savedShots = defaults.integer(forKey: "jarvis.screenshotHistoryTurns")
-        self.screenshotHistoryTurns = savedShots >= 3 ? min(savedShots, 10) : 3
+        self.screenshotHistoryTurns = savedShots >= 1 ? min(savedShots, 10) : 3
         self.preferActiveWindowCrop = defaults.object(forKey: "jarvis.preferActiveWindowCrop") as? Bool ?? false
         self.backgroundModeEnabled = defaults.object(forKey: "jarvis.backgroundMode") as? Bool ?? false
         self.enablePrivacyShield = defaults.object(forKey: "jarvis.enablePrivacyShield") as? Bool ?? true
@@ -615,6 +633,7 @@ public final class AppState: ObservableObject {
         self.cdpPort = savedPort > 0 ? savedPort : 9222
         self.requireVoiceConfirmation = defaults.object(forKey: "jarvis.confirmDestructive") as? Bool ?? true
         self.useSileroVAD = defaults.object(forKey: "jarvis.useSileroVAD") as? Bool ?? true
+        self.useSmartTurn = defaults.object(forKey: "jarvis.useSmartTurn") as? Bool ?? false
         self.pushToTalkTrigger = PushToTalkTrigger(rawValue: defaults.string(forKey: "jarvis.pushToTalkTrigger") ?? "") ?? .off
         self.pushToTalkMode = PushToTalkMode(rawValue: defaults.string(forKey: "jarvis.pushToTalkMode") ?? "") ?? .command
         self.enableSystemAudioEar = defaults.object(forKey: "jarvis.enableSystemAudioEar") as? Bool ?? false
@@ -626,9 +645,9 @@ public final class AppState: ObservableObject {
         self.enableTTSBargeIn = defaults.object(forKey: "jarvis.enableTTSBargeIn") as? Bool ?? false
         self.autoEffortBump = defaults.object(forKey: "jarvis.autoEffortBump") as? Bool ?? true
 
-        self.openAIFastModel = "gpt-6.1-luna"
-        self.openAIVisionModel = "gpt-6.1-luna"
-        self.openAIDeepModel = "gpt-6.1-luna"
+        self.openAIFastModel = "gpt-6-luna"
+        self.openAIVisionModel = "gpt-6-luna"
+        self.openAIDeepModel = "gpt-6-luna"
         self.anthropicFastModel = "claude-haiku-5-5"
         self.anthropicDeepModel = "claude-haiku-5-5"
         self.customBaseURL = defaults.string(forKey: "jarvis.custom.baseURL") ?? "https://openrouter.ai/api/v1"
@@ -637,6 +656,7 @@ public final class AppState: ObservableObject {
         refreshKeychainStatus()
         self.isParakeetInstalled = ParakeetLocalSTT.isModelDownloaded()
         self.isSileroVADInstalled = SileroVADController.isModelCachedOnDisk()
+        self.isSmartTurnInstalled = SmartTurnController.isModelCachedOnDisk()
         if let raw = defaults.data(forKey: Self.monthlyUsageKey),
            let decoded = try? JSONDecoder().decode([DailyUsageBucket].self, from: raw) {
             let pruned = RollingUsageLedger.pruned(decoded)
@@ -682,6 +702,7 @@ public final class AppState: ObservableObject {
         hasCustomKey = KeychainStore.exists(.custom)
         hasJevKey = KeychainStore.exists(.jev)
         hasGeminiDecisionKey = KeychainStore.exists(.geminiDecision)
+        hasGroqKey = KeychainStore.exists(.groq)
     }
 
     public func recordUsage(inputTokens: Int, cachedReadTokens: Int, outputTokens: Int, estimatedUSD: Double) {
@@ -846,6 +867,98 @@ public final class AppState: ObservableObject {
         }
     }
 
+    private var isReplyHoverPaused: Bool = false
+    private var lastReplyReadTime: Double = 6.0
+    private var demoTourTask: Task<Void, Never>?
+
+    /// Re-sample dark/light reply-card polarity directly behind the card's actual rendered rect
+    /// (called by `HUDOverlayController` after repositioning outside drawings).
+    public func refreshReplySurfaceLuminance(in globalRect: CGRect) {
+        guard globalRect.width >= 8, globalRect.height >= 8 else { return }
+        if let luma = ScreenVisionEngine.shared.regionLuminance(in: globalRect) {
+            let useLight = Self.shouldUseLightReplyCard(backgroundLuminance: luma)
+            if self.replyUseLightSurface != useLight {
+                self.replyUseLightSurface = useLight
+            }
+        }
+    }
+
+    /// Pause or resume the reply card's auto-hide timer while the user hovers over it to read, scroll, or copy.
+    public func setReplyHoverPaused(_ paused: Bool) {
+        guard isReplyHoverPaused != paused else { return }
+        isReplyHoverPaused = paused
+        if paused {
+            replyHideTask?.cancel()
+            replyHideTask = nil
+        } else if !isReplyStreaming, replyText != nil {
+            scheduleReplyAutoHide(after: max(3.5, min(6.0, lastReplyReadTime * 0.5)))
+        }
+    }
+
+    private func scheduleReplyAutoHide(after seconds: Double) {
+        replyHideTask?.cancel()
+        replyHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(1.0, seconds) * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            if self.pendingConfirmation == nil && !self.isReplyHoverPaused {
+                self.replyText = nil
+                self.replyAnchorPoint = nil
+            }
+        }
+    }
+
+    public func stopOfflineDemoTour() {
+        demoTourTask?.cancel()
+        demoTourTask = nil
+    }
+
+    /// Keyless, zero-permission ~8s offline visual tour showcasing Benson's orb, hand-drawn overlay, and reply card.
+    public func playOfflineDemoTour() {
+        guard phase == .sleeping, pendingConfirmation == nil else { return }
+        demoTourTask?.cancel()
+        demoTourTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.demoTourTask = nil
+            }
+            let primary = NSScreen.screens.first ?? NSScreen.main
+            let w = primary?.frame.width ?? 1440
+            let h = primary?.frame.height ?? 900
+            let cx = Double(w * 0.5)
+            let cy = Double(h * 0.44)
+
+            self.liveStatusText = "Demo: Listening"
+            self.phase = .listening
+            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            guard !Task.isCancelled, self.phase == .listening else { return }
+
+            self.liveStatusText = "Demo: Thinking"
+            self.phase = .thinking
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard !Task.isCancelled, self.phase == .thinking else { return }
+
+            let box = HUDDrawing(
+                kind: .box,
+                x: cx - 190,
+                y: cy - 55,
+                width: 380,
+                height: 110,
+                label: "Hand-drawn highlight",
+                colorHex: "blue",
+                persist: false
+            )
+            self.addDrawings([box], defaultFadeSeconds: 6.5)
+            self.phase = .sleeping
+            self.liveStatusText = ""
+            self.showReply(
+                "Offline Demo\nBenson listens 100% locally, draws right over your screen, and pauses this card while you hover to copy or scroll. Add an API key (or local Ollama) whenever you're ready!",
+                autoHideAfter: 6.0,
+                speak: false,
+                anchor: CGPoint(x: box.x, y: box.y)
+            )
+        }
+    }
+
     public func showReply(
         _ text: String,
         autoHideAfter seconds: Double? = 6.0,
@@ -869,23 +982,20 @@ public final class AppState: ObservableObject {
         replyHideTask?.cancel()
         if let seconds {
             let readTime = max(seconds, min(14.0, Double(trimmed.count) * 0.045 + 2.5))
+            self.lastReplyReadTime = readTime
             // Keep any active non-persistent annotations visible for the full duration of the reply card
             if drawings.contains(where: { !$0.persist }) {
                 scheduleEphemeralDrawingFade(after: readTime + 1.0)
             }
-            replyHideTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(readTime * 1_000_000_000))
-                guard !Task.isCancelled, let self else { return }
-                if self.pendingConfirmation == nil {
-                    self.replyText = nil
-                    self.replyAnchorPoint = nil
-                }
+            if !isReplyHoverPaused {
+                scheduleReplyAutoHide(after: readTime)
             }
         }
     }
 
     public func dismissReply() {
         replyHideTask?.cancel()
+        isReplyHoverPaused = false
         isReplyStreaming = false
         replyText = nil
         replyAnchorPoint = nil

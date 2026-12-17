@@ -1,4 +1,5 @@
 import Accelerate
+import AppKit
 @preconcurrency import AVFoundation
 import Darwin
 import Foundation
@@ -134,6 +135,7 @@ private final class AudioRequestBox: @unchecked Sendable {
     private var commandStartCursor: Int64 = 0
     private var lastSpeechOnsetCursor: Int64 = 0
     private var muteEndCursor: Int64 = 0
+    private var lastCommittedCursor: Int64 = 0
 
     func configureInputFormat(_ nativeFormat: AVAudioFormat) {
         let conv = AVAudioConverter(from: nativeFormat, to: pcm16Format)
@@ -151,6 +153,7 @@ private final class AudioRequestBox: @unchecked Sendable {
             earlybirdGateOpen = false
             earlybirdTrailingLeft = 0
             lastEarlybirdFedCursor = pcmRing.totalWritten
+            lastCommittedCursor = pcmRing.totalWritten
             emittedIdleResetForSilence = false
         }
     }
@@ -166,6 +169,7 @@ private final class AudioRequestBox: @unchecked Sendable {
             speechActive = false
             lastSpeechAt = 0
             lastResumeNotifyAt = 0
+            lastSpeechOnsetCursor = max(muteEndCursor, lastCommittedCursor)
         }
     }
 
@@ -175,6 +179,7 @@ private final class AudioRequestBox: @unchecked Sendable {
             earlybirdGateOpen = false
             earlybirdTrailingLeft = 0
             lastEarlybirdFedCursor = pcmRing.totalWritten
+            lastCommittedCursor = pcmRing.totalWritten
             emittedIdleResetForSilence = false
         }
     }
@@ -201,6 +206,7 @@ private final class AudioRequestBox: @unchecked Sendable {
                 hpPrevIn = 0
                 hpPrevOut = 0
                 muteEndCursor = pcmRing.totalWritten
+                lastCommittedCursor = pcmRing.totalWritten
                 lastSpeechOnsetCursor = pcmRing.totalWritten
                 lastEarlybirdFedCursor = pcmRing.totalWritten
                 emittedIdleResetForSilence = false
@@ -208,20 +214,45 @@ private final class AudioRequestBox: @unchecked Sendable {
         }
     }
 
+    /// Stamp the current ring-buffer position after a command finishes/cancels so the next
+    /// command's pre-roll never reaches back into prior-command audio (even when TTS replies are off).
+    func markCommandCommitted() {
+        lock.withLock {
+            lastCommittedCursor = max(lastCommittedCursor, pcmRing.totalWritten)
+            if lastSpeechOnsetCursor < lastCommittedCursor {
+                lastSpeechOnsetCursor = lastCommittedCursor
+            }
+        }
+    }
+
+    /// Anchor a fresh Push-to-Talk or manual trigger near the current cursor (keeping a brief
+    /// margin so words started a split second before pressing the key aren't clipped).
+    func markFreshManualStart(marginSeconds: Double = 0.20) {
+        lock.withLock {
+            let total = pcmRing.totalWritten
+            let margin = Int64(max(0.0, marginSeconds) * 16_000.0)
+            let anchor = max(muteEndCursor, max(0, total - margin))
+            lastCommittedCursor = max(lastCommittedCursor, anchor)
+            lastSpeechOnsetCursor = lastCommittedCursor
+        }
+    }
+
     func markCommandStart(preRollSeconds: Double = 1.8) {
         lock.withLock {
             let totalWritten = pcmRing.totalWritten
+            let floorCursor = max(muteEndCursor, lastCommittedCursor)
             let preSamples = Int64(max(1.2, preRollSeconds) * 16_000.0)
             let fallbackStart = max(0, totalWritten - preSamples)
             // Prefer the real acoustic speech-onset cursor if recent (< 10s), taking the EARLIER of onset & word-scaled pre-roll
-            // so the first words ("Open YouTube and find the best video...") are NEVER clipped off!
+            // so the first words ("Open YouTube and find the best video...") are NEVER clipped off,
+            // while clamping strictly to `floorCursor` so prior commands never bleed in!
             let candidate: Int64
-            if lastSpeechOnsetCursor > muteEndCursor && (totalWritten - lastSpeechOnsetCursor) <= Int64(16_000 * 10) {
+            if lastSpeechOnsetCursor > floorCursor && (totalWritten - lastSpeechOnsetCursor) <= Int64(16_000 * 10) {
                 candidate = min(fallbackStart, lastSpeechOnsetCursor)
             } else {
                 candidate = fallbackStart
             }
-            commandStartCursor = max(muteEndCursor, candidate)
+            commandStartCursor = max(floorCursor, candidate)
         }
     }
 
@@ -354,6 +385,9 @@ private final class AudioRequestBox: @unchecked Sendable {
                     if SileroVADController.shared.isReadyForAudioTap {
                         SileroVADController.shared.pushAudioFloat16k(UnsafeBufferPointer(start: fPtr, count: count))
                     }
+                    if SmartTurnController.shared.isReadyForInference {
+                        SmartTurnController.shared.pushAudioFloat16k(UnsafeBufferPointer(start: fPtr, count: count))
+                    }
                     vDSP_vsmul(fPtr, 1, &scaleUp, fPtr, 1, n)
                     vDSP_vclip(fPtr, 1, &lo, &hi, fPtr, 1, n)
                     hpInt16Scratch.withUnsafeMutableBufferPointer { iBuf in
@@ -445,9 +479,19 @@ private final class AudioRequestBox: @unchecked Sendable {
                     }
                 }
 
-                // Feed up to 350 ms trailing silence so Earlybird finishes the last word cleanly, then close gate (0% CPU & zero CMVN hallucinations!)
+                // Keep feeding Earlybird continuously while a command is active so a 0.9-1.5s mid-thought pause
+                // never drops a gap and splices discontinuous audio into its causal conv layers.
+                // When idle, close the gate after 350 ms trailing silence (0% CPU & zero CMVN hallucinations!).
                 if earlybird != nil {
-                    if earlybirdGateOpen {
+                    if isCommandActiveGate {
+                        let chunkStart = max(lastEarlybirdFedCursor, totalWritten - Int64(convertedCount))
+                        if totalWritten > chunkStart {
+                            emitEarlybirdChunk = readRingSliceLocked(from: chunkStart, to: totalWritten)
+                            lastEarlybirdFedCursor = totalWritten
+                        }
+                        earlybirdGateOpen = true
+                        earlybirdTrailingLeft = 5_600
+                    } else if earlybirdGateOpen {
                         if earlybirdTrailingLeft > 0 {
                             let take = min(convertedCount, earlybirdTrailingLeft)
                             let chunkStart = max(lastEarlybirdFedCursor, totalWritten - Int64(convertedCount))
@@ -865,7 +909,7 @@ public final class WakeAndSTTManager {
     private var configObserver: NSObjectProtocol?
     private var routeChangeTask: Task<Void, Never>?
 
-    private var isRunning = false
+    public private(set) var isRunning = false
     private var preferOnDevice = true
     private var onDeviceCooldownUntil: Date = .distantPast
     private var consecutiveOnDeviceErrors = 0
@@ -932,6 +976,10 @@ public final class WakeAndSTTManager {
     private var recycleTimer: Task<Void, Never>?
     private var restartTimer: Task<Void, Never>?
     private var idleSleepTimer: Task<Void, Never>?
+    private var smartTurnTask: Task<Void, Never>?
+    private var smartTurnPauseToken: Int = 0
+    private var smartTurnEvaluatedToken: Int = -1
+    private var smartTurnLastProb: Float?
     private var confirmationArmedAt: Date = .distantPast
     private var lastProcessedTranscriptLength = 0
     /// Short 16 kHz mono WAV clip of the latest open-session command for optional Gemini Decision 2 audio-tonality triage.
@@ -964,12 +1012,34 @@ public final class WakeAndSTTManager {
 
     private init() {}
 
-    public func requestPermissions() async -> (mic: Bool, speech: Bool) {
+    public func requestPermissions(includeSpeech: Bool? = nil) async -> (mic: Bool, speech: Bool) {
+        let state = AppState.shared
         let mic = await AudioCallbackBridge.requestMicrophoneAccess()
-        let speech = await AudioCallbackBridge.requestSpeechAccess()
-        AppState.shared.permissions.microphone = mic
-        AppState.shared.permissions.speechRecognition = speech
+        let canUseEarlybirdOnly = EarlybirdLocalSTT.isAvailableOnDisk()
+            && state.sttMode.usesEarlybirdTriggerWhenAvailable
+        let shouldRequestSpeech = includeSpeech ?? !canUseEarlybirdOnly
+        let speech: Bool
+        if shouldRequestSpeech {
+            speech = await AudioCallbackBridge.requestSpeechAccess()
+        } else {
+            speech = SFSpeechRecognizer.authorizationStatus() == .authorized
+        }
+        state.permissions.microphone = mic
+        state.permissions.speechRecognition = speech
+        if mic && (speech || canUseEarlybirdOnly) && state.isWakeListeningEnabled && !isRunning {
+            startListening()
+        }
         return (mic, speech)
+    }
+
+    public func requestSpeechPermission() async -> Bool {
+        let speech = await AudioCallbackBridge.requestSpeechAccess()
+        let state = AppState.shared
+        state.permissions.speechRecognition = speech
+        if speech && state.permissions.microphone && state.isWakeListeningEnabled && !isRunning {
+            startListening()
+        }
+        return speech
     }
 
     private static func contextualStrings(for wakeWord: String) -> [String] {
@@ -1102,7 +1172,7 @@ public final class WakeAndSTTManager {
                         self.startAppleSpeechBackend(format: newFormat)
                     } else if self.recognizer != nil {
                         self.beginRecognitionSession()
-                    } else if AppState.shared.sttMode == .earlybird && EarlybirdLocalSTT.isAvailableOnDisk() {
+                    } else if AppState.shared.sttMode.usesEarlybirdTriggerWhenAvailable && EarlybirdLocalSTT.isAvailableOnDisk() {
                         self.startEarlybirdBackend(fallbackFormat: newFormat)
                     } else {
                         self.startAppleSpeechBackend(format: newFormat)
@@ -1142,7 +1212,7 @@ public final class WakeAndSTTManager {
             return
         }
 
-        if AppState.shared.sttMode == .earlybird && EarlybirdLocalSTT.isAvailableOnDisk() {
+        if AppState.shared.sttMode.usesEarlybirdTriggerWhenAvailable && EarlybirdLocalSTT.isAvailableOnDisk() {
             startEarlybirdBackend(fallbackFormat: format)
         } else {
             startAppleSpeechBackend(format: format)
@@ -1152,7 +1222,7 @@ public final class WakeAndSTTManager {
     /// Live-switch between Earlybird-29M and Apple SpeechAnalyzer/SFSpeechRecognizer when the user changes Transcription mode in Settings.
     public func syncSTTMode() {
         guard isRunning, let format = activeInputFormat else { return }
-        let wantsEarlybird = (AppState.shared.sttMode == .earlybird && EarlybirdLocalSTT.isAvailableOnDisk())
+        let wantsEarlybird = (AppState.shared.sttMode.usesEarlybirdTriggerWhenAvailable && EarlybirdLocalSTT.isAvailableOnDisk())
         if wantsEarlybird && !usingEarlybird {
             stopAppleSpeechBackend()
             startEarlybirdBackend(fallbackFormat: format)
@@ -1167,12 +1237,12 @@ public final class WakeAndSTTManager {
 
     private func startEarlybirdBackend(fallbackFormat: AVAudioFormat) {
         Task { @MainActor [weak self] in
-            guard let self, self.isRunning, AppState.shared.sttMode == .earlybird else { return }
+            guard let self, self.isRunning, AppState.shared.sttMode.usesEarlybirdTriggerWhenAvailable else { return }
             let ok = await EarlybirdLocalSTT.shared.startStreaming { [weak self] update in
                 guard let self, self.isRunning, self.usingEarlybird else { return }
                 self.handleEarlybirdUpdate(update)
             }
-            guard self.isRunning, AppState.shared.sttMode == .earlybird else {
+            guard self.isRunning, AppState.shared.sttMode.usesEarlybirdTriggerWhenAvailable else {
                 if ok { EarlybirdLocalSTT.shared.unloadFromMemory() }
                 return
             }
@@ -1289,6 +1359,7 @@ public final class WakeAndSTTManager {
         restartTimer = nil
         idleSleepTimer?.cancel()
         idleSleepTimer = nil
+        resetSmartTurnPauseState(clearAudio: true)
         isCommandActive = false
         isSteeringCapture = false
         capturedViaWakeWord = false
@@ -1351,6 +1422,7 @@ public final class WakeAndSTTManager {
             AppState.shared.micLevel = 0
         } else {
             SileroVADController.shared.resetStreamState()
+            resetSmartTurnPauseState(clearAudio: true)
             // Advance SpeechAnalyzer / Earlybird timeline cutoff cleanly on unmute so zero pre-TTS text leaks forward!
             if usingEarlybird {
                 EarlybirdLocalSTT.shared.resetStream()
@@ -1397,6 +1469,7 @@ public final class WakeAndSTTManager {
             }
             isTTSBargeInActive = true
             SileroVADController.shared.resetStreamState()
+            resetSmartTurnPauseState(clearAudio: true)
             if usingEarlybird {
                 EarlybirdLocalSTT.shared.resetStream()
                 requestBox.resetEarlybirdGate()
@@ -1418,6 +1491,7 @@ public final class WakeAndSTTManager {
             }
             if !isCommandActive {
                 SileroVADController.shared.resetStreamState()
+                resetSmartTurnPauseState(clearAudio: true)
                 if usingEarlybird {
                     EarlybirdLocalSTT.shared.resetStream()
                     requestBox.resetEarlybirdGate()
@@ -1464,6 +1538,7 @@ public final class WakeAndSTTManager {
         }
         capturedViaPushToTalk = true
         pttModeAtCapture = mode
+        requestBox.markFreshManualStart(marginSeconds: 0.20)
         activateCommandCapture(initialCommand: "", asSteering: false, viaWakeWord: false, manualTrigger: true, baseline: "")
         // User controls endpoint via key release — cancel silence timer while holding key
         silenceTimer?.cancel()
@@ -1472,24 +1547,20 @@ public final class WakeAndSTTManager {
         StatusPillController.shared.syncNow(appState: AppState.shared)
     }
 
-    /// C8: Hold-to-Talk Push-to-Talk key-up — commits at 0 ms with zero silence wait.
+    /// C8: Hold-to-Talk Push-to-Talk key-up — brief 140 ms grace window so soft final syllables aren't clipped.
     public func endPushToTalkCapture() {
         guard capturedViaPushToTalk else { return }
         guard isCommandActive else {
             capturedViaPushToTalk = false
             return
         }
-        if !latestCommandText.isEmpty || usingEarlybird {
-            commitCommand()
-        } else {
-            // Brief 160 ms grace window if Apple Speech hasn't flushed the final word yet
-            let gen = sessionGeneration
-            silenceTimer?.cancel()
-            silenceTimer = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 160_000_000)
-                guard !Task.isCancelled, let self, self.isCommandActive, self.sessionGeneration == gen else { return }
-                self.commitCommand()
-            }
+        let gen = sessionGeneration
+        let graceMs: UInt64 = (!latestCommandText.isEmpty || usingEarlybird) ? 140 : 180
+        silenceTimer?.cancel()
+        silenceTimer = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: graceMs * 1_000_000)
+            guard !Task.isCancelled, let self, self.isCommandActive, self.sessionGeneration == gen else { return }
+            self.commitCommand()
         }
     }
 
@@ -1515,6 +1586,8 @@ public final class WakeAndSTTManager {
     public func cancelPendingCaptureForExternalCommand() {
         silenceTimer?.cancel()
         silenceTimer = nil
+        resetSmartTurnPauseState(clearAudio: true)
+        requestBox.markCommandCommitted()
         cloudRefineTask?.cancel()
         cloudRefineTask = nil
         activeCloudRefineID = UUID()
@@ -1538,6 +1611,7 @@ public final class WakeAndSTTManager {
                 disableVoiceProcessingNow()
             }
             SileroVADController.shared.resetStreamState()
+            resetSmartTurnPauseState(clearAudio: true)
             if usingEarlybird {
                 EarlybirdLocalSTT.shared.resetStream()
                 requestBox.resetEarlybirdGate()
@@ -1546,6 +1620,7 @@ public final class WakeAndSTTManager {
                 engine.resetTranscriptBuffer()
             }
             lastProcessedTranscriptLength = 0
+            requestBox.markCommandCommitted()
             requestBox.resetVAD()
         }
         if AppState.shared.isSessionAwake {
@@ -1562,6 +1637,7 @@ public final class WakeAndSTTManager {
         } else {
             beginRecognitionSession()
         }
+        requestBox.markFreshManualStart(marginSeconds: 0.20)
         activateCommandCapture(initialCommand: "", asSteering: false, viaWakeWord: false, manualTrigger: true, baseline: "")
     }
 
@@ -1602,6 +1678,7 @@ public final class WakeAndSTTManager {
             silenceTimer?.cancel()
             silenceTimer = nil
             SileroVADController.shared.resetStreamState()
+            resetSmartTurnPauseState(clearAudio: true)
             EarlybirdLocalSTT.shared.resetStream()
             self.requestBox.resetEarlybirdGate()
             self.requestBox.resetVAD()
@@ -1635,6 +1712,7 @@ public final class WakeAndSTTManager {
             silenceTimer?.cancel()
             silenceTimer = nil
             SileroVADController.shared.resetStreamState()
+            resetSmartTurnPauseState(clearAudio: true)
             if #available(macOS 26.0, *), let engine = modernEngineBox as? ModernSpeechEngine {
                 engine.resetTranscriptBuffer()
             }
@@ -1669,6 +1747,7 @@ public final class WakeAndSTTManager {
 
         restartTimer?.cancel()
         silenceTimer?.cancel()
+        resetSmartTurnPauseState(clearAudio: true)
         recognitionTask?.cancel()
         requestBox.set(nil)
         recognitionRequest?.endAudio()
@@ -1780,7 +1859,19 @@ public final class WakeAndSTTManager {
 
     // MARK: - Local Acoustic VAD Fast-Endpointing & Draft-and-Cancel
 
+    private func resetSmartTurnPauseState(clearAudio: Bool = false) {
+        smartTurnTask?.cancel()
+        smartTurnTask = nil
+        smartTurnPauseToken &+= 1
+        smartTurnEvaluatedToken = -1
+        smartTurnLastProb = nil
+        if clearAudio {
+            SmartTurnController.shared.resetAudioBuffer()
+        }
+    }
+
     private func handleSpeechResumed() {
+        resetSmartTurnPauseState(clearAudio: false)
         hasFiredPerceptionWarmup = false
         if hasFiredSpeculativeDraft {
             hasFiredSpeculativeDraft = false
@@ -1797,6 +1888,7 @@ public final class WakeAndSTTManager {
 
     private func handleEarlybirdIdleSilence() {
         guard isRunning, usingEarlybird, !isCommandActive, AppState.shared.phase != .confirming else { return }
+        resetSmartTurnPauseState(clearAudio: true)
         EarlybirdLocalSTT.shared.resetStream()
         requestBox.resetEarlybirdGate()
         latestEarlybirdUpdate = nil
@@ -1862,7 +1954,7 @@ public final class WakeAndSTTManager {
         // - Pure live scroll resets ultra-fast (240 ms) so follow-up "more / up" works back-to-back seamlessly!
         // - Earlybird-29M is already −90 ms ahead -> ultra-snappy 320 ms on complete >=4-word commands!
         // - Generous 2200 ms on trailing connectors/fillers ("and", "of", "uh", "um") so we never cut mid-thought
-        let targetSilenceMs: Int
+        var targetSilenceMs: Int
         if isLiveScrollingPure && liveScrolledStepCount > 0 {
             targetSilenceMs = 240
         } else if isSteeringCapture {
@@ -1876,7 +1968,41 @@ public final class WakeAndSTTManager {
         } else if wordCount == 3 {
             targetSilenceMs = usingEarlybird ? 540 : 680
         } else {
-            targetSilenceMs = usingEarlybird ? 320 : 380
+            targetSilenceMs = usingEarlybird ? 460 : 480
+        }
+
+        // Optional CoreML Smart Turn v3.2 prosodic end-of-turn detector (runs at most once per pause).
+        if SmartTurnController.shared.isReadyForInference,
+           !(isLiveScrollingPure && liveScrolledStepCount > 0),
+           !isLiveDictating,
+           !hasSentEndAudioFlush,
+           silenceMs >= 180 {
+            let token = smartTurnPauseToken
+            if smartTurnEvaluatedToken != token && smartTurnTask == nil {
+                smartTurnEvaluatedToken = token
+                let gen = sessionGeneration
+                let evalStartedAt = now
+                smartTurnTask = Task { @MainActor [weak self] in
+                    let prob = await SmartTurnController.shared.predictEndOfTurn()
+                    guard !Task.isCancelled, let self, self.isCommandActive,
+                          self.sessionGeneration == gen, self.smartTurnPauseToken == token else { return }
+                    self.smartTurnTask = nil
+                    self.smartTurnLastProb = prob
+                    if let prob {
+                        if prob < 0.30 {
+                            let baseMs = Self.recommendedSilenceMs(for: self.latestCommandText)
+                            self.resetSilenceCommitTimer(ms: max(baseMs, 1600))
+                        } else if prob >= SmartTurnController.defaultThreshold {
+                            let elapsedMs = max(0, Int((CFAbsoluteTimeGetCurrent() - evalStartedAt) * 1000.0))
+                            self.handleAcousticSilence(silenceMs: silenceMs + elapsedMs)
+                        }
+                    }
+                }
+            }
+            if let prob = smartTurnLastProb {
+                let adjusted = Int(SmartTurnController.adjustedSilenceMs(baseMs: Double(targetSilenceMs), probability: prob).rounded())
+                targetSilenceMs = (isTrailing && prob < 0.72) ? max(targetSilenceMs, adjusted) : adjusted
+            }
         }
 
         let minSinceTextMs = (isLiveScrollingPure && liveScrolledStepCount > 0) ? 80 : (usingEarlybird ? 120 : 160)
@@ -2041,6 +2167,7 @@ public final class WakeAndSTTManager {
                     // Only clear VAD flush & speculative draft on non-final partials so a flushed `isFinal`
                     // result commits immediately instead of resetting the silence timer!
                     if !isFinal {
+                        resetSmartTurnPauseState(clearAudio: false)
                         if hasSentEndAudioFlush {
                             hasSentEndAudioFlush = false
                         }
@@ -2296,7 +2423,7 @@ public final class WakeAndSTTManager {
         // UNLESS Earlybird-29M already locked the final word with >= 92% probability (−90 ms live typing!).
         let earlybirdFinalConfident: Bool
         if usingEarlybird, let lastW = latestEarlybirdUpdate?.words.last {
-            earlybirdFinalConfident = (lastW.confidence >= 0.92 && lastW.text.count >= 3)
+            earlybirdFinalConfident = (lastW.confidence >= 0.96 && lastW.text.count >= 3)
         } else {
             earlybirdFinalConfident = false
         }
@@ -2332,6 +2459,7 @@ public final class WakeAndSTTManager {
         hasFiredSpeculativeDraft = false
         hasFiredPerceptionWarmup = false
         hasSentEndAudioFlush = false
+        resetSmartTurnPauseState(clearAudio: false)
         isLiveDictating = false
         liveDictationDeclined = false
         liveDictatedWords = []
@@ -2407,9 +2535,36 @@ public final class WakeAndSTTManager {
         }
     }
 
+    private func currentSafeFrontmostAppName() -> String? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let name = front.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let bundleID = front.bundleIdentifier ?? ""
+        guard !name.isEmpty, !PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bundleID) else {
+            return nil
+        }
+        let state = AppState.shared
+        if state.enablePrivacyShield,
+           PrivacyAppPolicy.isPrivacyBlocked(appName: name, bundleID: bundleID, userExcludedApps: state.excludedAppNameSet()) {
+            return nil
+        }
+        return name
+    }
+
+    private func currentSTTContext(wakeWord: String) -> (memorySnippet: String?, frontmostApp: String?, cloudPrompt: String) {
+        let memory = JarvisMemoryStore.shared.loadPromptSnippet()
+        let app = currentSafeFrontmostAppName()
+        let prompt = CloudSTTClient.buildContextPrompt(
+            wakeWord: wakeWord,
+            memorySnippet: memory,
+            frontmostApp: app
+        )
+        return (memory, app, prompt)
+    }
+
     private func commitCommand() {
         silenceTimer?.cancel()
         silenceTimer = nil
+        resetSmartTurnPauseState(clearAudio: true)
         isCommandActive = false
         let steering = isSteeringCapture
         let wasLiveDictating = isLiveDictating
@@ -2433,6 +2588,8 @@ public final class WakeAndSTTManager {
         let pcmSnapshot = (!wasLiveDictating && (!cmd.isEmpty || allowEarlybirdEmptyPTT) && (AppState.shared.sttMode != .appleLocal || needsGeminiAudio))
             ? requestBox.snapshotCommandAudio()
             : []
+        requestBox.markCommandCommitted()
+        let sttCtx = currentSTTContext(wakeWord: AppState.shared.wakeWord)
         let wavForDecision: Data? = (needsGeminiAudio && pcmSnapshot.count >= 3_200)
             ? CloudSTTClient.wrapPCM16kMonoInWAV(Array(pcmSnapshot.suffix(160_000)))
             : nil
@@ -2540,7 +2697,9 @@ public final class WakeAndSTTManager {
                     let refined = await ParakeetLocalSTT.shared.transcribe(
                         pcm16k: pcmSnapshot,
                         wakeWord: wakeWord,
-                        capturedViaWakeWord: wasWakeCaptured
+                        capturedViaWakeWord: wasWakeCaptured,
+                        memorySnippet: sttCtx.memorySnippet,
+                        frontmostApp: sttCtx.frontmostApp
                     )
                     guard !Task.isCancelled else { return }
                     let finalNote: String
@@ -2580,7 +2739,15 @@ public final class WakeAndSTTManager {
             cloudRefineTask?.cancel()
             let refineID = UUID()
             activeCloudRefineID = refineID
-            let cachedWantsParakeet = ParakeetLocalSTT.isModelDownloaded()
+            let cachedMinConf = cachedEarlybirdUpdate?.minCommandWordConfidence(
+                wakeWord: wakeWord,
+                capturedViaWakeWord: wasWakeCaptured
+            ) ?? 0.0
+            let cloudChoice = !pcmSnapshot.isEmpty
+                ? activeCloudBackend(forLocalTranscript: cmd, minConfidence: cachedMinConf)
+                : nil
+            let cachedWantsParakeet = cloudChoice == nil
+                && ParakeetLocalSTT.isModelDownloaded()
                 && !pcmSnapshot.isEmpty
                 && EarlybirdLocalSTT.shouldRefineWithParakeet(
                     update: cachedEarlybirdUpdate,
@@ -2590,18 +2757,40 @@ public final class WakeAndSTTManager {
                 )
             cloudRefineTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                // B14: Overlap Parakeet ANE transcription with Earlybird's `finishCurrentUtterance()` tail flush
-                // whenever cached Earlybird confidence is already < 0.96 (~40–80 ms shaved off hybrid STT!).
+                // Overlap Cloud STT or Parakeet ANE transcription with Earlybird's `finishCurrentUtterance()` tail flush
+                // (~40-80 ms shaved off hybrid STT!).
+                let speculativeCloudTask: Task<(text: String, latencyMs: Int, label: String)?, Never>? = cloudChoice.map { choice in
+                    Task {
+                        guard let raw = await CloudSTTClient.shared.transcribe(
+                            pcm16k: pcmSnapshot,
+                            mode: choice.mode,
+                            apiKey: choice.apiKey,
+                            wakeWord: wakeWord,
+                            contextPrompt: sttCtx.cloudPrompt
+                        ) else {
+                            return nil
+                        }
+                        let cleaned = CloudSTTClient.cleanCloudTranscript(
+                            raw.text,
+                            wakeWord: wakeWord,
+                            capturedViaWakeWord: wasWakeCaptured
+                        )
+                        return cleaned.isEmpty ? nil : (cleaned, raw.latencyMs, choice.mode.shortLabel)
+                    }
+                }
                 let speculativeParakeetTask: Task<(text: String, latencyMs: Int)?, Never>? = cachedWantsParakeet
                     ? Task {
                         await ParakeetLocalSTT.shared.transcribe(
                             pcm16k: pcmSnapshot,
                             wakeWord: wakeWord,
-                            capturedViaWakeWord: wasWakeCaptured
+                            capturedViaWakeWord: wasWakeCaptured,
+                            memorySnippet: sttCtx.memorySnippet,
+                            frontmostApp: sttCtx.frontmostApp
                         )
                     }
                     : nil
                 defer {
+                    speculativeCloudTask?.cancel()
                     speculativeParakeetTask?.cancel()
                     if self.activeCloudRefineID == refineID {
                         self.cloudRefineTask = nil
@@ -2628,63 +2817,80 @@ public final class WakeAndSTTManager {
                     resolvedCmd = cmd
                 }
 
-                if Self.isDirectSleepCommand(resolvedCmd, wakeWord: wakeWord) {
+                let minConf = finalUpdate?.minCommandWordConfidence(
+                    wakeWord: wakeWord,
+                    capturedViaWakeWord: wasWakeCaptured
+                ) ?? 0.0
+                let confPct = Int((minConf * 100.0).rounded())
+
+                if minConf >= 0.98 && Self.isDirectSleepCommand(resolvedCmd, wakeWord: wakeWord) {
                     if self.activeCloudRefineID == refineID { self.isCommittingCommand = false }
                     self.onSleepListening?()
                     return
                 }
 
-                let minConf = finalUpdate?.minCommandWordConfidence(
-                    wakeWord: wakeWord,
-                    capturedViaWakeWord: wasWakeCaptured
-                ) ?? 1.0
-                let confPct = Int((minConf * 100.0).rounded())
-
-                let shouldRefine = ParakeetLocalSTT.isModelDownloaded()
-                    && !pcmSnapshot.isEmpty
-                    && EarlybirdLocalSTT.shouldRefineWithParakeet(
-                        update: finalUpdate,
-                        commandText: resolvedCmd,
+                var refinedResult: (text: String, latencyMs: Int, label: String)? = nil
+                if let cloudTask = speculativeCloudTask {
+                    refinedResult = await cloudTask.value
+                } else if !pcmSnapshot.isEmpty,
+                          let lateCloud = self.activeCloudBackend(forLocalTranscript: resolvedCmd, minConfidence: minConf),
+                          let raw = await CloudSTTClient.shared.transcribe(
+                              pcm16k: pcmSnapshot,
+                              mode: lateCloud.mode,
+                              apiKey: lateCloud.apiKey,
+                              wakeWord: wakeWord,
+                              contextPrompt: sttCtx.cloudPrompt
+                          ) {
+                    let cleaned = CloudSTTClient.cleanCloudTranscript(
+                        raw.text,
                         wakeWord: wakeWord,
                         capturedViaWakeWord: wasWakeCaptured
                     )
+                    if !cleaned.isEmpty {
+                        refinedResult = (cleaned, raw.latencyMs, lateCloud.mode.shortLabel)
+                    }
+                }
 
-                let refinedResult: (text: String, latencyMs: Int)?
-                if shouldRefine {
-                    if let prestarted = speculativeParakeetTask {
-                        refinedResult = await prestarted.value
-                    } else {
-                        refinedResult = await ParakeetLocalSTT.shared.transcribe(
-                            pcm16k: pcmSnapshot,
+                if refinedResult == nil {
+                    let shouldRefine = ParakeetLocalSTT.isModelDownloaded()
+                        && !pcmSnapshot.isEmpty
+                        && EarlybirdLocalSTT.shouldRefineWithParakeet(
+                            update: finalUpdate,
+                            commandText: resolvedCmd,
                             wakeWord: wakeWord,
                             capturedViaWakeWord: wasWakeCaptured
                         )
+                    if let prestarted = speculativeParakeetTask {
+                        if let pk = await prestarted.value {
+                            refinedResult = (pk.text, pk.latencyMs, "Parakeet")
+                        }
+                    } else if shouldRefine,
+                              let pk = await ParakeetLocalSTT.shared.transcribe(
+                                  pcm16k: pcmSnapshot,
+                                  wakeWord: wakeWord,
+                                  capturedViaWakeWord: wasWakeCaptured,
+                                  memorySnippet: sttCtx.memorySnippet,
+                                  frontmostApp: sttCtx.frontmostApp
+                              ) {
+                        refinedResult = (pk.text, pk.latencyMs, "Parakeet")
                     }
-                } else {
-                    speculativeParakeetTask?.cancel()
-                    refinedResult = nil
                 }
 
                 if let r = refinedResult {
                     guard !Task.isCancelled, self.activeCloudRefineID == refineID else { return }
-                    let ebCmdWords = finalUpdate?.commandWords(
-                        wakeWord: wakeWord,
-                        capturedViaWakeWord: wasWakeCaptured
-                    ) ?? []
-                    let mergedCandidate: String = ebCmdWords.isEmpty
-                        ? r.text
-                        : EarlybirdLocalSTT.mergeParakeetSpan(
-                            earlybirdWords: ebCmdWords,
-                            parakeetText: r.text,
-                            confidenceThreshold: EarlybirdLocalSTT.highConfidenceThreshold
-                        )
-                    let chosen = Self.selectBestRefinedTranscript(apple: resolvedCmd, refined: mergedCandidate)
+                    // Prefer the full Parakeet/Cloud transcript (keeping only the >35% clipping guard)
+                    // instead of span-splicing over confident-but-wrong Earlybird 4-bit words.
+                    let chosen = Self.selectBestRefinedTranscript(apple: resolvedCmd, refined: r.text)
                     if chosen.usedRefined {
-                        AppState.shared.appendLog("STT (Earlybird \(confPct)% + Parakeet span \(r.latencyMs)ms): \(chosen.text)")
+                        AppState.shared.appendLog("STT (Earlybird \(confPct)% -> \(r.label) \(r.latencyMs)ms): \(chosen.text)")
                     } else {
-                        AppState.shared.appendLog("STT (kept Earlybird \(confPct)% — Parakeet clipped '\(r.text)'): \(chosen.text)")
+                        AppState.shared.appendLog("STT (kept Earlybird \(confPct)% — \(r.label) clipped '\(r.text)'): \(chosen.text)")
                     }
                     self.isCommittingCommand = false
+                    if Self.isDirectSleepCommand(chosen.text, wakeWord: wakeWord) {
+                        self.onSleepListening?()
+                        return
+                    }
                     self.lastCommittedWAVData = wavForDecision
                     if !chosen.text.isEmpty {
                         self.dispatchFinalText(chosen.text, openSession: fromOpenSession, pttMode: activePTTMode)
@@ -2695,6 +2901,10 @@ public final class WakeAndSTTManager {
                 } else {
                     guard !Task.isCancelled, self.activeCloudRefineID == refineID else { return }
                     self.isCommittingCommand = false
+                    if Self.isDirectSleepCommand(resolvedCmd, wakeWord: wakeWord) {
+                        self.onSleepListening?()
+                        return
+                    }
                     guard !resolvedCmd.isEmpty else {
                         if !JarvisOrchestrator.shared.hasRunningTask {
                             AppState.shared.phase = .sleeping
@@ -2742,15 +2952,25 @@ public final class WakeAndSTTManager {
                     refined = await ParakeetLocalSTT.shared.transcribe(
                         pcm16k: pcmSnapshot,
                         wakeWord: wakeWord,
-                        capturedViaWakeWord: wasWakeCaptured
+                        capturedViaWakeWord: wasWakeCaptured,
+                        memorySnippet: sttCtx.memorySnippet,
+                        frontmostApp: sttCtx.frontmostApp
                     )
-                case .openAI(let apiKey):
-                    backendLabel = "OpenAI"
+                case .openAI(let apiKey), .groq(let apiKey):
+                    let cloudMode: STTProviderMode
+                    if case .groq = backend {
+                        cloudMode = .groq
+                        backendLabel = "Groq"
+                    } else {
+                        cloudMode = .openAI
+                        backendLabel = "OpenAI"
+                    }
                     if let raw = await CloudSTTClient.shared.transcribe(
                         pcm16k: pcmSnapshot,
-                        mode: .openAI,
+                        mode: cloudMode,
                         apiKey: apiKey,
-                        wakeWord: wakeWord
+                        wakeWord: wakeWord,
+                        contextPrompt: sttCtx.cloudPrompt
                     ) {
                         let cleaned = CloudSTTClient.cleanCloudTranscript(
                             raw.text,
@@ -2794,24 +3014,40 @@ public final class WakeAndSTTManager {
     private enum RefinementBackend: Sendable {
         case parakeet
         case openAI(apiKey: String)
+        case groq(apiKey: String)
     }
 
     private func shouldUseSpeculativeDraft() -> Bool {
         switch AppState.shared.sttMode {
         case .appleLocal:
             return true
-        case .earlybird:
-            if !AppState.shared.isParakeetInstalled { return true }
-            guard let update = latestEarlybirdUpdate, !update.words.isEmpty else { return false }
-            let minConf = update.minCommandWordConfidence(
-                wakeWord: AppState.shared.wakeWord,
-                capturedViaWakeWord: capturedViaWakeWord
-            )
-            return minConf >= EarlybirdLocalSTT.highConfidenceThreshold
-        case .parakeet:
+        case .earlybird, .parakeet:
             return !AppState.shared.isParakeetInstalled
         case .openAI:
             return !AppState.shared.hasOpenAIKey
+        case .groq:
+            return !AppState.shared.hasGroqKey
+        }
+    }
+
+    private func activeCloudBackend(
+        forLocalTranscript localCmd: String,
+        minConfidence: Float
+    ) -> (mode: STTProviderMode, apiKey: String)? {
+        let mode = AppState.shared.sttMode
+        guard mode.isCloud else { return nil }
+        if minConfidence >= 0.98 && Self.shouldSkipCloudRefine(for: localCmd) {
+            return nil
+        }
+        switch mode {
+        case .openAI:
+            guard let key = KeychainStore.load(.openAI), !key.isEmpty else { return nil }
+            return (.openAI, key)
+        case .groq:
+            guard let key = KeychainStore.load(.groq), !key.isEmpty else { return nil }
+            return (.groq, key)
+        default:
+            return nil
         }
     }
 
@@ -2828,6 +3064,9 @@ public final class WakeAndSTTManager {
         case .openAI:
             guard let key = KeychainStore.load(.openAI), !key.isEmpty else { return nil }
             return .openAI(apiKey: key)
+        case .groq:
+            guard let key = KeychainStore.load(.groq), !key.isEmpty else { return nil }
+            return .groq(apiKey: key)
         }
     }
 
@@ -3608,6 +3847,9 @@ public final class WakeAndSTTManager {
                 "gervis", "jovis", "javis", "javas", "chvis", "jarv"
             ]
         }
+        if base == "benson" {
+            return ["benson's", "benson", "bensen", "bensin", "bentsen", "bentson"]
+        }
         guard !base.isEmpty else { return [] }
         return [base]
     }
@@ -3618,6 +3860,9 @@ public final class WakeAndSTTManager {
         let base = wakeWord.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if base == "jarvis" {
             return ["drivers", "office", "travis", "davis", "chavis", "jovis"]
+        }
+        if base == "benson" {
+            return ["penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson"]
         }
         return []
     }

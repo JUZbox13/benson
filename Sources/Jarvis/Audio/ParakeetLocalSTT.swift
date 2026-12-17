@@ -1,4 +1,5 @@
 import Accelerate
+import Darwin
 import FluidAudio
 import Foundation
 import os
@@ -12,6 +13,7 @@ private actor ParakeetModelWorker {
     private var loadGeneration: UInt64 = 0
     private var activeTranscriptions: Int = 0
     private var pendingUnload: Bool = false
+    private var appliedVocabularyKey: String = ""
 
     func isLoaded() -> Bool {
         manager != nil && !pendingUnload
@@ -27,6 +29,7 @@ private actor ParakeetModelWorker {
             await old.cleanup()
         }
         manager = newManager
+        appliedVocabularyKey = ""
     }
 
     func warmLoadIfInstalled(version: AsrModelVersion) async throws -> Bool {
@@ -40,12 +43,27 @@ private actor ParakeetModelWorker {
         return true
     }
 
-    func transcribePCM16(_ pcm16k: [Int16], version: AsrModelVersion) async throws -> String {
+    func transcribePCM16(
+        _ pcm16k: [Int16],
+        version: AsrModelVersion,
+        vocabulary: [CustomVocabularyTerm] = [],
+        vocabularyKey: String = ""
+    ) async throws -> String {
         let samples = ParakeetLocalSTT.pcm16ToFloat(pcm16k)
-        return try await transcribe(samples, version: version)
+        return try await transcribe(
+            samples,
+            version: version,
+            vocabulary: vocabulary,
+            vocabularyKey: vocabularyKey
+        )
     }
 
-    func transcribe(_ samples: [Float], version: AsrModelVersion) async throws -> String {
+    func transcribe(
+        _ samples: [Float],
+        version: AsrModelVersion,
+        vocabulary: [CustomVocabularyTerm] = [],
+        vocabularyKey: String = ""
+    ) async throws -> String {
         pendingUnload = false
         let mgr: AsrManager
         if let existing = manager {
@@ -56,6 +74,11 @@ private actor ParakeetModelWorker {
                 return ""
             }
             mgr = try await loadFromLocalCache(version: version)
+        }
+
+        if activeTranscriptions == 0 && vocabularyKey != appliedVocabularyKey {
+            await mgr.setCustomVocabulary(vocabulary)
+            appliedVocabularyKey = vocabularyKey
         }
 
         activeTranscriptions += 1
@@ -92,6 +115,7 @@ private actor ParakeetModelWorker {
         pendingUnload = false
         if let existing = manager {
             manager = nil
+            appliedVocabularyKey = ""
             await existing.cleanup()
         }
     }
@@ -118,6 +142,7 @@ private actor ParakeetModelWorker {
             }
             activeLoadTask = nil
             manager = loaded
+            appliedVocabularyKey = ""
             return loaded
         } catch {
             if loadGeneration == gen {
@@ -185,8 +210,11 @@ public final class ParakeetLocalSTT {
         guard !state.isParakeetDownloading else { return }
 
         state.isParakeetDownloading = true
-        state.parakeetStatusNote = "Downloading & compiling Parakeet Ultra (~600 MB)…"
+        state.parakeetStatusNote = "Downloading & compiling Parakeet Ultra (~630 MB)…"
         state.appendLog("Parakeet Ultra: starting one-time CoreML download & ANE compile")
+        if state.useSileroVAD && !SileroVADController.isModelCachedOnDisk() {
+            SileroVADController.shared.downloadAndLoad()
+        }
 
         let version = Self.modelVersion
         downloadTask?.cancel()
@@ -281,11 +309,14 @@ public final class ParakeetLocalSTT {
     }
 
     /// Transcribe a 16 kHz mono Int16 speech clip on-device via Parakeet Ultra CoreML ANE.
-    /// Returns `nil` if the model is not installed or fails so caller falls back seamlessly to Apple Speech.
+    /// Applies a tight curated decode-time custom vocabulary (wake word, apps, redacted memory names) by default.
+    /// Returns `nil` if the model is not installed or fails so caller falls back seamlessly to the local transcript.
     public func transcribe(
         pcm16k: [Int16],
         wakeWord: String,
-        capturedViaWakeWord: Bool
+        capturedViaWakeWord: Bool,
+        memorySnippet: String? = nil,
+        frontmostApp: String? = nil
     ) async -> (text: String, latencyMs: Int)? {
         guard Self.isModelDownloaded(), pcm16k.count >= 3_200 else {
             return nil
@@ -294,10 +325,24 @@ public final class ParakeetLocalSTT {
         let clock = ContinuousClock()
         let start = clock.now
         let version = Self.modelVersion
+        let vocab = Self.buildCustomVocabulary(
+            wakeWord: wakeWord,
+            memorySnippet: memorySnippet,
+            frontmostApp: frontmostApp
+        )
+        let vocabKey = vocab.map { term in
+            let aliasPart = (term.aliases ?? []).joined(separator: ",")
+            return "\(term.textLowercased):\(aliasPart)"
+        }.joined(separator: "|")
 
         do {
             // Convert PCM16 -> Float32 + AGC off @MainActor inside ParakeetModelWorker
-            let raw = try await worker.transcribePCM16(pcm16k, version: version)
+            let raw = try await worker.transcribePCM16(
+                pcm16k,
+                version: version,
+                vocabulary: vocab,
+                vocabularyKey: vocabKey
+            )
             AppState.shared.isParakeetLoadedInRAM = await worker.isLoaded()
             let cleaned = CloudSTTClient.cleanCloudTranscript(
                 raw,
@@ -318,11 +363,162 @@ public final class ParakeetLocalSTT {
         }
     }
 
-    // MARK: - Pure Audio Prep Helper (Tested)
+    // MARK: - Curated Custom Vocabulary & Robust AGC Helpers (Tested)
+
+    private nonisolated static let coreVocabularyTerms: [String] = [
+        "Benson", "Skydive", "WhatsApp", "YouTube", "GitHub", "OpenAI", "Anthropic",
+        "Claude", "ChatGPT", "Parakeet", "Earlybird", "Figma", "Notion", "Linear",
+        "Spotify", "Slack", "Discord", "Telegram", "Vercel", "Ollama", "Obsidian",
+        "Raycast", "Cursor", "Ghostty", "Safari", "Firefox", "LinkedIn", "Wikipedia"
+    ]
+
+    private nonisolated static let memoryStopwords: Set<String> = [
+        "prefer", "always", "never", "remember", "using", "usually", "default", "please",
+        "about", "after", "before", "their", "there", "these", "those", "where", "which",
+        "while", "would", "could", "should", "monday", "tuesday", "wednesday", "thursday",
+        "friday", "saturday", "sunday", "january", "february", "march", "april", "june",
+        "july", "august", "september", "october", "november", "december", "today", "tomorrow",
+        "redacted", "secret", "email", "phone", "browser", "desktop", "laptop", "window",
+        "screen", "light", "dark", "mode", "mac", "macos", "apple", "user", "name", "work", "home"
+    ]
+
+    /// Extracts a small, deduplicated list of distinctive terms (wake word, frontmost app, core apps,
+    /// and capitalized proper nouns from `memory.md`) suitable for greedy TDT biasing and cloud STT prompts.
+    /// Avoids short all-caps acronyms (<= 3 chars) so greedy TDT decoding never over-fires on single letters.
+    public nonisolated static func extractVocabularyStrings(
+        wakeWord: String,
+        memorySnippet: String?,
+        frontmostApp: String?,
+        maxTerms: Int = 36
+    ) -> [String] {
+        var seen: Set<String> = []
+        var out: [String] = []
+        let cap = max(1, min(maxTerms, 48))
+
+        func isSafeTerm(_ raw: String, allowShortWake: Bool = false) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            let letters = trimmed.filter(\.isLetter)
+            guard letters.count >= (allowShortWake ? 3 : 4), trimmed.count <= 32 else { return false }
+            let isAllCaps = !letters.isEmpty && letters.allSatisfy(\.isUppercase)
+            if isAllCaps && letters.count <= 4 { return false }
+            return true
+        }
+
+        func appendIfNew(_ raw: String, allowShortWake: Bool = false) {
+            guard out.count < cap else { return }
+            let trimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            guard isSafeTerm(trimmed, allowShortWake: allowShortWake) else { return }
+            let key = trimmed.lowercased()
+            guard !memoryStopwords.contains(key), seen.insert(key).inserted else { return }
+            out.append(trimmed)
+        }
+
+        let cleanWake = wakeWord.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanWake.isEmpty {
+            let titled = cleanWake.prefix(1).uppercased() + cleanWake.dropFirst()
+            appendIfNew(titled, allowShortWake: true)
+        }
+
+        if let app = frontmostApp?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
+            appendIfNew(app)
+        }
+
+        // Pull up to 10 capitalized proper nouns / brand names from redacted personal memory
+        if let snippet = memorySnippet, !snippet.isEmpty {
+            var addedFromMemory = 0
+            let tokens = snippet.split { !$0.isLetter && $0 != "'" && $0 != "-" }
+            for tokSub in tokens {
+                guard addedFromMemory < 10, out.count < cap else { break }
+                let tok = String(tokSub)
+                guard let first = tok.first, first.isUppercase else { continue }
+                let before = out.count
+                appendIfNew(tok)
+                if out.count > before { addedFromMemory += 1 }
+            }
+        }
+
+        for term in coreVocabularyTerms {
+            appendIfNew(term)
+        }
+        return out
+    }
+
+    public nonisolated static func buildCustomVocabulary(
+        wakeWord: String,
+        memorySnippet: String?,
+        frontmostApp: String?,
+        maxTerms: Int = 36
+    ) -> [CustomVocabularyTerm] {
+        let strings = extractVocabularyStrings(
+            wakeWord: wakeWord,
+            memorySnippet: memorySnippet,
+            frontmostApp: frontmostApp,
+            maxTerms: maxTerms
+        )
+        let wakeLower = wakeWord.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return strings.map { term in
+            if !wakeLower.isEmpty && term.lowercased() == wakeLower {
+                let aliases = WakeAndSTTManager.wakeWordVariants(for: wakeWord)
+                    .filter { $0.lowercased() != wakeLower && !$0.contains("'") && $0.count >= 4 }
+                let limited = Array(aliases.prefix(4))
+                return CustomVocabularyTerm(text: term, aliases: limited.isEmpty ? nil : limited)
+            }
+            return CustomVocabularyTerm(text: term)
+        }
+    }
+
+    /// Smooth `tanh` soft-clipper above `0.85` so transient clicks/pops never hard-clip when AGC boosts quiet speech.
+    public nonisolated static func softClip(_ x: Float) -> Float {
+        let a = abs(x)
+        let knee: Float = 0.85
+        guard a > knee else { return x }
+        let headroom: Float = 1.0 - knee
+        return copysignf(knee + headroom * tanhf((a - knee) / headroom), x)
+    }
+
+    /// Computes AGC gain from the ~99.5th-percentile active magnitude instead of raw peak,
+    /// so a single keyboard click or lip-smack never disables gain for a quiet utterance.
+    public nonisolated static func computeRobustGain(
+        activeRMS: Float,
+        histogram: [Int],
+        activeCount: Int,
+        targetRMS: Float = 0.12,
+        maxGain: Float = 12.0,
+        targetCeiling: Float = 0.88
+    ) -> Float {
+        guard activeCount > 0, activeRMS > 0.0012, !histogram.isEmpty else {
+            return 1.0
+        }
+        let bins = histogram.count
+        let targetRank = max(1, Int((Double(activeCount) * 0.995).rounded(.up)))
+        var cumulative = 0
+        var p995: Float = 1.0
+        for b in 0..<bins {
+            cumulative += histogram[b]
+            if cumulative >= targetRank {
+                p995 = Float(b + 1) / Float(bins)
+                break
+            }
+        }
+        var robustSqSum: Double = 0
+        var robustCount = 0
+        for b in 0..<bins where histogram[b] > 0 {
+            let mag = min(p995, (Float(b) + 0.5) / Float(bins))
+            robustSqSum += Double(mag * mag) * Double(histogram[b])
+            robustCount += histogram[b]
+        }
+        let effectiveRMS = robustCount > 0 ? Float(sqrt(robustSqSum / Double(robustCount))) : activeRMS
+        guard effectiveRMS > 0.0012 && effectiveRMS < targetRMS else {
+            return 1.0
+        }
+        let desiredGain = targetRMS / effectiveRMS
+        let ceilingGain = targetCeiling / max(0.0015, p995)
+        return max(1.0, min(maxGain, min(desiredGain, ceilingGain)))
+    }
 
     /// Convert 16 kHz mono Int16 PCM into normalized `[-1, 1]` Float32 samples ready for Parakeet TDT:
-    /// - Applies peak-safe Automatic Gain Normalization (target `-18 dBFS` RMS, max `+21.6 dB`, zero clipping)
-    ///   so quiet / relaxed desk-distance speech reaches Parakeet at studio microphone levels!
+    /// - Applies percentile-based Automatic Gain Normalization + soft clipping (target `-18 dBFS` RMS, max `+21.6 dB`)
+    ///   so quiet / relaxed desk-distance speech reaches Parakeet cleanly even when a keyboard click spikes a sample!
     /// - Caps at 15.0s (`240_000` samples) so inference always runs in a single fast ANE pass.
     /// - Appends 100 ms trailing silence so the TDT decoder flushes final syllables cleanly.
     /// - Pads short utterances (< 1.15s) to `minSampleCount` so crisp commands ("open X") never hit `invalidAudioData`.
@@ -357,28 +553,32 @@ public final class ParakeetLocalSTT {
                 vDSP_maxmgv(dstPtr, 1, &maxAbs, n)
             }
 
-            // Boost quiet speech cleanly to ~-18 dBFS (never attenuating loud audio and never amplifying dead silence)
+            // Boost quiet speech cleanly to ~-18 dBFS (ignoring single-sample clicks; never amplifying dead silence)
             if maxAbs > 0.0015 {
+                let bins = 1024
+                var histogram = [Int](repeating: 0, count: bins)
                 var activeSqSum: Double = 0
                 var activeCount = 0
                 for k in 0..<count {
                     let v = dstPtr[k]
-                    if abs(v) > 0.0015 {
+                    let a = abs(v)
+                    if a > 0.0015 {
                         activeSqSum += Double(v) * Double(v)
                         activeCount += 1
+                        let b = min(bins - 1, Int(a * Float(bins)))
+                        histogram[b] += 1
                     }
                 }
                 if activeCount > 0 {
                     let activeRMS = Float(sqrt(activeSqSum / Double(activeCount)))
-                    let targetRMS: Float = 0.12
-                    if activeRMS > 0.0012 && activeRMS < targetRMS {
-                        let desiredGain = targetRMS / activeRMS
-                        let peakSafeGain = 0.88 / maxAbs
-                        var gain = max(1.0, min(12.0, min(desiredGain, peakSafeGain)))
-                        if gain > 1.02 {
-                            let n = vDSP_Length(count)
-                            vDSP_vsmul(dstPtr, 1, &gain, dstPtr, 1, n)
-                            vDSP_vclip(dstPtr, 1, &lo, &hi, dstPtr, 1, n)
+                    let gain = computeRobustGain(
+                        activeRMS: activeRMS,
+                        histogram: histogram,
+                        activeCount: activeCount
+                    )
+                    if gain > 1.02 {
+                        for k in 0..<count {
+                            dstPtr[k] = softClip(dstPtr[k] * gain)
                         }
                     }
                 }

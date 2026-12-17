@@ -6,6 +6,10 @@ import SwiftUI
 private final class HUDPassthroughPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 /// Skydive-inspired click-through transparent desktop overlay (multi-monitor aware):
@@ -23,9 +27,19 @@ public final class HUDOverlayController {
     private struct ScreenPanelEntry {
         let panel: NSPanel
         let cgFrame: CGRect
+        let notchHeight: CGFloat
     }
 
+    /// Optional callback fired when the pointer enters or leaves the interactive reply card (for hover-to-pause).
+    public var onReplyHoverChanged: (@MainActor (Bool) -> Void)?
+
     private var panels: [ScreenPanelEntry] = []
+    private var replyPanel: HUDPassthroughPanel?
+    private var replyHideTask: Task<Void, Never>?
+    private var measuredReplyCardSize: CGSize = .zero
+    private var lastSampledReplyRect: CGRect?
+    private var isReplyHovered: Bool = false
+    private var primaryScreenHeight: CGFloat = 0
     private var observer: NSObjectProtocol?
     private var appSwitchObserver: NSObjectProtocol?
     private var spaceChangeObserver: NSObjectProtocol?
@@ -34,28 +48,73 @@ public final class HUDOverlayController {
     private var hideTasks: [Int: Task<Void, Never>] = [:]
     private weak var boundAppState: AppState?
 
+    private static let replyShadowPad: CGFloat = 20
+    private static let replyMaxCardWidth: CGFloat = 350
+    private static let replyMaxCardHeight: CGFloat = 360
+
     private init() {}
 
     public func start(appState: AppState) {
+        if boundAppState !== appState {
+            replyHideTask?.cancel()
+            replyHideTask = nil
+            replyPanel?.orderOut(nil)
+            replyPanel?.close()
+            replyPanel = nil
+            measuredReplyCardSize = .zero
+            lastSampledReplyRect = nil
+            if isReplyHovered {
+                isReplyHovered = false
+                onReplyHoverChanged?(false)
+            }
+        }
         boundAppState = appState
         rebuildOverlays(appState: appState)
 
         cancellables.removeAll()
         appState.$drawings
-            .combineLatest(appState.$replyText, appState.$replyAnchorPoint, appState.$pendingConfirmation)
+            .combineLatest(appState.$pendingConfirmation)
             .combineLatest(CursorOverlayState.shared.$agentCursorPoint)
             .combineLatest(GuideModeController.shared.$activeSteps, GuideModeController.shared.$currentStepIndex)
             .sink { [weak self] combined, steps, stepIdx in
-                let ((drawings, replyText, replyAnchor, pendingConfirm), cursorPoint) = combined
+                let ((drawings, pendingConfirm), cursorPoint) = combined
                 let currentGuide = (stepIdx >= 0 && stepIdx < steps.count) ? steps[stepIdx] : nil
                 self?.syncPanelVisibility(
                     drawings: drawings,
-                    replyText: replyText,
-                    replyAnchor: replyAnchor,
                     pendingConfirm: pendingConfirm,
                     cursorPoint: cursorPoint,
                     guideStep: currentGuide
                 )
+            }
+            .store(in: &cancellables)
+
+        // Compact interactive reply card panel lives independently from full-screen drawing overlays
+        // so text-only replies never wake a full-screen 5K backing store or block clicks elsewhere.
+        appState.$drawings
+            .combineLatest(appState.$replyText, appState.$replyAnchorPoint, appState.$pendingConfirmation)
+            .combineLatest(GuideModeController.shared.$activeSteps, GuideModeController.shared.$currentStepIndex)
+            .sink { [weak self] replyState, steps, stepIdx in
+                let (drawings, replyText, replyAnchor, pendingConfirm) = replyState
+                let guideActive = !steps.isEmpty && stepIdx >= 0 && stepIdx < steps.count
+                self?.syncReplyPanel(
+                    appState: appState,
+                    drawings: drawings,
+                    replyText: replyText,
+                    replyAnchor: replyAnchor,
+                    pendingConfirm: pendingConfirm,
+                    guideActive: guideActive
+                )
+            }
+            .store(in: &cancellables)
+
+        appState.$phase
+            .combineLatest(appState.$isScreenRecording, appState.$screenRecordingCountdown, appState.$canUndoLastTask)
+            .combineLatest(appState.$backgroundPiPThumbnail)
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _ in
+                guard let self, appState.replyText != nil else { return }
+                self.syncReplyPanelFromCurrentState(appState: appState)
             }
             .store(in: &cancellables)
 
@@ -67,6 +126,7 @@ public final class HUDOverlayController {
                 for entry in self.panels {
                     entry.panel.sharingType = sharing
                 }
+                self.replyPanel?.sharingType = sharing
             }
             .store(in: &cancellables)
 
@@ -136,8 +196,15 @@ public final class HUDOverlayController {
         panels.removeAll()
 
         let screens = NSScreen.screens
-        guard !screens.isEmpty else { return }
+        guard !screens.isEmpty else {
+            primaryScreenHeight = 0
+            replyHideTask?.cancel()
+            replyHideTask = nil
+            replyPanel?.orderOut(nil)
+            return
+        }
         let primaryHeight = screens[0].frame.height
+        primaryScreenHeight = primaryHeight
 
         let allCGFrames: [CGRect] = screens.map { screen in
             CGRect(
@@ -180,26 +247,270 @@ public final class HUDOverlayController {
             host.autoresizingMask = [.width, .height]
             panel.contentView = host
             // Keep panels ordered out when idle so macOS WindowServer holds 0 VRAM backing store!
-            panels.append(ScreenPanelEntry(panel: panel, cgFrame: cgFrame))
+            panels.append(ScreenPanelEntry(panel: panel, cgFrame: cgFrame, notchHeight: screen.safeAreaInsets.top))
         }
 
         syncPanelVisibility(
             drawings: appState.drawings,
-            replyText: appState.replyText,
-            replyAnchor: appState.replyAnchorPoint,
             pendingConfirm: appState.pendingConfirmation,
             cursorPoint: CursorOverlayState.shared.agentCursorPoint,
             guideStep: GuideModeController.shared.currentStep
         )
+        syncReplyPanelFromCurrentState(appState: appState)
     }
 
-    private func screenNeedsVisibility(
-        idx: Int,
-        cgFrame: CGRect,
-        allCGFrames: [CGRect],
+    /// Converts a screen-local top-left center coordinate into an AppKit global bottom-left `NSRect`
+    /// padded symmetrically by `shadowPad` so the card's drop shadow is never clipped by the panel bounds.
+    public nonisolated static func replyPanelAppKitFrame(
+        localCenter: CGPoint,
+        in cgScreenFrame: CGRect,
+        cardSize: CGSize,
+        primaryScreenHeight: CGFloat,
+        shadowPad: CGFloat = 20
+    ) -> NSRect {
+        let panelW = ceil(max(1, cardSize.width)) + shadowPad * 2
+        let panelH = ceil(max(1, cardSize.height)) + shadowPad * 2
+        let cgCenterX = cgScreenFrame.minX + localCenter.x
+        let cgCenterY = cgScreenFrame.minY + localCenter.y
+        let originX = (cgCenterX - panelW * 0.5).rounded()
+        let originY = (primaryScreenHeight - cgCenterY - panelH * 0.5).rounded()
+        return NSRect(x: originX, y: originY, width: panelW, height: panelH)
+    }
+
+    private func ensureReplyPanel(appState: AppState) -> HUDPassthroughPanel {
+        if let existing = replyPanel { return existing }
+        let initialSize = NSSize(
+            width: Self.replyMaxCardWidth + Self.replyShadowPad * 2,
+            height: 110 + Self.replyShadowPad * 2
+        )
+        let panel = HUDPassthroughPanel(
+            contentRect: NSRect(origin: .zero, size: initialSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .statusBar
+        panel.sharingType = appState.stealthOnScreenShare ? .none : .readOnly
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.isReleasedWhenClosed = false
+
+        let rootView = HUDReplyPanelView(
+            appState: appState,
+            maxCardWidth: Self.replyMaxCardWidth,
+            maxCardHeight: Self.replyMaxCardHeight,
+            onHoverChanged: { [weak self] hovering in
+                self?.handleReplyHoverChanged(hovering)
+            },
+            onSizeChanged: { [weak self] size in
+                Task { @MainActor in
+                    self?.handleReplyCardSizeChanged(size)
+                }
+            }
+        )
+        let host = NSHostingView(rootView: rootView)
+        host.sizingOptions = []
+        host.frame = NSRect(origin: .zero, size: initialSize)
+        host.autoresizingMask = [.width, .height]
+        panel.contentView = host
+        self.replyPanel = panel
+        return panel
+    }
+
+    private func handleReplyHoverChanged(_ hovering: Bool) {
+        guard isReplyHovered != hovering else { return }
+        isReplyHovered = hovering
+        onReplyHoverChanged?(hovering)
+    }
+
+    private func handleReplyCardSizeChanged(_ size: CGSize) {
+        let clamped = CGSize(
+            width: min(Self.replyMaxCardWidth, max(1, size.width)),
+            height: min(Self.replyMaxCardHeight, max(1, size.height))
+        )
+        guard abs(clamped.width - measuredReplyCardSize.width) > 0.5
+            || abs(clamped.height - measuredReplyCardSize.height) > 0.5 else {
+            return
+        }
+        measuredReplyCardSize = clamped
+        if let appState = boundAppState {
+            syncReplyPanelFromCurrentState(appState: appState)
+        }
+    }
+
+    private func syncReplyPanelFromCurrentState(appState: AppState) {
+        syncReplyPanel(
+            appState: appState,
+            drawings: appState.drawings,
+            replyText: appState.replyText,
+            replyAnchor: appState.replyAnchorPoint,
+            pendingConfirm: appState.pendingConfirmation,
+            guideActive: GuideModeController.shared.isActive
+        )
+    }
+
+    private func contextualReplyPosition(
+        for globalAnchor: CGPoint,
+        in entry: ScreenPanelEntry,
+        drawings: [HUDDrawing],
+        cardSize: CGSize
+    ) -> CGPoint {
+        let expanded = entry.cgFrame.insetBy(dx: -80, dy: -80)
+        let localDrawings = drawings.filter { expanded.contains(CGPoint(x: $0.x, y: $0.y)) }
+        var union: CGRect?
+        if let first = localDrawings.first {
+            var u = HUDCanvasView.drawingRectLocal(for: first, in: entry.cgFrame)
+            for item in localDrawings.dropFirst() {
+                u = u.union(HUDCanvasView.drawingRectLocal(for: item, in: entry.cgFrame))
+            }
+            union = u
+        }
+        let anchorLocal = CGPoint(
+            x: globalAnchor.x - entry.cgFrame.minX,
+            y: globalAnchor.y - entry.cgFrame.minY
+        )
+        return HUDCanvasView.clampedReplyCenter(
+            union: union,
+            anchorLocal: anchorLocal,
+            cardSize: cardSize,
+            screenSize: entry.cgFrame.size,
+            notchHeight: entry.notchHeight
+        )
+    }
+
+    private func syncReplyPanel(
+        appState: AppState,
         drawings: [HUDDrawing],
         replyText: String?,
         replyAnchor: CGPoint?,
+        pendingConfirm: PendingConfirmation?,
+        guideActive: Bool
+    ) {
+        let hasReply = (pendingConfirm == nil) && !(replyText?.isEmpty ?? true)
+        let targetEntry: ScreenPanelEntry?
+        var isAnchoredOnTarget = false
+        if hasReply, !panels.isEmpty {
+            if let anchor = replyAnchor,
+               let match = panels.first(where: { $0.cgFrame.contains(anchor) }) {
+                targetEntry = match
+                isAnchoredOnTarget = true
+            } else if HUDCanvasView.shouldShowBottomCenterFallback(
+                anchor: replyAnchor,
+                allScreenFrames: panels.map(\.cgFrame),
+                isPrimaryScreen: true
+            ) {
+                targetEntry = panels[0]
+            } else {
+                targetEntry = nil
+            }
+        } else {
+            targetEntry = nil
+        }
+
+        guard let entry = targetEntry else {
+            if isReplyHovered {
+                isReplyHovered = false
+                onReplyHoverChanged?(false)
+            }
+            guard let panel = replyPanel, panel.isVisible else {
+                measuredReplyCardSize = .zero
+            lastSampledReplyRect = nil
+                return
+            }
+            // Immediately release mouse events so fading reply cards never intercept clicks.
+            panel.ignoresMouseEvents = true
+            if pendingConfirm != nil {
+                replyHideTask?.cancel()
+                replyHideTask = nil
+                panel.orderOut(nil)
+                measuredReplyCardSize = .zero
+            lastSampledReplyRect = nil
+            } else if replyHideTask == nil {
+                replyHideTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 280_000_000)
+                    guard !Task.isCancelled, let self, let state = self.boundAppState else { return }
+                    self.replyHideTask = nil
+                    let stillHasReply = (state.pendingConfirmation == nil) && !(state.replyText?.isEmpty ?? true)
+                    if !stillHasReply {
+                        self.replyPanel?.orderOut(nil)
+                        self.measuredReplyCardSize = .zero
+                        self.lastSampledReplyRect = nil
+                    }
+                }
+            }
+            return
+        }
+
+        replyHideTask?.cancel()
+        replyHideTask = nil
+
+        let cardSize = (measuredReplyCardSize.width > 1 && measuredReplyCardSize.height > 1)
+            ? measuredReplyCardSize
+            : CGSize(width: Self.replyMaxCardWidth, height: 96)
+
+        let localCenter: CGPoint
+        if isAnchoredOnTarget, let anchor = replyAnchor {
+            localCenter = contextualReplyPosition(for: anchor, in: entry, drawings: drawings, cardSize: cardSize)
+        } else {
+            let statusActive = HUDCanvasView.isStatusWidgetActive(appState: appState, guideActive: guideActive)
+            let desiredTop = HUDCanvasView.topReplyOffset(
+                notchHeight: entry.notchHeight,
+                statusWidgetActive: statusActive,
+                hasBackgroundPiP: appState.backgroundPiPThumbnail != nil
+            )
+            let minTop = max(entry.notchHeight, 26) + 20
+            let maxTop = max(minTop, entry.cgFrame.height - HUDCanvasView.replyBottomSafe - cardSize.height)
+            let localTop = min(desiredTop, maxTop)
+            localCenter = CGPoint(x: entry.cgFrame.width * 0.5, y: localTop + cardSize.height * 0.5)
+        }
+
+        let primaryH = primaryScreenHeight > 0
+            ? primaryScreenHeight
+            : (NSScreen.screens.first?.frame.height ?? entry.cgFrame.height)
+        let targetFrame = Self.replyPanelAppKitFrame(
+            localCenter: localCenter,
+            in: entry.cgFrame,
+            cardSize: cardSize,
+            primaryScreenHeight: primaryH,
+            shadowPad: Self.replyShadowPad
+        )
+
+        let panel = ensureReplyPanel(appState: appState)
+        panel.sharingType = appState.stealthOnScreenShare ? .none : .readOnly
+        panel.ignoresMouseEvents = false
+        if panel.frame != targetFrame {
+            panel.setFrame(targetFrame, display: true)
+        }
+        let cardCGRect = CGRect(
+            x: entry.cgFrame.minX + localCenter.x - cardSize.width * 0.5,
+            y: entry.cgFrame.minY + localCenter.y - cardSize.height * 0.5,
+            width: cardSize.width,
+            height: cardSize.height
+        )
+        let shouldResample: Bool = {
+            guard let prev = lastSampledReplyRect else { return true }
+            return abs(prev.midX - cardCGRect.midX) > 16
+                || abs(prev.midY - cardCGRect.midY) > 16
+                || abs(prev.width - cardCGRect.width) > 32
+                || abs(prev.height - cardCGRect.height) > 32
+        }()
+        if shouldResample {
+            lastSampledReplyRect = cardCGRect
+            Task { @MainActor in
+                appState.refreshReplySurfaceLuminance(in: cardCGRect)
+            }
+        }
+        if !panel.isVisible {
+            panel.orderFrontRegardless()
+        }
+    }
+
+    private func screenNeedsVisibility(
+        cgFrame: CGRect,
+        drawings: [HUDDrawing],
         pendingConfirm: PendingConfirmation?,
         cursorPoint: CGPoint?,
         guideStep: GuideModeController.StepItem?
@@ -220,38 +531,19 @@ public final class HUDOverlayController {
                 return true
             }
         }
-        if pendingConfirm == nil, let reply = replyText, !reply.isEmpty {
-            if let anchor = replyAnchor, cgFrame.contains(anchor) {
-                return true
-            }
-            if HUDCanvasView.shouldShowBottomCenterFallback(
-                anchor: replyAnchor,
-                allScreenFrames: allCGFrames,
-                isPrimaryScreen: idx == 0
-            ) {
-                return true
-            }
-        }
         return false
     }
 
     private func syncPanelVisibility(
         drawings: [HUDDrawing],
-        replyText: String?,
-        replyAnchor: CGPoint?,
         pendingConfirm: PendingConfirmation?,
         cursorPoint: CGPoint?,
         guideStep: GuideModeController.StepItem?
     ) {
-        let allFrames = panels.map(\.cgFrame)
         for (idx, entry) in panels.enumerated() {
             let needsVisible = screenNeedsVisibility(
-                idx: idx,
                 cgFrame: entry.cgFrame,
-                allCGFrames: allFrames,
                 drawings: drawings,
-                replyText: replyText,
-                replyAnchor: replyAnchor,
                 pendingConfirm: pendingConfirm,
                 cursorPoint: cursorPoint,
                 guideStep: guideStep
@@ -271,12 +563,8 @@ public final class HUDOverlayController {
                     }
                     self.hideTasks[idx] = nil
                     let stillNeeded = self.screenNeedsVisibility(
-                        idx: idx,
                         cgFrame: self.panels[idx].cgFrame,
-                        allCGFrames: self.panels.map(\.cgFrame),
                         drawings: state.drawings,
-                        replyText: state.replyText,
-                        replyAnchor: state.replyAnchorPoint,
                         pendingConfirm: state.pendingConfirmation,
                         cursorPoint: CursorOverlayState.shared.agentCursorPoint,
                         guideStep: GuideModeController.shared.currentStep
@@ -448,7 +736,9 @@ public struct HUDCanvasView: View {
         return !allScreenFrames.contains { $0.contains(anchor) }
     }
 
-    private var statusWidgetActive: Bool {
+    public nonisolated static let replyBottomSafe: CGFloat = 72
+
+    static func isStatusWidgetActive(appState: AppState, guideActive: Bool) -> Bool {
         appState.phase == .listening
             || appState.phase == .thinking
             || appState.phase == .acting
@@ -456,14 +746,31 @@ public struct HUDCanvasView: View {
             || appState.isScreenRecording
             || (appState.screenRecordingCountdown ?? 0) > 0
             || appState.canUndoLastTask
+            || guideActive
+    }
+
+    public nonisolated static func topReplyOffset(
+        notchHeight: CGFloat,
+        statusWidgetActive: Bool,
+        hasBackgroundPiP: Bool
+    ) -> CGFloat {
+        let notch = max(notchHeight, 26)
+        if statusWidgetActive {
+            return notch + (hasBackgroundPiP ? 248 : 112)
+        }
+        return notch + 20
+    }
+
+    private var statusWidgetActive: Bool {
+        Self.isStatusWidgetActive(appState: appState, guideActive: GuideModeController.shared.isActive)
     }
 
     private var topReplyOffset: CGFloat {
-        let notch = max(notchHeight, 26)
-        if statusWidgetActive {
-            return notch + (appState.backgroundPiPThumbnail != nil ? 248 : 112)
-        }
-        return notch + 20
+        Self.topReplyOffset(
+            notchHeight: notchHeight,
+            statusWidgetActive: statusWidgetActive,
+            hasBackgroundPiP: appState.backgroundPiPThumbnail != nil
+        )
     }
 
     public var body: some View {
@@ -490,110 +797,108 @@ public struct HUDCanvasView: View {
             }
 
             // Layer 2: Zero-lag lockstep custom Jarvis pointer cursor isolated in its own CursorOverlayState view
+            // (The interactive reply card is hosted in HUDOverlayController's compact `replyPanel`.)
             HUDCursorLayerView(cursorState: CursorOverlayState.shared, cgScreenFrame: cgScreenFrame)
-
-            // Layer 3: Skydive pure-black rounded reply card with smooth typewriter reveal
-            // - Anchored right below top-center orb & status pill by default (or off-edge fallback)
-            // - Or floats cleanly beside `replyAnchorPoint` when anchored to a specific screen target
-            if appState.pendingConfirmation == nil, let reply = appState.replyText, !reply.isEmpty {
-                if let anchor = appState.replyAnchorPoint, cgScreenFrame.contains(anchor) {
-                    let pos = contextualReplyPosition(for: anchor)
-                    TypewriterReplyCardView(
-                        fullText: reply,
-                        useLightSurface: appState.replyUseLightSurface,
-                        isStreaming: appState.isReplyStreaming
-                    )
-                    .position(x: pos.x, y: pos.y)
-                    .transition(.scale(scale: 0.94).combined(with: .opacity))
-                } else if Self.shouldShowBottomCenterFallback(
-                    anchor: appState.replyAnchorPoint,
-                    allScreenFrames: allCGScreenFrames,
-                    isPrimaryScreen: showReplyPill
-                ) {
-                    VStack {
-                        TypewriterReplyCardView(
-                            fullText: reply,
-                            useLightSurface: appState.replyUseLightSurface,
-                            isStreaming: appState.isReplyStreaming
-                        )
-                        .padding(.top, topReplyOffset)
-                        Spacer()
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                }
-            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .ignoresSafeArea()
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.replyText != nil)
     }
 
-    private func drawingRectLocal(for item: HUDDrawing) -> CGRect {
+    public nonisolated static func drawingRectLocal(for item: HUDDrawing, in cgScreenFrame: CGRect) -> CGRect {
         let sx = item.x - cgScreenFrame.minX
         let sy = item.y - cgScreenFrame.minY
+        let hasLabel = !(item.label?.isEmpty ?? true)
+        var rect: CGRect
+        let expandsUpwardForLabel: Bool
         switch item.kind {
         case .box, .highlight:
             let w = min(max(item.kind == .box ? 28 : 36, item.width), cgScreenFrame.width - 24)
             let h = min(max(item.kind == .box ? 22 : 20, item.height), cgScreenFrame.height - 48)
             let leftX = min(max(sx, 12), max(12, cgScreenFrame.width - w - 12))
             let topY = min(max(sy, 28), max(28, cgScreenFrame.height - h - 12))
-            return CGRect(x: leftX, y: topY, width: w, height: h)
+            rect = CGRect(x: leftX, y: topY, width: w, height: h)
+            expandsUpwardForLabel = (item.kind == .box)
         case .circle, .ripple:
             let w = min(max(32, item.width), cgScreenFrame.width - 24)
             let h = min(max(32, item.height), cgScreenFrame.height - 48)
             let cx = min(max(sx, w / 2 + 12), max(w / 2 + 12, cgScreenFrame.width - w / 2 - 12))
             let cy = min(max(sy, h / 2 + 28), max(h / 2 + 28, cgScreenFrame.height - h / 2 - 12))
-            return CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
+            rect = CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
+            expandsUpwardForLabel = true
         case .arrow, .line:
             let ex = (item.endX ?? (item.x + 80)) - cgScreenFrame.minX
             let ey = (item.endY ?? item.y) - cgScreenFrame.minY
-            return CGRect(x: min(sx, ex), y: min(sy, ey), width: max(12, abs(ex - sx)), height: max(12, abs(ey - sy)))
+            rect = CGRect(x: min(sx, ex), y: min(sy, ey), width: max(12, abs(ex - sx)), height: max(12, abs(ey - sy)))
+            expandsUpwardForLabel = (item.kind == .arrow)
         case .label:
-            return CGRect(x: sx - 80, y: sy - 18, width: 160, height: 36)
+            rect = CGRect(x: sx - 80, y: sy - 18, width: 160, height: 36)
+            expandsUpwardForLabel = false
         }
+        // Reserve vertical room for the black callout chip rendered above `.circle`/`.ripple`/`.box`/`.arrow`.
+        if hasLabel && expandsUpwardForLabel {
+            let newMinY = max(0, rect.minY - 28)
+            rect = CGRect(x: rect.minX, y: newMinY, width: rect.width, height: rect.maxY - newMinY)
+        }
+        return rect
     }
 
-    private func contextualReplyPosition(for globalAnchor: CGPoint) -> CGPoint {
-        let localX = globalAnchor.x - cgScreenFrame.minX
-        let localY = globalAnchor.y - cgScreenFrame.minY
-        let w = cgScreenFrame.width
-        let h = cgScreenFrame.height
-        let topSafe = max(120, notchHeight + 90)
-        // TypewriterReplyCardView has maxWidth = 350 (half = 175); require 16pt padding on both sides (382pt total)
-        let cardHalfW: CGFloat = 175
-        let sidePad: CGFloat = 16
-        let minSideSpace: CGFloat = cardHalfW * 2 + sidePad * 2
+    private func drawingRectLocal(for item: HUDDrawing) -> CGRect {
+        Self.drawingRectLocal(for: item, in: cgScreenFrame)
+    }
 
-        // When drawings are visible, place the summary card cleanly OUTSIDE the union of all drawings
-        // (preferring open right margin, then left margin, then top-center, then bottom-center) so it never covers them!
-        let localDrawings = drawingsForThisScreen
-        if let first = localDrawings.first {
-            var union = drawingRectLocal(for: first)
-            for item in localDrawings.dropFirst() {
-                union = union.union(drawingRectLocal(for: item))
-            }
+    /// Computes a screen-local top-left center point for the reply card using its actual rendered `cardSize`,
+    /// preferring open right margin -> left margin -> top-center -> bottom-center around `union` and clamping
+    /// both axes to keep the card clear of the notch/`StatusPillController`, side edges, and Dock/bottom edge.
+    public nonisolated static func clampedReplyCenter(
+        union: CGRect?,
+        anchorLocal: CGPoint,
+        cardSize: CGSize,
+        screenSize: CGSize,
+        notchHeight: CGFloat
+    ) -> CGPoint {
+        let w = max(1, screenSize.width)
+        let h = max(1, screenSize.height)
+        let topSafe = max(120, notchHeight + 90)
+        let bottomSafe = replyBottomSafe
+        let sidePad: CGFloat = 16
+        let effectiveW = cardSize.width > 0 ? cardSize.width : 350
+        let effectiveH = cardSize.height > 0 ? cardSize.height : 90
+        let cardHalfW = effectiveW * 0.5
+        let cardHalfH = effectiveH * 0.5
+        let minX = min(w * 0.5, cardHalfW + sidePad)
+        let maxX = max(w * 0.5, w - cardHalfW - sidePad)
+        let minY = topSafe + cardHalfH
+        let maxY = max(minY, h - bottomSafe - cardHalfH)
+        let minSideSpace = effectiveW + sidePad * 2
+
+        if let union, !union.isNull {
             let rightSpace = w - union.maxX
             let leftSpace = union.minX
-            let midY = min(max(union.midY, topSafe + 40), max(topSafe + 40, h - 120))
+            let midY = min(max(union.midY, minY), maxY)
             if rightSpace >= minSideSpace {
-                let cx = min(w - cardHalfW - sidePad, max(union.maxX + cardHalfW + sidePad, union.maxX + rightSpace * 0.5))
+                let cx = min(maxX, max(union.maxX + cardHalfW + sidePad, union.maxX + rightSpace * 0.5))
                 return CGPoint(x: cx, y: midY)
             }
             if leftSpace >= minSideSpace {
-                let cx = max(cardHalfW + sidePad, min(union.minX - cardHalfW - sidePad, leftSpace * 0.5))
+                let cx = max(minX, min(union.minX - cardHalfW - sidePad, leftSpace * 0.5))
                 return CGPoint(x: cx, y: midY)
             }
-            if union.minY >= topSafe + 140 {
-                return CGPoint(x: w * 0.5, y: topSafe + 24)
+            let topGap = union.minY - topSafe
+            if topGap >= effectiveH + sidePad {
+                return CGPoint(x: w * 0.5, y: minY)
             }
-            return CGPoint(x: w * 0.5, y: max(topSafe + 40, h - 108))
+            let bottomGap = (h - bottomSafe) - union.maxY
+            if bottomGap >= effectiveH + sidePad {
+                return CGPoint(x: w * 0.5, y: maxY)
+            }
+            return CGPoint(x: w * 0.5, y: topGap >= bottomGap ? minY : maxY)
         }
 
-        // No drawings (e.g. cursor "this" query): place neatly beside the cursor point
-        let preferredX = localX < w * 0.5 ? (localX + 195) : (localX - 195)
-        let clampedX = min(max(preferredX, 190), max(190, w - 190))
-        let clampedY = min(max(localY, topSafe), max(topSafe, h - 110))
+        // No drawings (e.g. cursor "this" query): place neatly beside the anchor point
+        let preferredOffset = cardHalfW + 20
+        let preferredX = anchorLocal.x < w * 0.5 ? (anchorLocal.x + preferredOffset) : (anchorLocal.x - preferredOffset)
+        let clampedX = min(max(preferredX, minX), maxX)
+        let clampedY = min(max(anchorLocal.y, minY), maxY)
         return CGPoint(x: clampedX, y: clampedY)
     }
 
@@ -605,16 +910,81 @@ public struct HUDCanvasView: View {
     }
 }
 
+private struct ReplyCardSizePreferenceKey: PreferenceKey {
+    static let defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next.width > 0 && next.height > 0 {
+            value = next
+        }
+    }
+}
+
+private struct ReplyBodyHeightPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
+/// Hosts `TypewriterReplyCardView` inside a fixed maximum layout proposal so short replies hug tightly
+/// and long replies can grow cleanly, reporting the card's actual rendered size back via `PreferenceKey`.
+private struct HUDReplyPanelView: View {
+    @ObservedObject var appState: AppState
+    let maxCardWidth: CGFloat
+    let maxCardHeight: CGFloat
+    let onHoverChanged: @MainActor @Sendable (Bool) -> Void
+    let onSizeChanged: @Sendable (CGSize) -> Void
+
+    var body: some View {
+        ZStack {
+            if appState.pendingConfirmation == nil, let reply = appState.replyText, !reply.isEmpty {
+                TypewriterReplyCardView(
+                    fullText: reply,
+                    useLightSurface: appState.replyUseLightSurface,
+                    isStreaming: appState.isReplyStreaming,
+                    onDismiss: { appState.dismissReply() },
+                    onHoverChanged: onHoverChanged
+                )
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: ReplyCardSizePreferenceKey.self, value: proxy.size)
+                    }
+                )
+                .onPreferenceChange(ReplyCardSizePreferenceKey.self) { [onSizeChanged] size in
+                    guard size.width > 0 && size.height > 0 else { return }
+                    onSizeChanged(size)
+                }
+                .transition(.scale(scale: 0.94).combined(with: .opacity))
+            }
+        }
+        .frame(width: maxCardWidth, height: maxCardHeight, alignment: .center)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.replyText != nil)
+    }
+}
+
 /// Adaptive Skydive rounded reply card with smooth ~200 chars/sec typewriter reveal:
 /// - Light backgrounds: pure-black card with crisp white text & sky-blue header
 /// - Dark backgrounds / dark mode apps: crisp inverted white card with jet-black text & deep-blue header
 private struct TypewriterReplyCardView: View {
+    private static let maxBodyHeight: CGFloat = 280
+
     let fullText: String
     let useLightSurface: Bool
     var isStreaming: Bool = false
+    var onDismiss: (@MainActor @Sendable () -> Void)? = nil
+    var onHoverChanged: (@MainActor @Sendable (Bool) -> Void)? = nil
 
     @State private var revealedCount: Int = 0
     @State private var lastFullText: String = ""
+    @State private var isHovered: Bool = false
+    @State private var didCopy: Bool = false
+    @State private var copyResetTask: Task<Void, Never>?
+    @State private var measuredContentHeight: CGFloat = 0
 
     private var visibleText: String {
         guard !isStreaming, revealedCount < fullText.count else { return fullText }
@@ -664,7 +1034,6 @@ private struct TypewriterReplyCardView: View {
                     .lineSpacing(2.5)
                     .foregroundStyle(bodyColor)
                     .multilineTextAlignment(.leading)
-                    .lineLimit(8)
                     .fixedSize(horizontal: false, vertical: true)
             }
         } else {
@@ -673,40 +1042,136 @@ private struct TypewriterReplyCardView: View {
                 .lineSpacing(2.5)
                 .foregroundStyle(bodyColor)
                 .multilineTextAlignment(.leading)
-                .lineLimit(10)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    @ViewBuilder
+    private func measuredTypewriterBlock(hasStructuredHeader: Bool) -> some View {
+        // Measure tightly against `fullText` (hugging short replies snugly instead of stretching to 350pt)
+        // while revealing `visibleText` smoothly with zero horizontal jitter or word-wrap jumps.
+        replyTextContent(fullText, hasStructuredHeader: hasStructuredHeader)
+            .fixedSize(horizontal: false, vertical: true)
+            .hidden()
+            .overlay(alignment: .topLeading) {
+                replyTextContent(visibleText, hasStructuredHeader: hasStructuredHeader)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
     }
 
     var body: some View {
         let fullLines = fullText.components(separatedBy: "\n")
         let hasStructuredHeader = fullText.contains("\n") && fullLines.count >= 2 && !(fullLines.first?.isEmpty ?? true)
         let cornerRadius: CGFloat = isCompactSingleLine ? 20 : 18
+        let needsScroll = measuredContentHeight > Self.maxBodyHeight
 
-        // Measure tightly against `fullText` (hugging short replies snugly instead of stretching to 350pt)
-        // while revealing `visibleText` smoothly with zero horizontal jitter or word-wrap jumps.
-        replyTextContent(fullText, hasStructuredHeader: hasStructuredHeader)
-            .hidden()
-            .overlay(alignment: .topLeading) {
-                replyTextContent(visibleText, hasStructuredHeader: hasStructuredHeader)
+        Group {
+            if needsScroll {
+                ScrollView(.vertical, showsIndicators: true) {
+                    measuredTypewriterBlock(hasStructuredHeader: hasStructuredHeader)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: Self.maxBodyHeight)
+            } else {
+                measuredTypewriterBlock(hasStructuredHeader: hasStructuredHeader)
+                    .frame(maxHeight: Self.maxBodyHeight, alignment: .top)
+                    .clipped()
             }
-            .padding(.horizontal, isCompactSingleLine ? 14 : 16)
-            .padding(.vertical, isCompactSingleLine ? 8.5 : 12)
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(cardFill)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(cardBorderColor, lineWidth: 0.85)
-                    )
-            )
-            .shadow(color: Color.black.opacity(useLightSurface ? 0.42 : 0.32), radius: 14, y: 6)
-            .frame(maxWidth: 350)
-            .task(id: fullText) {
+        }
+        .background(
+            replyTextContent(fullText, hasStructuredHeader: hasStructuredHeader)
+                .fixedSize(horizontal: false, vertical: true)
+                .hidden()
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: ReplyBodyHeightPreferenceKey.self, value: proxy.size.height)
+                    }
+                )
+        )
+        .onPreferenceChange(ReplyBodyHeightPreferenceKey.self) { height in
+            Task { @MainActor in
+                if abs(height - measuredContentHeight) > 0.5 {
+                    measuredContentHeight = height
+                }
+            }
+        }
+        .padding(.horizontal, isCompactSingleLine ? 14 : 16)
+        .padding(.vertical, isCompactSingleLine ? 8.5 : 12)
+        .background(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(cardFill)
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(cardBorderColor, lineWidth: 0.85)
+                )
+        )
+        .overlay(alignment: .topTrailing) {
+            if isHovered {
+                HStack(spacing: 4) {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        _ = NSPasteboard.general.setString(fullText, forType: .string)
+                        didCopy = true
+                        copyResetTask?.cancel()
+                        copyResetTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_200_000_000)
+                            guard !Task.isCancelled else { return }
+                            didCopy = false
+                        }
+                    } label: {
+                        Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(didCopy ? Color(red: 0.36, green: 0.88, blue: 0.54) : bodyColor.opacity(0.84))
+                            .frame(width: 22, height: 22)
+                            .background(
+                                Circle().fill(useLightSurface ? Color.black.opacity(0.08) : Color.white.opacity(0.14))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy reply")
+
+                    if let onDismiss {
+                        Button(action: onDismiss) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(bodyColor.opacity(0.84))
+                                .frame(width: 22, height: 22)
+                                .background(
+                                    Circle().fill(useLightSurface ? Color.black.opacity(0.08) : Color.white.opacity(0.14))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Dismiss")
+                    }
+                }
+                .padding(3)
+                .background(
+                    Capsule()
+                        .fill(cardFill.opacity(0.92))
+                        .overlay(Capsule().strokeBorder(cardBorderColor, lineWidth: 0.6))
+                )
+                .padding(6)
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            }
+        }
+        .shadow(color: Color.black.opacity(useLightSurface ? 0.42 : 0.32), radius: 14, y: 6)
+        .frame(maxWidth: 350)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+            onHoverChanged?(hovering)
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
+        .task(id: fullText) {
             let total = fullText.count
             guard total > 0 else {
                 revealedCount = 0
                 lastFullText = ""
+                didCopy = false
                 return
             }
             if isStreaming {
@@ -721,6 +1186,7 @@ private struct TypewriterReplyCardView: View {
                 return
             }
             lastFullText = fullText
+            didCopy = false
             // Start cleanly with first 2 chars so card opens with substance, then stream at ~200 chars/sec (2 chars / 10ms)
             revealedCount = min(total, 2)
             while revealedCount < total {

@@ -94,10 +94,12 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
         }
     }
 
-    public func show() {
+    public func show(preferredPreviousApp: NSRunningApplication? = nil) {
         // Remember whatever app the user was working in BEFORE stealing focus to type.
-        if let front = NSWorkspace.shared.frontmostApplication,
-           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+        if let preferredPreviousApp {
+            previousApp = preferredPreviousApp
+        } else if let front = NSWorkspace.shared.frontmostApplication,
+                  front.bundleIdentifier != Bundle.main.bundleIdentifier {
             previousApp = front
         }
 

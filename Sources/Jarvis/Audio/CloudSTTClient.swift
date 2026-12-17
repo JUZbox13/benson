@@ -2,14 +2,16 @@ import Foundation
 
 /// Selectable speech-to-text mode:
 /// - `appleLocal`: macOS 26+ on-device `SpeechAnalyzer` (with automatic macOS 14–15 fallback), $0
-/// - `earlybird`: Bundled native Swift + Accelerate `Earlybird-29M` (−90 ms predictive streaming + confidence-gated Parakeet fallback), $0
-/// - `parakeet`: Optional 100% offline CoreML ANE `Parakeet Ultra` (~80–110ms, auto-unloads on 60s sleep), $0
+/// - `earlybird`: Bundled native Swift + Accelerate `Earlybird-29M` (−90 ms predictive streaming + Parakeet Ultra refine when installed), $0
+/// - `parakeet`: Earlybird streaming trigger + 100% offline CoreML ANE `Parakeet Ultra` (~80–110ms, auto-unloads on 60s sleep), $0
 /// - `openAI`: Hybrid cloud refine via OpenAI `gpt-4o-mini-transcribe` (reuses saved OpenAI key)
+/// - `groq`: Fast hybrid cloud refine via Groq `whisper-large-v3-turbo` (~150–300 ms, requires Groq key)
 public enum STTProviderMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case appleLocal = "apple"
     case earlybird = "earlybird"
     case parakeet = "parakeet"
     case openAI = "openai"
+    case groq = "groq"
 
     public var id: String { rawValue }
 
@@ -19,13 +21,25 @@ public enum STTProviderMode: String, CaseIterable, Identifiable, Codable, Sendab
         case .earlybird: return "Earlybird"
         case .parakeet: return "Parakeet"
         case .openAI: return "OpenAI"
+        case .groq: return "Groq"
         }
+    }
+
+    public var isCloud: Bool {
+        self == .openAI || self == .groq
+    }
+
+    /// True for modes that can use bundled Earlybird-29M as the live streaming wake/partial trigger
+    /// (avoiding Apple Speech Recognition permission prompts when Earlybird weights are on disk).
+    public var usesEarlybirdTriggerWhenAvailable: Bool {
+        self != .appleLocal
     }
 
     public var modelID: String? {
         switch self {
         case .appleLocal, .earlybird, .parakeet: return nil
         case .openAI: return "gpt-4o-mini-transcribe"
+        case .groq: return "whisper-large-v3-turbo"
         }
     }
 
@@ -33,6 +47,7 @@ public enum STTProviderMode: String, CaseIterable, Identifiable, Codable, Sendab
         switch self {
         case .appleLocal, .earlybird, .parakeet: return nil
         case .openAI: return URL(string: "https://api.openai.com/v1/audio/transcriptions")
+        case .groq: return URL(string: "https://api.groq.com/openai/v1/audio/transcriptions")
         }
     }
 }
@@ -55,12 +70,13 @@ public final class CloudSTTClient: @unchecked Sendable {
     }
 
     /// Transcribe a 16 kHz mono 16-bit PCM speech clip via Groq or OpenAI. Returns `nil` on error/timeout
-    /// so the caller seamlessly falls back to the local Apple Speech transcript.
+    /// so the caller seamlessly falls back to the local transcript.
     public func transcribe(
         pcm16k: [Int16],
         mode: STTProviderMode,
         apiKey: String,
-        wakeWord: String = "jarvis"
+        wakeWord: String = "benson",
+        contextPrompt: String? = nil
     ) async -> (text: String, latencyMs: Int)? {
         guard let url = mode.endpointURL,
               let model = mode.modelID,
@@ -75,7 +91,10 @@ public final class CloudSTTClient: @unchecked Sendable {
         let normalizedPCM = Self.normalizePCM16kForSTT(pcm16k)
         let wavData = Self.wrapPCM16kMonoInWAV(normalizedPCM)
         let boundary = "JarvisBoundary-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        let promptHint = "Voice command for \(wakeWord) macOS assistant."
+        let trimmedPrompt = contextPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let promptHint = trimmedPrompt.isEmpty
+            ? "Voice command for \(wakeWord) macOS assistant."
+            : String(trimmedPrompt.prefix(480))
         let body = Self.buildMultipartBody(
             wavData: wavData,
             model: model,
@@ -109,31 +128,74 @@ public final class CloudSTTClient: @unchecked Sendable {
 
     // MARK: - Pure Helpers (Tested)
 
-    /// Peak-safe Automatic Gain Normalization for quiet/relaxed voice clips before cloud STT upload
-    /// (targets ~-18 dBFS RMS, max +21.6 dB boost, zero clipping, never amplifies silence).
+    /// Builds a compact, privacy-safe conditioning prompt for cloud STT (`gpt-4o-mini-transcribe` / Groq Whisper)
+    /// using the wake word, active non-blocked app, and redacted proper nouns from personal memory.
+    public static func buildContextPrompt(
+        wakeWord: String,
+        memorySnippet: String?,
+        frontmostApp: String?,
+        extraTerms: [String] = []
+    ) -> String {
+        let cleanWake = wakeWord.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [String] = ["Voice command for \(cleanWake.isEmpty ? "Benson" : cleanWake), a macOS assistant."]
+        if let app = frontmostApp?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
+            parts.append("Active app: \(app).")
+        }
+        var seen: Set<String> = []
+        var terms: [String] = []
+        let candidates = ParakeetLocalSTT.extractVocabularyStrings(
+            wakeWord: cleanWake,
+            memorySnippet: memorySnippet,
+            frontmostApp: frontmostApp,
+            maxTerms: 28
+        ) + extraTerms
+        for raw in candidates {
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard t.count >= 3 else { continue }
+            let key = t.lowercased()
+            if seen.insert(key).inserted {
+                terms.append(t)
+                if terms.count >= 28 { break }
+            }
+        }
+        if !terms.isEmpty {
+            parts.append("Terms: \(terms.joined(separator: ", ")).")
+        }
+        return String(parts.joined(separator: " ").prefix(460))
+    }
+
+    /// Percentile-based Automatic Gain Normalization with soft clipping for quiet/relaxed voice clips
+    /// (targets ~-18 dBFS RMS, max +21.6 dB boost, ignores single-sample clicks/pops, never amplifies silence).
     public static func normalizePCM16kForSTT(_ samples: [Int16]) -> [Int16] {
         guard !samples.isEmpty else { return [] }
         let scale: Float = 1.0 / 32768.0
+        let bins = 1024
+        var histogram = [Int](repeating: 0, count: bins)
         var activeSqSum: Double = 0
         var activeCount = 0
         var maxAbs: Float = 0
         for s in samples {
-            let v = Float(s) * scale
+            let v = max(-1.0, min(1.0, Float(s) * scale))
             let a = abs(v)
             if a > maxAbs { maxAbs = a }
             if a > 0.0015 {
                 activeSqSum += Double(v) * Double(v)
                 activeCount += 1
+                let b = min(bins - 1, Int(a * Float(bins)))
+                histogram[b] += 1
             }
         }
         guard activeCount > 0 && maxAbs > 0.0015 else { return samples }
         let activeRMS = Float(sqrt(activeSqSum / Double(activeCount)))
-        let targetRMS: Float = 0.12
-        guard activeRMS > 0.0012 && activeRMS < targetRMS else { return samples }
-        let gain = max(1.0, min(12.0, min(targetRMS / activeRMS, 0.88 / maxAbs)))
+        let gain = ParakeetLocalSTT.computeRobustGain(
+            activeRMS: activeRMS,
+            histogram: histogram,
+            activeCount: activeCount
+        )
         guard gain > 1.02 else { return samples }
         return samples.map { s in
-            let boosted = max(-32768.0, min(32767.0, (Float(s) * gain).rounded()))
+            let shaped = ParakeetLocalSTT.softClip(Float(s) * scale * gain)
+            let boosted = max(-32768.0, min(32767.0, (shaped * 32768.0).rounded()))
             return Int16(boosted)
         }
     }

@@ -13,8 +13,8 @@ public final class ActionJournal {
     public enum ReversibleEntry: Sendable, Equatable {
         case switchedFromApp(bundleID: String, appName: String)
         case openedURL(url: String)
-        case typedText(charCount: Int)
-        case replacedSelection(charCount: Int)
+        case typedText(charCount: Int, bundleID: String? = nil)
+        case replacedSelection(charCount: Int, bundleID: String? = nil)
         case modifiedClipboard(previousText: String?)
     }
 
@@ -87,7 +87,7 @@ public final class ActionJournal {
         let urls = entries.filter { if case .openedURL = $0 { return true }; return false }.count
         let typed = entries.reduce(0) { acc, e in
             switch e {
-            case .typedText(let n), .replacedSelection(let n): return acc + n
+            case .typedText(let n, _), .replacedSelection(let n, _): return acc + n
             default: return acc
             }
         }
@@ -148,7 +148,17 @@ public final class ActionJournal {
                 if res.ok {
                     undoneParts.append("closed tab")
                 }
-            case .typedText, .replacedSelection:
+            case .typedText(_, let bundleID), .replacedSelection(_, let bundleID):
+                if let bid = bundleID, !bid.isEmpty {
+                    guard !PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bid) else { continue }
+                    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != bid {
+                        guard let targetApp = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first else {
+                            continue
+                        }
+                        _ = targetApp.activate(options: [])
+                        try? await Task.sleep(nanoseconds: 80_000_000)
+                    }
+                }
                 _ = await Task.detached(priority: .high) {
                     InputInjector.shared.pressHotkey(["cmd", "z"])
                 }.value

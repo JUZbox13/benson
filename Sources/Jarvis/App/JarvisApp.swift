@@ -2,18 +2,26 @@ import AppKit
 import Combine
 import SwiftUI
 
+public extension Notification.Name {
+    static let bensonSettingsPopoverClosed = Notification.Name("com.kenveroworks.benson.settingsPopoverClosed")
+}
+
 @MainActor
 public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var cancellables: Set<AnyCancellable> = []
     private var memTimer: Task<Void, Never>?
+    private var appBeforePopover: NSRunningApplication?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         let state = AppState.shared
 
         setupMenuBarAndPopover()
         HUDOverlayController.shared.start(appState: state)
+        HUDOverlayController.shared.onReplyHoverChanged = { paused in
+            AppState.shared.setReplyHoverPaused(paused)
+        }
         StatusPillController.shared.start(appState: state)
 
         WakeAndSTTManager.shared.onCommandReady = { command, fromOpenSession in
@@ -70,21 +78,27 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         )
         InputInjector.shared.startHardwareMonitor()
         SileroVADController.shared.setEnabled(state.useSileroVAD)
+        SmartTurnController.shared.setEnabled(state.useSmartTurn)
 
         Task {
-            let perms = await WakeAndSTTManager.shared.requestPermissions()
+            // Skips Speech Recognition prompt when Earlybird is on disk (.earlybird/.parakeet)
+            // and starts listening once required audio permissions are granted.
+            _ = await WakeAndSTTManager.shared.requestPermissions()
             state.permissions.accessibility = AccessibilityEngine.shared.isTrusted(prompt: false)
             state.permissions.screenRecording = ScreenVisionEngine.shared.hasScreenRecordingPermission()
-            let canUseEarlybirdOnly = (state.sttMode == .earlybird && EarlybirdLocalSTT.isAvailableOnDisk())
-            if perms.mic && (perms.speech || canUseEarlybirdOnly) && state.isWakeListeningEnabled {
-                WakeAndSTTManager.shared.startListening()
-            }
             state.refreshMemoryUsage()
 
             // First-run polish: open the menu-bar popover automatically only if setup/permissions still need attention.
-            let needsSetup = (!state.hasAnthropicKey && !state.hasOpenAIKey && !state.hasCustomKey)
-                || !state.permissions.accessibility
-                || !state.permissions.screenRecording
+            let needsSetup = Self.needsSetup(
+                providerChoice: state.providerChoice,
+                hasAnthropicKey: state.hasAnthropicKey,
+                hasOpenAIKey: state.hasOpenAIKey,
+                hasCustomKey: state.hasCustomKey,
+                customBaseURL: state.customBaseURL,
+                customModelID: state.customModelID,
+                hasAccessibility: state.permissions.accessibility,
+                hasScreenRecording: state.permissions.screenRecording
+            )
             if needsSetup {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 self.showPopover()
@@ -134,6 +148,16 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
             .store(in: &cancellables)
 
+        // Opt-in CoreML Smart Turn v3.2 prosodic end-of-turn detector (off by default)
+        state.$useSmartTurn
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { enabled in
+                SmartTurnController.shared.setEnabled(enabled)
+            }
+            .store(in: &cancellables)
+
         // C8 + C17b: Live configurable hotkeys & Push-to-Talk trigger
         state.$notchBarHotkey
             .combineLatest(state.$abortHotkey, state.$pushToTalkTrigger)
@@ -172,7 +196,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { mode in
-                if mode != .earlybird {
+                if !mode.usesEarlybirdTriggerWhenAvailable {
                     EarlybirdLocalSTT.shared.unloadFromMemory()
                 }
                 WakeAndSTTManager.shared.syncSTTMode()
@@ -206,10 +230,35 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         PopoverMetricsState.shared.setPopoverVisible(true, cgFrame: currentPopoverCGFrame())
     }
 
+    /// Pure check for whether the setup popover should open automatically on launch.
+    /// Localhost custom endpoints (e.g. Ollama, LM Studio, MLX) with a non-empty model ID do not require an API key.
+    public nonisolated static func needsSetup(
+        providerChoice: LLMProviderChoice,
+        hasAnthropicKey: Bool,
+        hasOpenAIKey: Bool,
+        hasCustomKey: Bool,
+        customBaseURL: String,
+        customModelID: String,
+        hasAccessibility: Bool,
+        hasScreenRecording: Bool
+    ) -> Bool {
+        let hasLocalCustomEndpoint: Bool = {
+            guard providerChoice == .custom,
+                  !customModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let endpoint = CustomOpenAIClient.resolvedEndpointURL(from: customBaseURL) else {
+                return false
+            }
+            return CustomOpenAIClient.isLocalEndpoint(endpoint)
+        }()
+        let hasConfiguredProvider = hasAnthropicKey || hasOpenAIKey || hasCustomKey || hasLocalCustomEndpoint
+        return !hasConfiguredProvider || !hasAccessibility || !hasScreenRecording
+    }
+
     public func popoverDidClose(_ notification: Notification) {
         memTimer?.cancel()
         memTimer = nil
         PopoverMetricsState.shared.setPopoverVisible(false, cgFrame: nil)
+        NotificationCenter.default.post(name: .bensonSettingsPopoverClosed, object: nil)
     }
 
     private nonisolated static func wireHardwareCallbacks() {
@@ -275,8 +324,9 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         let rootView = SettingsView(
             appState: AppState.shared,
             onOpenNotchBar: { [weak self] in
+                let prior = self?.appBeforePopover
                 self?.closePopover()
-                NotchCommandBarController.shared.show()
+                NotchCommandBarController.shared.show(preferredPreviousApp: prior)
             },
             onQuit: { [weak self] in
                 self?.quitApp()
@@ -337,6 +387,10 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     private func showPopover() {
         guard let button = statusItem?.button, let popover else { return }
         if !popover.isShown {
+            let front = NSWorkspace.shared.frontmostApplication
+            if front?.bundleIdentifier != Bundle.main.bundleIdentifier {
+                appBeforePopover = front
+            }
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             if let win = popover.contentViewController?.view.window {
@@ -411,6 +465,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         LocalWatcherManager.shared.cancelAll(silent: true)
         GuideModeController.shared.stop(completed: false)
         SileroVADController.shared.unload()
+        SmartTurnController.shared.setEnabled(false)
         EarlybirdLocalSTT.shared.unloadFromMemory()
         ParakeetLocalSTT.shared.unloadFromMemory()
         WakeAndSTTManager.shared.stopListening()

@@ -61,7 +61,7 @@ public enum ReasoningEffortLevel: String, CaseIterable, Identifiable, Codable, S
     }
 
     /// Valid OpenAI Responses API `reasoning.effort` value (`none`, `low`, `medium`, `high`, `xhigh`),
-    /// respecting per-model minimums (`terra` supports `none`, `sol` minimum is `low`, `luna` caps at `high`).
+    /// respecting per-model minimums (`terra`/`luna` support `none`, `sol` minimum is `low`, `luna` caps at `high`).
     public func openAIValue(modelID: String, tier: ModelTier) -> String {
         let m = modelID.lowercased()
         if m.contains("terra") {
@@ -75,7 +75,8 @@ public enum ReasoningEffortLevel: String, CaseIterable, Identifiable, Codable, S
         }
         if m.contains("luna") {
             switch self {
-            case .lowest, .low: return "low"
+            case .lowest: return "none"
+            case .low: return "low"
             case .medium: return "medium"
             case .high, .max: return "high"
             }
@@ -90,12 +91,11 @@ public enum ReasoningEffortLevel: String, CaseIterable, Identifiable, Codable, S
         }
     }
 
-    /// Optional OpenAI-compatible `reasoning_effort` value for gateways like OpenRouter / Gemini / Groq.
-    /// Returns `nil` for `.lowest` on unknown/local servers to preserve maximum compatibility & speed.
+    /// Optional OpenAI-compatible `reasoning_effort` value for gateways like OpenRouter / Gemini / Groq / Vercel.
+    /// Returns `nil` for `.lowest` to preserve maximum compatibility & speed on endpoints without reasoning controls.
     public func customOpenAIValue(isLocal: Bool) -> String? {
-        if isLocal && self == .lowest { return nil }
         switch self {
-        case .lowest: return "low"
+        case .lowest: return nil
         case .low: return "low"
         case .medium: return "medium"
         case .high: return "high"
@@ -395,7 +395,7 @@ public enum LLMClientError: Error, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .missingAPIKey: return "No API key saved. Open Jarvis menu to add your Anthropic, OpenAI, or Custom key."
+        case .missingAPIKey: return "No API key saved. Open Benson menu to add your Anthropic, OpenAI, or Custom key."
         case .invalidEndpoint(let url): return "Invalid Custom endpoint URL: \(url)"
         case .invalidResponse(let detail): return "Invalid model output: \(detail)"
         case .httpError(let code, let body): return "API HTTP \(code): \(body.prefix(240))"
@@ -1174,12 +1174,6 @@ public enum JarvisPrompts {
         init(_ dict: [String: Any]) { self.dict = dict }
     }
 
-    private final class DecoderBox: @unchecked Sendable {
-        let decoder = JSONDecoder()
-    }
-
-    private static let sharedDecoderBox = DecoderBox()
-
     private static let cachedExecuteBatchSchema = SchemaHolder([
         "type": "object",
         "properties": [
@@ -1275,11 +1269,11 @@ public enum JarvisPrompts {
     }
 
     public static func decodeActionStep(from data: Data) throws -> ActionStep {
-        try sharedDecoderBox.decoder.decode(ActionStep.self, from: data)
+        try JSONDecoder().decode(ActionStep.self, from: data)
     }
 
     public static func decodePlan(from data: Data) throws -> ModelPlanResponse {
-        try sharedDecoderBox.decoder.decode(ModelPlanResponse.self, from: data)
+        try JSONDecoder().decode(ModelPlanResponse.self, from: data)
     }
 
     public static func decodePlan(from jsonString: String) throws -> ModelPlanResponse {
@@ -1287,7 +1281,7 @@ public enum JarvisPrompts {
         guard let data = cleaned.data(using: .utf8) else {
             throw LLMClientError.invalidResponse("Non-UTF8 plan JSON")
         }
-        return try sharedDecoderBox.decoder.decode(ModelPlanResponse.self, from: data)
+        return try JSONDecoder().decode(ModelPlanResponse.self, from: data)
     }
 
     private static func extractJSONObject(from raw: String) -> String {

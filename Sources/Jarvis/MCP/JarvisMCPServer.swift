@@ -3,7 +3,7 @@ import CoreGraphics
 import Foundation
 
 /// Zero-dependency native Swift MCP (Model Context Protocol, 2024-11-05) stdio server.
-/// Launch via `Jarvis.app/Contents/MacOS/Jarvis --mcp` from Claude Code, Cursor, Codex, or Antigravity
+/// Launch via `Benson.app/Contents/MacOS/Benson --mcp` from Claude Code, Cursor, Codex, or Antigravity
 /// to give any coding agent safe, Privacy-Shield-protected native macOS eyes & hands.
 public enum JarvisMCPServer {
     public static let protocolVersion = "2024-11-05"
@@ -130,25 +130,38 @@ public enum JarvisMCPServer {
         let prefs = privacySettings()
 
         switch name {
-        case "jarvis_desktop_context":
+        case "benson_desktop_context", "jarvis_desktop_context":
             let maxEl = min(max((args["max_elements"] as? NSNumber)?.intValue ?? 60, 5), 120)
             let snap = AccessibilityEngine.shared.captureFrontmostSnapshot(maxElements: maxEl, excludedAppNames: prefs.excludedApps)
             let cursor = InputInjector.shared.currentMouseLocation()
             let text = "Cursor: (\(Int(cursor.x)), \(Int(cursor.y)))\n" + snap.compactPromptSummary(redactSecrets: prefs.enabled)
             return textContent(text)
 
-        case "jarvis_screenshot":
+        case "benson_screenshot", "jarvis_screenshot":
             let cropWindow = (args["active_window_only"] as? Bool) ?? false
-            let snap = AccessibilityEngine.shared.captureFrontmostSnapshot(maxElements: 20, excludedAppNames: prefs.excludedApps)
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            let frontPID = frontApp?.processIdentifier ?? 0
+            let frontName = frontApp?.localizedName ?? ""
+            let frontBundle = frontApp?.bundleIdentifier ?? ""
+            let frontBlocked = PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: frontBundle)
+                || (!prefs.excludedApps.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(
+                    appName: frontName,
+                    bundleID: frontBundle,
+                    userExcludedApps: prefs.excludedApps
+                ))
+            let windowHint = frontBlocked ? nil : AccessibilityEngine.shared.focusedWindowHint(for: frontPID)
+            let secureRects = frontBlocked ? [] : AccessibilityEngine.shared.captureSecureFieldRects(excludedAppNames: prefs.excludedApps)
             let cursor = InputInjector.shared.currentMouseLocation()
             do {
                 let frame = try await ScreenVisionEngine.shared.captureActiveContext(
                     preferActiveWindow: cropWindow,
-                    frontmostPID: snap.pid,
+                    frontmostPID: frontPID,
+                    preferredWindowFrame: windowHint?.frame,
+                    preferredWindowTitle: windowHint?.title,
                     cursorGlobalPoint: cursor,
                     privacyShieldEnabled: prefs.enabled,
                     excludedAppNames: prefs.excludedApps,
-                    secureFieldGlobalRects: snap.secureFieldRects,
+                    secureFieldGlobalRects: secureRects,
                     maxWidth: 1440,
                     jpegQuality: 0.78
                 )
@@ -165,7 +178,7 @@ public enum JarvisMCPServer {
                 return textContent("Screenshot failed: \(error.localizedDescription)", isError: true)
             }
 
-        case "jarvis_click":
+        case "benson_click", "jarvis_click":
             let bg = (args["background"] as? Bool) ?? prefs.defaultBackground
             let rightClick = (args["right_click"] as? Bool) ?? false
             let doubleClick = (args["double_click"] as? Bool) ?? false
@@ -188,7 +201,7 @@ public enum JarvisMCPServer {
                     targetElementTitle: nodeTitle,
                     excludedAppNames: prefs.excludedApps
                 ) {
-                    return textContent("Blocked by Jarvis SafetyGate: \(risk.reason)", isError: true)
+                    return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
                 }
                 let res = AccessibilityEngine.shared.press(id: axID, backgroundOnly: bg)
                 return textContent(res.detail, isError: !res.ok)
@@ -207,7 +220,7 @@ public enum JarvisMCPServer {
                     frontmostBundleID: frontBundle,
                     excludedAppNames: prefs.excludedApps
                 ) {
-                    return textContent("Blocked by Jarvis SafetyGate: \(risk.reason)", isError: true)
+                    return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
                 }
                 let cursor = InputInjector.shared.currentMouseLocation()
                 var hitPoint: CGPoint? = nil
@@ -253,7 +266,7 @@ public enum JarvisMCPServer {
 
             return textContent("Provide `ax_id`, `text`, or numeric `x` and `y`", isError: true)
 
-        case "jarvis_type":
+        case "benson_type", "jarvis_type":
             guard let text = args["text"] as? String, !text.isEmpty else {
                 return textContent("Missing `text`", isError: true)
             }
@@ -273,12 +286,12 @@ public enum JarvisMCPServer {
                 excludedAppNames: prefs.excludedApps,
                 webTainted: true
             ) {
-                return textContent("Blocked by Jarvis SafetyGate: \(risk.reason)", isError: true)
+                return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
             InputInjector.shared.typeText(text)
             return textContent("Typed \(text.count) chars")
 
-        case "jarvis_hotkey":
+        case "benson_hotkey", "jarvis_hotkey":
             let keys = (args["keys"] as? [String]) ?? (args["key"] as? String).map { [$0] } ?? []
             guard !keys.isEmpty else { return textContent("Missing `keys` or `key`", isError: true) }
             let front = NSWorkspace.shared.frontmostApplication
@@ -294,12 +307,12 @@ public enum JarvisMCPServer {
                 excludedAppNames: prefs.excludedApps,
                 webTainted: true
             ) {
-                return textContent("Blocked by Jarvis SafetyGate: \(risk.reason)", isError: true)
+                return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
             let ok = InputInjector.shared.pressHotkey(keys)
             return textContent(ok ? "Pressed \(keys.joined(separator: "+"))" : "Unknown key in \(keys)", isError: !ok)
 
-        case "jarvis_scroll":
+        case "benson_scroll", "jarvis_scroll":
             let dy = Int32((args["dy"] as? NSNumber)?.intValue ?? -6)
             let dx = Int32((args["dx"] as? NSNumber)?.intValue ?? 0)
             let pt: CGPoint? = {
@@ -323,7 +336,7 @@ public enum JarvisMCPServer {
             InputInjector.shared.scroll(deltaY: dy, deltaX: dx, at: pt)
             return textContent("Scrolled (dx=\(dx), dy=\(dy))")
 
-        case "jarvis_open_app":
+        case "benson_open_app", "jarvis_open_app":
             guard let app = args["app"] as? String, !app.isEmpty else {
                 return textContent("Missing `app`", isError: true)
             }
@@ -333,12 +346,12 @@ public enum JarvisMCPServer {
                 url: nil, query: nil, script: nil, command: nil, ms: nil, label: nil
             )
             if let risk = SafetyGate.evaluateRisk(for: step, excludedAppNames: prefs.excludedApps, webTainted: true) {
-                return textContent("Blocked by Jarvis SafetyGate: \(risk.reason)", isError: true)
+                return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
             let r = await SystemToolsEngine.shared.openApp(app, excludedAppNames: prefs.excludedApps)
             return textContent(r.output, isError: !r.ok)
 
-        case "jarvis_open_url":
+        case "benson_open_url", "jarvis_open_url":
             guard let url = args["url"] as? String, !url.isEmpty else {
                 return textContent("Missing `url`", isError: true)
             }
@@ -357,7 +370,7 @@ public enum JarvisMCPServer {
             let r = await SystemToolsEngine.shared.openURL(url, allowTabReuse: true, activateBrowser: !bg)
             return textContent(r.output, isError: !r.ok)
 
-        case "jarvis_web_search":
+        case "benson_web_search", "jarvis_web_search":
             guard let query = args["query"] as? String, !query.isEmpty else {
                 return textContent("Missing `query`", isError: true)
             }
@@ -368,7 +381,7 @@ public enum JarvisMCPServer {
             let out = prefs.enabled ? PrivacyRedactor.redactText(r.output) : r.output
             return textContent(out, isError: !r.ok)
 
-        case "jarvis_fetch_url":
+        case "benson_fetch_url", "jarvis_fetch_url":
             guard let url = args["url"] as? String, !url.isEmpty else {
                 return textContent("Missing `url`", isError: true)
             }
@@ -408,7 +421,7 @@ public enum JarvisMCPServer {
             targetBundleID: hit?.bundleID ?? "",
             excludedAppNames: prefs.excludedApps
         ) {
-            return textContent("Blocked by Jarvis SafetyGate: \(risk.reason)", isError: true)
+            return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
         }
 
         if background && !rightButton && clickCount == 1 {
@@ -429,7 +442,7 @@ public enum JarvisMCPServer {
     private static var toolDefinitions: [[String: Any]] {
         [
             [
-                "name": "jarvis_desktop_context",
+                "name": "benson_desktop_context",
                 "description": "Read the frontmost macOS window metadata, live cursor position, and Privacy-Shield-redacted Accessibility tree.",
                 "inputSchema": [
                     "type": "object",
@@ -439,7 +452,7 @@ public enum JarvisMCPServer {
                 ]
             ],
             [
-                "name": "jarvis_screenshot",
+                "name": "benson_screenshot",
                 "description": "Capture the active display (or focused window) as a Privacy-Shield-redacted JPEG image.",
                 "inputSchema": [
                     "type": "object",
@@ -449,7 +462,7 @@ public enum JarvisMCPServer {
                 ]
             ],
             [
-                "name": "jarvis_click",
+                "name": "benson_click",
                 "description": "Safely click a macOS UI element by Accessibility `ax_id`, visible `text` (OCR + Jev icon grounding), or global logical `(x, y)` coordinates. Supports `background: true` to avoid hijacking the user's cursor.",
                 "inputSchema": [
                     "type": "object",
@@ -465,7 +478,7 @@ public enum JarvisMCPServer {
                 ]
             ],
             [
-                "name": "jarvis_type",
+                "name": "benson_type",
                 "description": "Type text into the currently focused field (automatically blocked in macOS password fields).",
                 "inputSchema": [
                     "type": "object",
@@ -476,7 +489,7 @@ public enum JarvisMCPServer {
                 ]
             ],
             [
-                "name": "jarvis_hotkey",
+                "name": "benson_hotkey",
                 "description": "Press a keyboard shortcut or key (e.g. `keys: [\"cmd\", \"c\"]` or `key: \"return\"`).",
                 "inputSchema": [
                     "type": "object",
@@ -487,7 +500,7 @@ public enum JarvisMCPServer {
                 ]
             ],
             [
-                "name": "jarvis_scroll",
+                "name": "benson_scroll",
                 "description": "Scroll vertically or horizontally at an optional `(x, y)` point.",
                 "inputSchema": [
                     "type": "object",
@@ -500,7 +513,7 @@ public enum JarvisMCPServer {
                 ]
             ],
             [
-                "name": "jarvis_open_app",
+                "name": "benson_open_app",
                 "description": "Launch an installed macOS app from Applications (blocks hidden privacy apps).",
                 "inputSchema": [
                     "type": "object",
@@ -511,7 +524,7 @@ public enum JarvisMCPServer {
                 ]
             ],
             [
-                "name": "jarvis_open_url",
+                "name": "benson_open_url",
                 "description": "Open a public HTTP(S) URL in the default browser, reusing an existing tab on the same domain.",
                 "inputSchema": [
                     "type": "object",
@@ -523,7 +536,7 @@ public enum JarvisMCPServer {
                 ]
             ],
             [
-                "name": "jarvis_web_search",
+                "name": "benson_web_search",
                 "description": "Run a free DuckDuckGo web search without opening browser tabs.",
                 "inputSchema": [
                     "type": "object",
@@ -534,7 +547,7 @@ public enum JarvisMCPServer {
                 ]
             ],
             [
-                "name": "jarvis_fetch_url",
+                "name": "benson_fetch_url",
                 "description": "Fetch readable text from a public HTTP(S) webpage (SSRF & DNS hardened).",
                 "inputSchema": [
                     "type": "object",

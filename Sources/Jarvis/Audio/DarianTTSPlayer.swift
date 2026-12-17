@@ -156,6 +156,11 @@ public final class DarianTTSPlayer {
 
         activeSynthTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.generation == gen {
+                    self.activeSynthTask = nil
+                }
+            }
             let pcmData = await Self.synthesizeRawPCM(binaryURL: binaryURL, text: cleaned, processBox: procBox)
             guard !Task.isCancelled, self.generation == gen else { return }
             self.activeProcessBox = nil
@@ -209,6 +214,7 @@ public final class DarianTTSPlayer {
 
     private func handlePlaybackFinished(expectedGen: Int) {
         guard generation == expectedGen else { return }
+        activeSynthTask = nil
         player = nil
         finishBridge = nil
         // Keep mic gated 360ms after audio finishes so speaker reverb dissipates cleanly without self-echo

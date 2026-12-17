@@ -95,6 +95,35 @@ public final class SileroVADController: @unchecked Sendable {
         }
     }
 
+    /// Gently normalizes quiet speech chunks before Silero VAD so soft/mumbled trailing consonants
+    /// stay above the exit threshold without amplifying dead silence.
+    public nonisolated static func normalizedChunkForVAD(_ chunk: [Float]) -> [Float] {
+        guard !chunk.isEmpty else { return chunk }
+        let n = vDSP_Length(chunk.count)
+        var sumSq: Float = 0
+        var maxAbs: Float = 0
+        chunk.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            vDSP_svesq(ptr, 1, &sumSq, n)
+            vDSP_maxmgv(ptr, 1, &maxAbs, n)
+        }
+        let rms = sqrt(sumSq / Float(chunk.count))
+        guard rms > 0.002 && rms < 0.08 && maxAbs > 0.002 else { return chunk }
+        var gain = max(1.0, min(6.0, min(0.08 / rms, 0.90 / maxAbs)))
+        guard gain > 1.05 else { return chunk }
+        var out = [Float](repeating: 0, count: chunk.count)
+        var lo: Float = -1.0
+        var hi: Float = 1.0
+        chunk.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let sp = src.baseAddress, let dp = dst.baseAddress else { return }
+                vDSP_vsmul(sp, 1, &gain, dp, 1, n)
+                vDSP_vclip(dp, 1, &lo, &hi, dp, 1, n)
+            }
+        }
+        return out
+    }
+
     /// Feed converted 16 kHz mono Float32 samples from the real-time audio tap (lock-free, zero MainActor hops).
     public func pushAudioFloat16k(_ samples: UnsafeBufferPointer<Float>) {
         guard !samples.isEmpty else { return }
@@ -234,15 +263,15 @@ private actor SileroVADWorker {
     private var streamState: VadStreamState = .initial()
     private var consumerTask: Task<Void, Never>?
 
-    private let vadConfig = VadConfig(defaultThreshold: 0.55, debugMode: false, computeUnits: .cpuAndNeuralEngine)
+    private let vadConfig = VadConfig(defaultThreshold: 0.40, debugMode: false, computeUnits: .cpuAndNeuralEngine)
     private let segConfig = VadSegmentationConfig(
         minSpeechDuration: 0.12,
-        minSilenceDuration: 0.35,
+        minSilenceDuration: 0.0, // WakeAndSTTManager owns endpoint silence timing; avoid stacking 768–1,024 ms of Silero hangover.
         maxSpeechDuration: 30.0,
         speechPadding: 0.08,
-        silenceThresholdForSplit: 0.35,
+        silenceThresholdForSplit: 0.25,
         negativeThreshold: nil,
-        negativeThresholdOffset: 0.17
+        negativeThresholdOffset: 0.15
     )
 
     func loadFromCachedURL(_ modelURL: URL) async -> Bool {
@@ -300,7 +329,8 @@ private actor SileroVADWorker {
     private func process(chunk: [Float], config: VadSegmentationConfig) async -> (probability: Float, isActive: Bool)? {
         guard let mgr = vadManager else { return nil }
         do {
-            let res = try await mgr.processStreamingChunk(chunk, state: streamState, config: config)
+            let normalized = SileroVADController.normalizedChunkForVAD(chunk)
+            let res = try await mgr.processStreamingChunk(normalized, state: streamState, config: config)
             streamState = res.state
             let active = res.state.triggered || res.probability >= vadConfig.defaultThreshold
             return (res.probability, active)

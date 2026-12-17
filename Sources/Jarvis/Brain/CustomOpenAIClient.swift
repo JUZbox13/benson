@@ -151,28 +151,49 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
 
         let clock = ContinuousClock()
         let start = clock.now
-        var body = buildRequestBody(
-            payload,
-            forceToolChoice: caps.forceToolChoice,
-            includeReasoningEffort: caps.includeReasoningEffort,
-            isLocal: isLocal
-        )
-        body["stream"] = true
 
-        var req = URLRequest(url: endpointURL)
-        req.httpMethod = "POST"
-        req.assumesHTTP3Capable = (endpointURL.scheme?.lowercased() == "https")
-        if !payload.apiKey.isEmpty && endpointURL.scheme?.lowercased() == "https" {
-            req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
+        func makeStreamingRequest(for c: EndpointCapabilities) throws -> URLRequest {
+            var body = buildRequestBody(
+                payload,
+                forceToolChoice: c.forceToolChoice,
+                includeReasoningEffort: c.includeReasoningEffort,
+                isLocal: isLocal
+            )
+            body["stream"] = true
+
+            var req = URLRequest(url: endpointURL)
+            req.httpMethod = "POST"
+            req.assumesHTTP3Capable = (endpointURL.scheme?.lowercased() == "https")
+            if !payload.apiKey.isEmpty && endpointURL.scheme?.lowercased() == "https" {
+                req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            req.setValue("Jarvis Desktop", forHTTPHeaderField: "X-Title")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+            return req
         }
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.setValue("Jarvis Desktop", forHTTPHeaderField: "X-Title")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
 
-        let (status, chunkStream) = try await LLMNetworking.streamData(for: req)
+        var activeCaps = caps
+        let initialReq = try makeStreamingRequest(for: activeCaps)
+        var (status, chunkStream) = try await LLMNetworking.streamData(for: initialReq)
+        if (status == 400 || status == 422) && (activeCaps.forceToolChoice || activeCaps.includeReasoningEffort) {
+            _ = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
+            let relaxed = EndpointCapabilities(
+                forceToolChoice: false,
+                includeReasoningEffort: false,
+                supportsStreaming: true
+            )
+            capLock.withLock {
+                capabilities[key] = relaxed
+            }
+            activeCaps = relaxed
+            let retryReq = try makeStreamingRequest(for: activeCaps)
+            (status, chunkStream) = try await LLMNetworking.streamData(for: retryReq)
+        }
         if status == 400 || status == 422 {
-            // Remember this endpoint prefers non-streaming / relaxed schema and retry cleanly once
+            _ = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
+            // Stripped streaming request still rejected -> remember endpoint prefers non-streaming and retry once
             capLock.withLock {
                 capabilities[key] = EndpointCapabilities(
                     forceToolChoice: false,
@@ -290,7 +311,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Jarvis Desktop", forHTTPHeaderField: "X-Title")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
+        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
 
         let (data, response) = try await session.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0

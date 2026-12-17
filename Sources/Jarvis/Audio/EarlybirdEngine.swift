@@ -1605,7 +1605,7 @@ public enum EarlybirdMath {
 /// - Caches causal conv buffers, finalized sliding-window encoder layers & K/V projections, and zero-CoW cross-KV across 80 ms steps.
 /// - Checks prior hypothesis in one parallel BLAS pass, resumes greedy decode at the first changed token, and optionally guesses next words.
 public final class EarlybirdStream {
-    private struct HeadKV {
+    struct HeadKV {
         var k: [[Float]] // [8][cap * 40]
         var v: [[Float]] // [8][cap * 40]
         var len: Int
@@ -1619,8 +1619,18 @@ public final class EarlybirdStream {
         }
 
         @inline(__always)
-        mutating func reset() {
+        mutating func reset(maxRetainedElementsPerHead: Int? = nil) {
             len = 0
+            if let maxElems = maxRetainedElementsPerHead {
+                for h in 0..<k.count {
+                    if k[h].capacity > maxElems {
+                        k[h].removeAll(keepingCapacity: false)
+                    }
+                    if v[h].capacity > maxElems {
+                        v[h].removeAll(keepingCapacity: false)
+                    }
+                }
+            }
         }
 
         @inline(__always)
@@ -1749,7 +1759,18 @@ public final class EarlybirdStream {
         Double(nSamples) / Double(EarlybirdModel.sampleRate)
     }
 
+    /// Retain up to ~5 s (256 frames at 20 ms/frame) of warm capacity between utterances;
+    /// release larger spikes (e.g. 20 s room speech) back to the OS on `reset()`.
+    static let maxRetainedFrames: Int = 256
+
+    @inline(__always)
+    static func clearBuffer(_ buffer: inout [Float], maxRetainedCapacity: Int) {
+        buffer.removeAll(keepingCapacity: buffer.capacity <= maxRetainedCapacity)
+    }
+
     public func reset() {
+        let maxRetainedHidden = Self.maxRetainedFrames * EarlybirdModel.hiddenSize
+        let maxRetainedHead = Self.maxRetainedFrames * EarlybirdModel.headDim
         nSamples = 0
         buf.removeAll(keepingCapacity: true)
         rem.removeAll(keepingCapacity: true)
@@ -1760,15 +1781,15 @@ public final class EarlybirdStream {
         c1Len = 0
         c1Seen = 0
         for i in 0..<7 {
-            fin[i].removeAll(keepingCapacity: true)
+            Self.clearBuffer(&fin[i], maxRetainedCapacity: maxRetainedHidden)
             finLen[i] = 0
         }
         for i in 0..<6 {
-            encFinK[i].removeAll(keepingCapacity: true)
-            encFinV[i].removeAll(keepingCapacity: true)
+            Self.clearBuffer(&encFinK[i], maxRetainedCapacity: maxRetainedHidden)
+            Self.clearBuffer(&encFinV[i], maxRetainedCapacity: maxRetainedHidden)
             encFinKVLen[i] = 0
-            cross[i].reset()
-            decCache[i].reset()
+            cross[i].reset(maxRetainedElementsPerHead: maxRetainedHead)
+            decCache[i].reset(maxRetainedElementsPerHead: maxRetainedHead)
         }
         hyp.removeAll(keepingCapacity: true)
         probs.removeAll(keepingCapacity: true)
@@ -3103,27 +3124,32 @@ public final class EarlybirdLocalSTT {
         return outWords.joined(separator: " ")
     }
 
-    /// Confidence-gated handoff rule for Hybrid Earlybird + Parakeet:
-    /// - Returns `false` (skip Parakeet -> 0 ms wait!) when every command word has confidence >= `highConfidenceThreshold`
-    ///   OR when the command is a trivial/single-step local command.
-    /// - Returns `true` when any command word falls below `highConfidenceThreshold` (e.g. rare proper names like "Alex Hormozi").
+    /// Handoff rule for Hybrid Earlybird + Parakeet:
+    /// - When `alwaysRefineNonTrivial` is `true` (default), refines every non-trivial command via Parakeet Ultra
+    ///   (which overlaps Turn-1 perception warmup for ~0-15 ms net wait) so confident 4-bit mishearings still get fixed.
+    /// - Skips trivial single-step commands ONLY when Earlybird is near-certain (`>= 0.98`), so a mumbled command
+    ///   misheard as "close tab" at low confidence still gets refined.
     public nonisolated static func shouldRefineWithParakeet(
         update: EarlybirdUpdate?,
         commandText: String,
         wakeWord: String,
         capturedViaWakeWord: Bool,
-        threshold: Float = highConfidenceThreshold
+        threshold: Float = highConfidenceThreshold,
+        alwaysRefineNonTrivial: Bool = true
     ) -> Bool {
+        let minConf = update?.minCommandWordConfidence(
+            wakeWord: wakeWord,
+            capturedViaWakeWord: capturedViaWakeWord
+        ) ?? 0.0
         if WakeAndSTTManager.shouldSkipCloudRefine(for: commandText) {
-            return false
+            return minConf < 0.98
+        }
+        if alwaysRefineNonTrivial {
+            return true
         }
         guard let update, !update.words.isEmpty else {
             return true
         }
-        let minConf = update.minCommandWordConfidence(
-            wakeWord: wakeWord,
-            capturedViaWakeWord: capturedViaWakeWord
-        )
         return minConf < threshold
     }
 

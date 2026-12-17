@@ -1,5 +1,7 @@
 import AppKit
 import AVFoundation
+import Security
+import ServiceManagement
 import Speech
 import SwiftUI
 
@@ -9,7 +11,7 @@ public struct SettingsView: View {
     private let onQuit: (() -> Void)?
 
     private enum FocusField: Hashable {
-        case anthropicKey, openAIKey, customBaseURL, customModelID, customKey, jevKey, geminiDecisionKey
+        case anthropicKey, openAIKey, customBaseURL, customModelID, customKey, jevKey, geminiDecisionKey, groqKey
         case wakeWord, manualCommand, newBlockedApp, cdpPort
     }
 
@@ -19,6 +21,8 @@ public struct SettingsView: View {
     @State private var customKeyInput: String = ""
     @State private var jevKeyInput: String = ""
     @State private var geminiDecisionKeyInput: String = ""
+    @State private var groqKeyInput: String = ""
+    @State private var groqStatusNote: String = ""
     @State private var newBlockedAppInput: String = ""
     @State private var keyStatusNote: String = ""
     @State private var mcpCopiedNote: Bool = false
@@ -28,6 +32,8 @@ public struct SettingsView: View {
     @State private var ollamaStatusNote: String = ""
     @State private var isDetectingOllama: Bool = false
     @State private var memoryClearedNote: Bool = false
+    @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
+    @State private var launchAtLoginNote: String = ""
 
     public init(
         appState: AppState = .shared,
@@ -61,13 +67,25 @@ public struct SettingsView: View {
             appState.refreshKeychainStatus()
             appState.isEarlybirdAvailable = EarlybirdLocalSTT.isAvailableOnDisk()
             appState.isSileroVADInstalled = SileroVADController.isModelCachedOnDisk()
+            appState.isSmartTurnInstalled = SmartTurnController.isModelCachedOnDisk()
             ParakeetLocalSTT.shared.refreshInstallState()
             appState.refreshMemoryUsage()
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
             refreshPermissions()
             dismissFocus()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshPermissions()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .bensonSettingsPopoverClosed)) { _ in
+            openAIInput = ""
+            anthropicInput = ""
+            customKeyInput = ""
+            jevKeyInput = ""
+            geminiDecisionKeyInput = ""
+            groqKeyInput = ""
+            groqStatusNote = ""
+            keyStatusNote = ""
         }
         .task {
             try? await Task.sleep(nanoseconds: 40_000_000)
@@ -75,7 +93,7 @@ public struct SettingsView: View {
 
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if !appState.permissions.accessibility || !appState.permissions.screenRecording {
+                if !appState.permissions.microphone || !appState.permissions.accessibility || !appState.permissions.screenRecording {
                     refreshPermissions()
                 }
             }
@@ -94,6 +112,7 @@ public struct SettingsView: View {
             Circle()
                 .fill(statusColor)
                 .frame(width: 9, height: 9)
+                .help(statusTooltip)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text("Benson")
@@ -158,6 +177,7 @@ public struct SettingsView: View {
 
     private var statusColor: Color {
         if !appState.isWakeListeningEnabled { return .gray }
+        if !appState.permissions.microphone { return .orange }
         switch appState.phase {
         case .sleeping: return .green
         case .listening: return .blue
@@ -166,6 +186,12 @@ public struct SettingsView: View {
         case .confirming: return .orange
         case .error: return .red
         }
+    }
+
+    private var statusTooltip: String {
+        if !appState.isWakeListeningEnabled { return "Wake word listening is off" }
+        if !appState.permissions.microphone { return "Microphone permission required" }
+        return ""
     }
 
     // MARK: - Session Quick Bar
@@ -268,7 +294,7 @@ public struct SettingsView: View {
                         Text("Model")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text("GPT-6.1 Luna")
+                        Text("GPT-6 Luna")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
@@ -282,11 +308,14 @@ public struct SettingsView: View {
                         isSaved: appState.hasOpenAIKey,
                         input: $openAIInput,
                         onSave: {
-                            if KeychainStore.save(openAIInput, for: .openAI) {
+                            let status = KeychainStore.saveWithStatus(openAIInput, for: .openAI)
+                            if status == errSecSuccess {
                                 openAIInput = ""
                                 appState.refreshKeychainStatus()
                                 keyStatusNote = "OpenAI key saved."
                                 dismissFocus()
+                            } else {
+                                keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
                             }
                         },
                         onClear: {
@@ -315,11 +344,14 @@ public struct SettingsView: View {
                         isSaved: appState.hasAnthropicKey,
                         input: $anthropicInput,
                         onSave: {
-                            if KeychainStore.save(anthropicInput, for: .anthropic) {
+                            let status = KeychainStore.saveWithStatus(anthropicInput, for: .anthropic)
+                            if status == errSecSuccess {
                                 anthropicInput = ""
                                 appState.refreshKeychainStatus()
                                 keyStatusNote = "Anthropic key saved."
                                 dismissFocus()
+                            } else {
+                                keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
                             }
                         },
                         onClear: {
@@ -335,7 +367,7 @@ public struct SettingsView: View {
             if !keyStatusNote.isEmpty {
                 Text(keyStatusNote)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(keyStatusNote.hasPrefix("Could not save") ? Color.orange : Color.secondary)
             }
 
             Divider()
@@ -382,23 +414,11 @@ public struct SettingsView: View {
                 Button("Remove", role: .destructive, action: onClear)
                     .controlSize(.small)
             } else {
-                ZStack(alignment: .leading) {
-                    TextField(placeholder, text: input)
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                        .foregroundStyle(input.wrappedValue.isEmpty ? Color.primary : Color.clear)
-                        .focused($focusedField, equals: field)
-                        .onSubmit(onSave)
-
-                    if !input.wrappedValue.isEmpty {
-                        Text(String(repeating: "•", count: min(input.wrappedValue.count, 32)))
-                            .font(.subheadline)
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 7)
-                            .allowsHitTesting(false)
-                            .lineLimit(1)
-                    }
-                }
+                SecureField(placeholder, text: input)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .focused($focusedField, equals: field)
+                    .onSubmit(onSave)
                 Button("Save", action: onSave)
                     .controlSize(.small)
                     .disabled(input.wrappedValue.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -422,42 +442,125 @@ public struct SettingsView: View {
 
             PopoverLiveMicRow()
 
-            // Single unified local speech pipeline (Earlybird-29M −90ms stream + Parakeet Ultra parallel refine)
-            HStack(spacing: 8) {
-                Text("Local Voice")
-                    .font(.subheadline)
-                    .frame(width: 84, alignment: .leading)
-                if !appState.isEarlybirdAvailable {
-                    Text("Earlybird weights missing (using Apple fallback)")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                } else if appState.isParakeetDownloading {
-                    ProgressView().controlSize(.mini)
-                    Text(appState.parakeetStatusNote.isEmpty
-                         ? "Installing Parakeet accuracy pack…"
-                         : appState.parakeetStatusNote)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else if appState.isParakeetInstalled {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.green)
-                    Text("Earlybird + Parakeet Ready ($0 offline)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Image(systemName: "bolt.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.blue)
-                    Text("Earlybird Ready ($0 offline)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Add Parakeet") {
-                        ParakeetLocalSTT.shared.downloadModel()
+            // Selectable voice transcription engine (persisted across launches)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("Voice Engine")
+                        .font(.subheadline)
+                        .frame(width: 84, alignment: .leading)
+                    Picker("Voice Engine", selection: $appState.sttMode) {
+                        Text(appState.isParakeetInstalled ? "Earlybird + Parakeet ($0)" : "Earlybird (Fast, $0)")
+                            .tag(STTProviderMode.earlybird)
+                        Text("Parakeet Ultra ($0, Best Offline)")
+                            .tag(STTProviderMode.parakeet)
+                        Text("Apple Speech ($0, Built-in)")
+                            .tag(STTProviderMode.appleLocal)
+                        Text("OpenAI Cloud (Accurate)")
+                            .tag(STTProviderMode.openAI)
+                        Text("Groq Whisper Turbo (Fast Cloud)")
+                            .tag(STTProviderMode.groq)
                     }
-                    .controlSize(.mini)
+                    .labelsHidden()
+                }
+
+                if appState.sttMode == .earlybird || appState.sttMode == .parakeet {
+                    if appState.isParakeetDownloading {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text(appState.parakeetStatusNote.isEmpty
+                                 ? "Installing Parakeet Ultra (~630 MB)…"
+                                 : appState.parakeetStatusNote)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                    } else if appState.isParakeetInstalled {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                            Text("Parakeet Ultra ready · auto-refines every command ($0 offline, unloads on sleep)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Remove", role: .destructive) {
+                                ParakeetLocalSTT.shared.removeDownloadedModel()
+                            }
+                            .controlSize(.mini)
+                        }
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .font(.caption2)
+                                .foregroundStyle(.blue)
+                            Text("Recommended: add Parakeet Ultra (~630 MB, $0) for ~2.5x better accuracy on casual speech")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Download") {
+                                ParakeetLocalSTT.shared.downloadModel()
+                            }
+                            .controlSize(.mini)
+                        }
+                        if !appState.parakeetStatusNote.isEmpty {
+                            Text(appState.parakeetStatusNote)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    if !appState.isEarlybirdAvailable {
+                        Text("Earlybird weights missing · using Apple Speech for live trigger")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                } else if appState.sttMode == .openAI {
+                    if !appState.hasOpenAIKey {
+                        Text("Add an OpenAI API key above (reuses the same key for gpt-4o-mini-transcribe).")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text("Uses gpt-4o-mini-transcribe (~$0.003/min). Only short command clips are sent.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if appState.sttMode == .groq {
+                    keyRow(
+                        label: "Groq Key",
+                        placeholder: "gsk_... (whisper-large-v3-turbo)",
+                        field: .groqKey,
+                        isSaved: appState.hasGroqKey,
+                        input: $groqKeyInput,
+                        onSave: {
+                            let status = KeychainStore.saveWithStatus(groqKeyInput, for: .groq)
+                            if status == errSecSuccess {
+                                groqKeyInput = ""
+                                appState.refreshKeychainStatus()
+                                groqStatusNote = ""
+                                dismissFocus()
+                            } else {
+                                groqStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
+                            }
+                        },
+                        onClear: {
+                            KeychainStore.delete(.groq)
+                            appState.refreshKeychainStatus()
+                            groqStatusNote = ""
+                            dismissFocus()
+                        }
+                    )
+                    if !groqStatusNote.isEmpty {
+                        Text(groqStatusNote)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text("Uses Groq whisper-large-v3-turbo (~150-300 ms, ~$0.04/hr). Only short command clips are sent.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Uses built-in on-device Apple Speech Recognition (requires Speech permission).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -488,9 +591,15 @@ public struct SettingsView: View {
                     }
                 }
                 if appState.voiceReplyChoice != .off && !DarianTTSPlayer.isInstalled(appState.voiceReplyChoice) {
-                    Text("Bundle Darian binaries in Resources/Darian and rebuild to enable \(appState.voiceReplyChoice.displayName).")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Optional Darian binaries are not bundled. Place them in Resources/Darian and rebuild to enable \(appState.voiceReplyChoice.displayName).")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        if let url = URL(string: "https://github.com/AustinAWay/Darian-Voice") {
+                            Link("Get Darian", destination: url)
+                                .font(.caption2)
+                        }
+                    }
                 }
             }
 
@@ -562,10 +671,28 @@ public struct SettingsView: View {
         card("Permissions & Quick Command") {
             HStack(spacing: 6) {
                 permButton("Mic", ok: appState.permissions.microphone) {
-                    Task { _ = await WakeAndSTTManager.shared.requestPermissions() }
+                    let status = AVCaptureDevice.authorizationStatus(for: .audio)
+                    if status == .denied || status == .restricted {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                            NSWorkspace.shared.open(url)
+                        }
+                        refreshPermissions()
+                    } else {
+                        Task { _ = await WakeAndSTTManager.shared.requestPermissions() }
+                    }
                 }
-                permButton("Speech", ok: appState.permissions.speechRecognition) {
-                    Task { _ = await WakeAndSTTManager.shared.requestPermissions() }
+                if !appState.isEarlybirdAvailable || !appState.sttMode.usesEarlybirdTriggerWhenAvailable {
+                    permButton("Speech", ok: appState.permissions.speechRecognition) {
+                        let status = SFSpeechRecognizer.authorizationStatus()
+                        if status == .denied || status == .restricted {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition") {
+                                NSWorkspace.shared.open(url)
+                            }
+                            refreshPermissions()
+                        } else {
+                            Task { _ = await WakeAndSTTManager.shared.requestSpeechPermission() }
+                        }
+                    }
                 }
                 permButton("Accessibility", ok: appState.permissions.accessibility) {
                     _ = AccessibilityEngine.shared.isTrusted(prompt: true)
@@ -602,7 +729,19 @@ public struct SettingsView: View {
                 Text("\(appState.notchBarHotkey.displayName): Notch bar · \(appState.abortHotkey.displayName): halt")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
+                Button {
+                    PopoverMetricsState.shared.onRequestCloseSettingsPopover?()
+                    appState.playOfflineDemoTour()
+                } label: {
+                    Label("Try Demo", systemImage: "play.circle")
+                        .font(.caption2.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(appState.phase != .sleeping || appState.pendingConfirmation != nil)
+                .help("Preview Benson's orb, hand-drawn overlay, and reply card offline (no API key or permissions needed)")
             }
         }
     }
@@ -688,11 +827,14 @@ public struct SettingsView: View {
                             isSaved: appState.hasCustomKey,
                             input: $customKeyInput,
                             onSave: {
-                                if KeychainStore.save(customKeyInput, for: .custom) {
+                                let status = KeychainStore.saveWithStatus(customKeyInput, for: .custom)
+                                if status == errSecSuccess {
                                     customKeyInput = ""
                                     appState.refreshKeychainStatus()
                                     keyStatusNote = "Custom key saved."
                                     dismissFocus()
+                                } else {
+                                    keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
                                 }
                             },
                             onClear: {
@@ -721,11 +863,14 @@ public struct SettingsView: View {
                             isSaved: appState.hasGeminiDecisionKey,
                             input: $geminiDecisionKeyInput,
                             onSave: {
-                                if KeychainStore.save(geminiDecisionKeyInput, for: .geminiDecision) {
+                                let status = KeychainStore.saveWithStatus(geminiDecisionKeyInput, for: .geminiDecision)
+                                if status == errSecSuccess {
                                     geminiDecisionKeyInput = ""
                                     appState.refreshKeychainStatus()
                                     keyStatusNote = "Gemini Decision 2 key saved."
                                     dismissFocus()
+                                } else {
+                                    keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
                                 }
                             },
                             onClear: {
@@ -751,11 +896,14 @@ public struct SettingsView: View {
                             isSaved: appState.hasJevKey,
                             input: $jevKeyInput,
                             onSave: {
-                                if KeychainStore.save(jevKeyInput, for: .jev) {
+                                let status = KeychainStore.saveWithStatus(jevKeyInput, for: .jev)
+                                if status == errSecSuccess {
                                     jevKeyInput = ""
                                     appState.refreshKeychainStatus()
                                     keyStatusNote = "Jev Turbo key saved."
                                     dismissFocus()
+                                } else {
+                                    keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
                                 }
                             },
                             onClear: {
@@ -814,6 +962,27 @@ public struct SettingsView: View {
                         } else {
                             Button("Download (~2 MB)") {
                                 SileroVADController.shared.downloadAndLoad()
+                            }
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Toggle(isOn: $appState.useSmartTurn) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Smart Turn Detection (Beta)")
+                            Text(smartTurnSubtitle)
+                                .font(.caption2)
+                                .foregroundStyle(appState.smartTurnStatusNote.hasPrefix("Download failed") ? Color.orange : Color.secondary)
+                        }
+                    }
+                    if !appState.isSmartTurnInstalled {
+                        if appState.isSmartTurnDownloading {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Button("Download (~16 MB)") {
+                                SmartTurnController.shared.downloadAndLoad()
                             }
                             .controlSize(.mini)
                         }
@@ -895,6 +1064,31 @@ public struct SettingsView: View {
                         Text("Asks you to click Confirm (or say \"confirm\") before deleting, sending, or running commands")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle(isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { enabled in
+                        do {
+                            if enabled {
+                                try SMAppService.mainApp.register()
+                            } else {
+                                try SMAppService.mainApp.unregister()
+                            }
+                            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+                            launchAtLoginNote = ""
+                        } catch {
+                            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+                            launchAtLoginNote = "Requires running Benson.app (approve in System Settings -> Login Items)"
+                        }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Launch at Login")
+                        Text(launchAtLoginNote.isEmpty ? "Start Benson automatically when you sign in to macOS" : launchAtLoginNote)
+                            .font(.caption2)
+                            .foregroundStyle(launchAtLoginNote.isEmpty ? Color.secondary : Color.orange)
                     }
                 }
 
@@ -1083,6 +1277,22 @@ public struct SettingsView: View {
         return "Silero VAD not downloaded yet · using basic fallback"
     }
 
+    private var smartTurnSubtitle: String {
+        if !appState.smartTurnStatusNote.isEmpty {
+            return appState.smartTurnStatusNote
+        }
+        if !appState.useSmartTurn {
+            return "Off · optional ~16 MB model that hears when you finished a thought"
+        }
+        if appState.isSmartTurnLoaded {
+            return "Smart Turn v3.2 active · waits longer mid-thought, replies faster when done"
+        }
+        if appState.isSmartTurnInstalled {
+            return "Smart Turn v3.2 installed · activates automatically when listening"
+        }
+        return "Not downloaded yet · click Download (~16 MB) to enable (using timers for now)"
+    }
+
     private func presetChip(_ title: String, url: String, model: String) -> some View {
         let isSelected = appState.customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) == url
         return Button(title) {
@@ -1150,8 +1360,20 @@ public struct SettingsView: View {
     }
 
     private func refreshPermissions() {
-        appState.permissions.microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        appState.permissions.speechRecognition = SFSpeechRecognizer.authorizationStatus() == .authorized
+        let wasMic = appState.permissions.microphone
+        let wasSpeech = appState.permissions.speechRecognition
+        let micGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let speechGranted = SFSpeechRecognizer.authorizationStatus() == .authorized
+        appState.permissions.microphone = micGranted
+        appState.permissions.speechRecognition = speechGranted
+        let canUseEarlybirdOnly = EarlybirdLocalSTT.isAvailableOnDisk()
+            && appState.sttMode.usesEarlybirdTriggerWhenAvailable
+        if micGranted && (speechGranted || canUseEarlybirdOnly)
+            && appState.isWakeListeningEnabled
+            && !WakeAndSTTManager.shared.isRunning
+            && (!wasMic || (!wasSpeech && speechGranted)) {
+            WakeAndSTTManager.shared.startListening()
+        }
         let axTrusted = AccessibilityEngine.shared.isTrusted(prompt: false)
         appState.permissions.accessibility = axTrusted
         appState.permissions.screenRecording = ScreenVisionEngine.shared.hasScreenRecordingPermission()

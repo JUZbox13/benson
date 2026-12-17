@@ -41,7 +41,16 @@ public final class InputInjector: @unchecked Sendable {
     private let tapState = OSAllocatedUnfairLock(initialState: TapState())
     private let lifecycleLock = NSLock()
     /// Reused HID event source (avoids repeated `CGEventSourceCreate` allocations across mouse/key bursts).
-    private let cachedEventSource: CGEventSource? = CGEventSource(stateID: .hidSystemState)
+    /// Zero suppression interval ensures physical user input isn't blocked for 250 ms after synthetic events/warps.
+    private let cachedEventSource: CGEventSource? = {
+        let src = CGEventSource(stateID: .hidSystemState)
+        src?.localEventsSuppressionInterval = 0.0
+        return src
+    }()
+    static let humanOverrideMinDelaySeconds: Double = 0.035
+    static let humanOverrideMinDistance: CGFloat = 65
+    static let hoverPreservingCursorDelayUs: useconds_t = 140_000
+    static let clipboardRestoreDelayUs: useconds_t = 180_000
     /// Private magic tag stamped on Jarvis's own synthetic CGEvents so our CGEventTap
     /// NEVER lets Jarvis trigger its own Option+Space Notch Bar or Esc kill-switch.
     private static let syntheticEventTag: Int64 = 0x4A52_5653_0001
@@ -56,6 +65,14 @@ public final class InputInjector: @unchecked Sendable {
     private var tapThread: Thread?
 
     private init() {}
+
+    var eventSourceSuppressionInterval: CFTimeInterval? {
+        cachedEventSource?.localEventsSuppressionInterval
+    }
+
+    static func shouldTriggerHumanMouseOverride(sinceSynthetic: Double, distance: CGFloat) -> Bool {
+        sinceSynthetic > humanOverrideMinDelaySeconds && distance > humanOverrideMinDistance
+    }
 
     /// Current acting flag (thread-safe, testable).
     public var isCurrentlyActing: Bool {
@@ -197,14 +214,12 @@ public final class InputInjector: @unchecked Sendable {
                 return
             }
             let sinceSynth = CFAbsoluteTimeGetCurrent() - snap.synthAt
-            guard sinceSynth > 0.14 else { return }
+            guard sinceSynth > Self.humanOverrideMinDelaySeconds, let synthPt = snap.synthPt else { return }
             let loc = event.location
-            if let synthPt = snap.synthPt {
-                let dist = hypot(loc.x - synthPt.x, loc.y - synthPt.y)
-                if dist > 75 {
-                    tapState.withLock { $0.isAgentActing = false }
-                    onHumanMouseOverride?()
-                }
+            let dist = hypot(loc.x - synthPt.x, loc.y - synthPt.y)
+            if Self.shouldTriggerHumanMouseOverride(sinceSynthetic: sinceSynth, distance: dist) {
+                tapState.withLock { $0.isAgentActing = false }
+                onHumanMouseOverride?()
             }
             return
         }
@@ -340,7 +355,10 @@ public final class InputInjector: @unchecked Sendable {
 
     public func moveMouse(to point: CGPoint) {
         recordSyntheticPoint(point)
-        tagAndPost(CGEvent(mouseEventSource: cachedEventSource, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
+        if let ev = CGEvent(mouseEventSource: cachedEventSource, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+            ev.flags = []
+            tagAndPost(ev)
+        }
     }
 
     /// Distance-scaled glide duration: tiny hops (<18 px) are 0 ms, short hops take 12–22 ms,
@@ -394,6 +412,8 @@ public final class InputInjector: @unchecked Sendable {
             recordSyntheticPoint(point)
             if let down = CGEvent(mouseEventSource: cachedEventSource, mouseType: downType, mouseCursorPosition: point, mouseButton: button),
                let up = CGEvent(mouseEventSource: cachedEventSource, mouseType: upType, mouseCursorPosition: point, mouseButton: button) {
+                down.flags = []
+                up.flags = []
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(n))
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(n))
                 tagAndPost(down)
@@ -428,6 +448,8 @@ public final class InputInjector: @unchecked Sendable {
             recordSyntheticPoint(point)
             if let down = CGEvent(mouseEventSource: cachedEventSource, mouseType: downType, mouseCursorPosition: point, mouseButton: button),
                let up = CGEvent(mouseEventSource: cachedEventSource, mouseType: upType, mouseCursorPosition: point, mouseButton: button) {
+                down.flags = []
+                up.flags = []
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(n))
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(n))
                 tagAndPost(down)
@@ -446,7 +468,7 @@ public final class InputInjector: @unchecked Sendable {
         let savedCursor = currentMouseLocation()
         onCursorGlideFrame?(point)
         moveMouse(to: point)
-        usleep(20_000)
+        usleep(Self.hoverPreservingCursorDelayUs)
         warpRestorePhysicalCursor(to: savedCursor)
     }
 
@@ -458,6 +480,7 @@ public final class InputInjector: @unchecked Sendable {
         usleep(18_000)
         recordSyntheticPoint(start)
         if let down = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) {
+            down.flags = []
             down.setIntegerValueField(.mouseEventClickState, value: 1)
             down.setDoubleValueField(.mouseEventPressure, value: 1.0)
             tagAndPost(down)
@@ -471,6 +494,7 @@ public final class InputInjector: @unchecked Sendable {
             let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
             recordSyntheticPoint(p)
             if let dragEv = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) {
+                dragEv.flags = []
                 dragEv.setIntegerValueField(.mouseEventDeltaX, value: Int64((p.x - prev.x).rounded()))
                 dragEv.setIntegerValueField(.mouseEventDeltaY, value: Int64((p.y - prev.y).rounded()))
                 dragEv.setDoubleValueField(.mouseEventPressure, value: 1.0)
@@ -482,6 +506,7 @@ public final class InputInjector: @unchecked Sendable {
         }
         usleep(35_000)
         if let up = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
+            up.flags = []
             up.setIntegerValueField(.mouseEventClickState, value: 1)
             tagAndPost(up)
         }
@@ -495,6 +520,7 @@ public final class InputInjector: @unchecked Sendable {
         usleep(14_000)
         recordSyntheticPoint(start)
         if let down = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) {
+            down.flags = []
             down.setIntegerValueField(.mouseEventClickState, value: 1)
             down.setDoubleValueField(.mouseEventPressure, value: 1.0)
             tagAndPost(down)
@@ -508,6 +534,7 @@ public final class InputInjector: @unchecked Sendable {
             let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
             recordSyntheticPoint(p)
             if let dragEv = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) {
+                dragEv.flags = []
                 dragEv.setIntegerValueField(.mouseEventDeltaX, value: Int64((p.x - prev.x).rounded()))
                 dragEv.setIntegerValueField(.mouseEventDeltaY, value: Int64((p.y - prev.y).rounded()))
                 dragEv.setDoubleValueField(.mouseEventPressure, value: 1.0)
@@ -519,6 +546,7 @@ public final class InputInjector: @unchecked Sendable {
         }
         usleep(35_000)
         if let up = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
+            up.flags = []
             up.setIntegerValueField(.mouseEventClickState, value: 1)
             tagAndPost(up)
         }
@@ -533,7 +561,10 @@ public final class InputInjector: @unchecked Sendable {
                 onCursorGlideFrame?(point)
                 moveMouse(to: point)
                 usleep(8_000)
-                tagAndPost(CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .line, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0))
+                if let scrollEv = CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .line, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) {
+                    scrollEv.flags = []
+                    tagAndPost(scrollEv)
+                }
                 usleep(15_000)
                 warpRestorePhysicalCursor(to: savedCursor)
                 return
@@ -542,12 +573,36 @@ public final class InputInjector: @unchecked Sendable {
                 usleep(10_000)
             }
         }
-        tagAndPost(CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .line, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0))
+        if let scrollEv = CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .line, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) {
+            scrollEv.flags = []
+            tagAndPost(scrollEv)
+        }
     }
 
     /// Silky trackpad-style ease-out pixel scroll burst (~45–110 ms) for instant live voice scrolling
     /// (front-loaded so motion starts on millisecond 0 and glides smoothly without blocking MainActor).
-    public func scrollSmooth(totalPixelsY: Int32, steps: Int = 6, stepDelayUs: useconds_t = 11_000) {
+    /// When `point` is supplied (e.g. cursor parked on the menu bar/Dock), temporarily scrolls there and restores the pointer.
+    public func scrollSmooth(
+        totalPixelsY: Int32,
+        steps: Int = 6,
+        stepDelayUs: useconds_t = 11_000,
+        at point: CGPoint? = nil,
+        preserveCursor: Bool = true
+    ) {
+        let savedCursor: CGPoint?
+        if let point {
+            savedCursor = preserveCursor ? currentMouseLocation() : nil
+            moveMouse(to: point)
+            usleep(8_000)
+        } else {
+            savedCursor = nil
+        }
+        defer {
+            if let savedCursor {
+                usleep(12_000)
+                warpRestorePhysicalCursor(to: savedCursor)
+            }
+        }
         let count = max(1, steps)
         let denom = Double(count * (count + 1)) / 2.0
         var remaining = totalPixelsY
@@ -561,7 +616,10 @@ public final class InputInjector: @unchecked Sendable {
                 remaining -= chunk
             }
             if chunk != 0 {
-                tagAndPost(CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .pixel, wheelCount: 2, wheel1: chunk, wheel2: 0, wheel3: 0))
+                if let scrollEv = CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .pixel, wheelCount: 2, wheel1: chunk, wheel2: 0, wheel3: 0) {
+                    scrollEv.flags = []
+                    tagAndPost(scrollEv)
+                }
             }
             if i < count - 1 {
                 usleep(stepDelayUs)
@@ -611,12 +669,15 @@ public final class InputInjector: @unchecked Sendable {
             }
         }
         pb.clearContents()
-        guard pb.setString(text, forType: .string) else { return false }
+        let transientItem = NSPasteboardItem()
+        guard transientItem.setString(text, forType: .string) else { return false }
+        _ = transientItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        guard pb.writeObjects([transientItem]) else { return false }
         let expectedChangeCount = pb.changeCount
 
         usleep(12_000)
         let ok = pressHotkey(["cmd", "v"])
-        usleep(95_000)
+        usleep(Self.clipboardRestoreDelayUs)
 
         if pb.changeCount == expectedChangeCount {
             pb.clearContents()

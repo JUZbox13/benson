@@ -37,6 +37,7 @@ public final class StatusPillController {
     private let visibilityState = StatusPillVisibilityState()
     private var cancellables: Set<AnyCancellable> = []
     private var spaceObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
     private var hideDebounceTask: Task<Void, Never>?
     private var isTemporarilyDodged: Bool = false
     private let panelWidth: CGFloat = 368
@@ -72,6 +73,18 @@ public final class StatusPillController {
                 Task { @MainActor in
                     guard let self, let panel = self.panel, self.isActiveState(appState: appState) else { return }
                     panel.orderFrontRegardless()
+                }
+            }
+        }
+        if screenObserver == nil {
+            screenObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.sync(appState: appState)
                 }
             }
         }
@@ -711,25 +724,27 @@ private struct SkydiveStatusWidgetView: View {
 
                 Spacer(minLength: 4)
 
-                Button {
-                    SafetyGate.shared.resolveConfirmation(approved: true, allowSession: true)
-                } label: {
-                    Text("This session")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.90))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5.5)
-                        .background(
-                            Capsule()
-                                .fill(Color.white.opacity(0.08))
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
-                                )
-                        )
+                if pending.allowSessionRemember {
+                    Button {
+                        SafetyGate.shared.resolveConfirmation(approved: true, allowSession: true)
+                    } label: {
+                        Text("This session")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.90))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                Capsule()
+                                    .fill(Color.white.opacity(0.08))
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Allow this action for the rest of the session")
                 }
-                .buttonStyle(.plain)
-                .help("Allow this action for the rest of the session")
 
                 Button {
                     SafetyGate.shared.resolveConfirmation(approved: true)

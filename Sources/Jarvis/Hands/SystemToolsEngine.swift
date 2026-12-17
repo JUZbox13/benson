@@ -865,19 +865,28 @@ public actor SystemToolsEngine {
         case replacedDisposableTab
     }
 
-    /// Exact hostname boundary match (strips leading `www.`, matches exact host or `.targetHost` subdomain —
-    /// prevents `"x.com"` from false-matching `"netflix.com"`).
+    /// Exact normalized hostname match (strips optional leading `www.` or `m.` —
+    /// prevents `"google.com"` from hijacking `"mail.google.com"` / `"docs.google.com"` and `"x.com"` from `"netflix.com"`).
     public nonisolated static func tabURLMatchesHost(_ rawURL: String, targetHost: String) -> Bool {
-        let cleanTarget = targetHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let normTarget = cleanTarget.hasPrefix("www.") ? String(cleanTarget.dropFirst(4)) : cleanTarget
+        func normalizeHost(_ host: String) -> String {
+            var low = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if low.hasPrefix("www.") {
+                let rest = low.dropFirst(4)
+                if rest.contains(".") { low = String(rest) }
+            } else if low.hasPrefix("m.") {
+                let rest = low.dropFirst(2)
+                if rest.contains(".") { low = String(rest) }
+            }
+            return low
+        }
+        let normTarget = normalizeHost(targetHost)
         guard !normTarget.isEmpty,
               let url = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let rawHost = url.host?.lowercased(),
+              let rawHost = url.host,
               !rawHost.isEmpty else {
             return false
         }
-        let normHost = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
-        return normHost == normTarget || normHost.hasSuffix(".\(normTarget)")
+        return normalizeHost(rawHost) == normTarget
     }
 
     /// True for search-results pages and blank New Tab pages that `open_url` should navigate in place
@@ -1235,7 +1244,8 @@ public actor SystemToolsEngine {
     /// Match a CDP WebSocket JSON-RPC response strictly by `id` (returning `nil` for unsolicited CDP events).
     public nonisolated static func extractCDPResponse(
         from rawText: String,
-        expectedID: Int
+        expectedID: Int,
+        maxOutputChars: Int = 3000
     ) -> (ok: Bool, output: String)? {
         guard let data = rawText.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1252,15 +1262,19 @@ public actor SystemToolsEngine {
             let excText = (exc["text"] as? String) ?? String(rawText.prefix(500))
             return (false, "JS exception: \(excText)")
         }
-        return (true, String(rawText.prefix(3000)))
+        let capped = max(256, maxOutputChars)
+        return (true, rawText.count > capped ? String(rawText.prefix(capped)) : rawText)
     }
 
     private nonisolated static func runCDPWebSocketEval(
         task: URLSessionWebSocketTask,
         payloadString: String,
         expectedID: Int,
-        timeoutSeconds: Double = 3.0
+        timeoutSeconds: Double = 3.0,
+        maxOutputChars: Int = 3000
     ) async -> ToolExecResult? {
+        // Default URLSessionWebSocketTask max message size is 1 MB; allow up to 8 MB for base64 viewport screenshots.
+        task.maximumMessageSize = max(task.maximumMessageSize, 8 * 1024 * 1024)
         let taskBox = SendableBox(task)
         let timedOut = AtomicFlag()
         task.resume()
@@ -1281,7 +1295,11 @@ public actor SystemToolsEngine {
                         @unknown default:
                             continue
                         }
-                        if let matched = Self.extractCDPResponse(from: rawText, expectedID: expectedID) {
+                        if let matched = Self.extractCDPResponse(
+                            from: rawText,
+                            expectedID: expectedID,
+                            maxOutputChars: maxOutputChars
+                        ) {
                             return ToolExecResult(ok: matched.ok, output: matched.output)
                         }
                     }
@@ -1401,11 +1419,18 @@ public actor SystemToolsEngine {
             return (false, nil, "Failed to encode CDP command", tab)
         }
         let task = session.webSocketTask(with: wsURL)
-        guard let res = await Self.runCDPWebSocketEval(task: task, payloadString: str, expectedID: reqID, timeoutSeconds: timeoutSeconds) else {
+        // Parse full JSON up to 6 MB (so base64 Page.captureScreenshot and 40-element DOM snapshots don't truncate mid-JSON).
+        guard let res = await Self.runCDPWebSocketEval(
+            task: task,
+            payloadString: str,
+            expectedID: reqID,
+            timeoutSeconds: timeoutSeconds,
+            maxOutputChars: 6_000_000
+        ) else {
             return (false, nil, "CDP command failed", tab)
         }
         let json = res.output.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        return (res.ok, json, res.output, tab)
+        return (res.ok, json, String(res.output.prefix(3000)), tab)
     }
 
     /// C3: Compact read-only viewport DOM snapshot over loopback CDP (`Runtime.evaluate`) extracting visible
@@ -1452,7 +1477,7 @@ public actor SystemToolsEngine {
         }
         let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        return "Interactive Browser DOM (viewport px):\n" + trimmed
+        return "Interactive Browser DOM (viewport CSS px — reference only; use screenshot px for click/annotate):\n" + String(trimmed.prefix(3500))
     }
 
     /// C13: Zero-hijack background browser screenshot via CDP `Page.captureScreenshot` (no focus steal!).
