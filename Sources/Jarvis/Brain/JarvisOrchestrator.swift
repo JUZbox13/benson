@@ -837,6 +837,16 @@ public final class JarvisOrchestrator {
         NotchCommandBarController.shared.recordCommandHistory(trimmed)
         AppState.shared.hideUndoChip()
 
+        // Stop any in-flight live scroll before consuming warm/speculative perception so Turn 1 never sees a mid-scroll frame!
+        let cancelledLiveScroll = (liveScrollChain != nil)
+        if cancelledLiveScroll {
+            liveScrollChain?.cancel()
+            liveScrollChain = nil
+            cancelSpeculativeDraft()
+            cancelWarmPerception()
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
+        }
+
         // Keep matching speculative draft alive if the user finalized the exact same words!
         let norm = WakeAndSTTManager.normalizeForTimerComparison(trimmed)
         let matchingDraft: ActiveSpeculativeDraft?
@@ -1973,14 +1983,16 @@ public final class JarvisOrchestrator {
                 if let undoSummary = ActionJournal.shared.finishTask() {
                     state.showUndoChip(summary: undoSummary, durationSeconds: 4.0)
                 }
+                let drewThisTurn = !(plan.annotate?.isEmpty ?? true)
+                    || plan.actions.contains { $0.op == "annotate" || $0.op == "draw" }
                 if let say = plan.say?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !say.isEmpty,
-                   shouldDisplayReply(say, actionsRan: !plan.actions.isEmpty, hasDrawings: !(plan.annotate?.isEmpty ?? true)) {
+                   shouldDisplayReply(say, actionsRan: !plan.actions.isEmpty, hasDrawings: drewThisTurn) {
                     state.appendLog("Jarvis: \(say)")
                     // Contextual Skydive-style placement: anchor beside a drawing or cursor-targeted element;
-                    // otherwise float cleanly at bottom-center above the Dock.
+                    // otherwise float cleanly at top-center below the status pill.
                     let replyAnchor: CGPoint? = {
-                        if let firstDrawing = state.drawings.last, !(plan.annotate?.isEmpty ?? true) {
+                        if let firstDrawing = state.drawings.last, drewThisTurn {
                             return CGPoint(x: firstDrawing.x, y: firstDrawing.y)
                         }
                         if Self.looksLikeCursorThisCommand(command) {
@@ -3638,16 +3650,33 @@ public final class JarvisOrchestrator {
                 return (mapped.x.isFinite && mapped.y.isFinite) ? mapped : nil
             }()
 
-            let rawW = (item.width ?? 48) * sx
-            let rawH = (item.height ?? 48) * sy
+            let kind = HUDDrawing.Kind(rawValue: item.kind) ?? .circle
+            var originX = Double(pt.x)
+            var originY = Double(pt.y)
+            var rawW = (item.width ?? 48) * sx
+            var rawH = (item.height ?? 48) * sy
+            // For box/highlight, accept two-corner coordinates (x,y)=top-left, (end_x,end_y)=bottom-right
+            // (much more accurate for vision models than estimating center + width/height!)
+            if (kind == .box || kind == .highlight), let endPt {
+                let minX = min(Double(pt.x), Double(endPt.x))
+                let minY = min(Double(pt.y), Double(endPt.y))
+                let spanW = abs(Double(endPt.x) - Double(pt.x))
+                let spanH = abs(Double(endPt.y) - Double(pt.y))
+                if spanW >= 8 && spanH >= 8 {
+                    originX = minX
+                    originY = minY
+                    rawW = spanW
+                    rawH = spanH
+                }
+            }
             let clampedW = rawW.isFinite ? min(max(rawW, 12), 1200) : 48
             let clampedH = rawH.isFinite ? min(max(rawH, 12), 900) : 48
             let safeLabel = item.label.map { String(PrivacyRedactor.redactText($0).prefix(80)) }
 
             return HUDDrawing(
-                kind: HUDDrawing.Kind(rawValue: item.kind) ?? .circle,
-                x: pt.x,
-                y: pt.y,
+                kind: kind,
+                x: originX,
+                y: originY,
                 endX: endPt.map { Double($0.x) },
                 endY: endPt.map { Double($0.y) },
                 width: clampedW,

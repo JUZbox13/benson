@@ -987,15 +987,15 @@ public enum JarvisPrompts {
             "escalate_deep": ["type": "boolean", "description": "True to hand off to deeper reasoning model (Sonnet 5.5 / Sol)."],
             "annotate": [
                 "type": "array",
-                "description": "Direct on-screen drawings (circles, boxes, arrows, lines, highlights, labels) in the attached screenshot's exact pixel coordinates. For circle/box/highlight/label, (x, y) is ALWAYS the CENTER point; for arrow/line, (x, y) is start and (end_x, end_y) is end.",
+                "description": "Direct on-screen drawings in the attached screenshot's exact pixel coordinates. For box/highlight: set (x, y) to top-left corner and (end_x, end_y) to bottom-right corner. For circle/label: (x, y) is center (width/height = diameter). For arrow/line: (x, y) is start, (end_x, end_y) is end.",
                 "items": [
                     "type": "object",
                     "properties": [
                         "kind": ["type": "string", "enum": ["circle", "box", "arrow", "line", "highlight", "label"]],
-                        "x": ["type": "number"],
-                        "y": ["type": "number"],
-                        "end_x": ["type": "number"],
-                        "end_y": ["type": "number"],
+                        "x": ["type": "number", "description": "Left edge for box/highlight; center X for circle/label; start X for arrow/line."],
+                        "y": ["type": "number", "description": "Top edge for box/highlight; center Y for circle/label; start Y for arrow/line."],
+                        "end_x": ["type": "number", "description": "Right edge for box/highlight; end X for arrow/line."],
+                        "end_y": ["type": "number", "description": "Bottom edge for box/highlight; end Y for arrow/line."],
                         "width": ["type": "number"],
                         "height": ["type": "number"],
                         "label": ["type": "string"],

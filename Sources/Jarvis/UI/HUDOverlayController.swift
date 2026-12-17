@@ -27,6 +27,9 @@ public final class HUDOverlayController {
 
     private var panels: [ScreenPanelEntry] = []
     private var observer: NSObjectProtocol?
+    private var appSwitchObserver: NSObjectProtocol?
+    private var spaceChangeObserver: NSObjectProtocol?
+    private var lastActiveBundleID: String = ""
     private var cancellables: Set<AnyCancellable> = []
     private var hideTasks: [Int: Task<Void, Never>] = [:]
     private weak var boundAppState: AppState?
@@ -75,6 +78,49 @@ public final class HUDOverlayController {
             ) { [weak self] _ in
                 Task { @MainActor in
                     self?.rebuildOverlays(appState: appState)
+                }
+            }
+        }
+
+        // Clear app-specific ephemeral drawings whenever the user switches to a different app or macOS Space
+        // so annotations drawn over Brave never linger floating on top of Terminal or the Desktop!
+        lastActiveBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        if appSwitchObserver == nil {
+            appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let activatedBundle = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier ?? ""
+                Task { @MainActor in
+                    guard let self else { return }
+                    let selfBundle = Bundle.main.bundleIdentifier ?? ""
+                    guard !activatedBundle.isEmpty, activatedBundle != selfBundle else { return }
+                    if !self.lastActiveBundleID.isEmpty && activatedBundle != self.lastActiveBundleID {
+                        if !appState.drawings.isEmpty {
+                            appState.clearEphemeralDrawings()
+                        }
+                        if appState.pendingConfirmation == nil && appState.replyAnchorPoint != nil {
+                            appState.dismissReply()
+                        }
+                    }
+                    self.lastActiveBundleID = activatedBundle
+                }
+            }
+        }
+        if spaceChangeObserver == nil {
+            spaceChangeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    if !appState.drawings.isEmpty {
+                        appState.clearEphemeralDrawings()
+                    }
+                    if appState.pendingConfirmation == nil && appState.replyAnchorPoint != nil {
+                        appState.dismissReply()
+                    }
                 }
             }
         }
@@ -475,15 +521,71 @@ public struct HUDCanvasView: View {
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.replyText)
     }
 
+    private func drawingRectLocal(for item: HUDDrawing) -> CGRect {
+        let sx = item.x - cgScreenFrame.minX
+        let sy = item.y - cgScreenFrame.minY
+        switch item.kind {
+        case .box, .highlight:
+            let w = min(max(item.kind == .box ? 28 : 36, item.width), cgScreenFrame.width - 24)
+            let h = min(max(item.kind == .box ? 22 : 20, item.height), cgScreenFrame.height - 48)
+            let leftX = min(max(sx, 12), max(12, cgScreenFrame.width - w - 12))
+            let topY = min(max(sy, 28), max(28, cgScreenFrame.height - h - 12))
+            return CGRect(x: leftX, y: topY, width: w, height: h)
+        case .circle, .ripple:
+            let w = min(max(32, item.width), cgScreenFrame.width - 24)
+            let h = min(max(32, item.height), cgScreenFrame.height - 48)
+            let cx = min(max(sx, w / 2 + 12), max(w / 2 + 12, cgScreenFrame.width - w / 2 - 12))
+            let cy = min(max(sy, h / 2 + 28), max(h / 2 + 28, cgScreenFrame.height - h / 2 - 12))
+            return CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
+        case .arrow, .line:
+            let ex = (item.endX ?? (item.x + 80)) - cgScreenFrame.minX
+            let ey = (item.endY ?? item.y) - cgScreenFrame.minY
+            return CGRect(x: min(sx, ex), y: min(sy, ey), width: max(12, abs(ex - sx)), height: max(12, abs(ey - sy)))
+        case .label:
+            return CGRect(x: sx - 80, y: sy - 18, width: 160, height: 36)
+        }
+    }
+
     private func contextualReplyPosition(for globalAnchor: CGPoint) -> CGPoint {
         let localX = globalAnchor.x - cgScreenFrame.minX
         let localY = globalAnchor.y - cgScreenFrame.minY
         let w = cgScreenFrame.width
         let h = cgScreenFrame.height
-        // Place neatly beside the target (to the right if target is on left half, to the left if on right half)
+        let topSafe = max(120, notchHeight + 90)
+        // TypewriterReplyCardView has maxWidth = 350 (half = 175); require 16pt padding on both sides (382pt total)
+        let cardHalfW: CGFloat = 175
+        let sidePad: CGFloat = 16
+        let minSideSpace: CGFloat = cardHalfW * 2 + sidePad * 2
+
+        // When drawings are visible, place the summary card cleanly OUTSIDE the union of all drawings
+        // (preferring open right margin, then left margin, then top-center, then bottom-center) so it never covers them!
+        let localDrawings = drawingsForThisScreen
+        if let first = localDrawings.first {
+            var union = drawingRectLocal(for: first)
+            for item in localDrawings.dropFirst() {
+                union = union.union(drawingRectLocal(for: item))
+            }
+            let rightSpace = w - union.maxX
+            let leftSpace = union.minX
+            let midY = min(max(union.midY, topSafe + 40), max(topSafe + 40, h - 120))
+            if rightSpace >= minSideSpace {
+                let cx = min(w - cardHalfW - sidePad, max(union.maxX + cardHalfW + sidePad, union.maxX + rightSpace * 0.5))
+                return CGPoint(x: cx, y: midY)
+            }
+            if leftSpace >= minSideSpace {
+                let cx = max(cardHalfW + sidePad, min(union.minX - cardHalfW - sidePad, leftSpace * 0.5))
+                return CGPoint(x: cx, y: midY)
+            }
+            if union.minY >= topSafe + 140 {
+                return CGPoint(x: w * 0.5, y: topSafe + 24)
+            }
+            return CGPoint(x: w * 0.5, y: max(topSafe + 40, h - 108))
+        }
+
+        // No drawings (e.g. cursor "this" query): place neatly beside the cursor point
         let preferredX = localX < w * 0.5 ? (localX + 195) : (localX - 195)
         let clampedX = min(max(preferredX, 190), max(190, w - 190))
-        let clampedY = min(max(localY, max(120, notchHeight + 90)), max(120, h - 110))
+        let clampedY = min(max(localY, topSafe), max(topSafe, h - 110))
         return CGPoint(x: clampedX, y: clampedY)
     }
 
@@ -726,9 +828,11 @@ private struct AnimatedDrawingItemView: View {
             case .box:
                 let w = min(max(28, item.width), cgScreenFrame.width - 24)
                 let h = min(max(22, item.height), cgScreenFrame.height - 48)
-                // Treat (x, y) consistently as CENTER (matching click, circle, and guide_steps) and keep inside screen bounds
-                let cx = min(max(sx, w / 2 + 12), max(w / 2 + 12, cgScreenFrame.width - w / 2 - 12))
-                let cy = min(max(sy, h / 2 + 28), max(h / 2 + 28, cgScreenFrame.height - h / 2 - 12))
+                // (x, y) is TOP-LEFT corner (universal CGRect/bbox convention); convert to center & clamp inside screen bounds
+                let leftX = min(max(sx, 12), max(12, cgScreenFrame.width - w - 12))
+                let topY = min(max(sy, 28), max(28, cgScreenFrame.height - h - 12))
+                let cx = leftX + w / 2
+                let cy = topY + h / 2
                 let chipX = min(max(cx, 110), max(110, cgScreenFrame.width - 110))
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -745,21 +849,20 @@ private struct AnimatedDrawingItemView: View {
                     if let label = item.label, !label.isEmpty {
                         skydiveCalloutChip(label, accent: strokeColor)
                             .opacity(labelOpacity)
-                            .position(x: chipX, y: max(30, cy - h / 2 - 20))
+                            .position(x: chipX, y: max(30, topY - 20))
                     }
                 }
 
             case .highlight:
                 let w = min(max(36, item.width), cgScreenFrame.width - 24)
                 let h = min(max(20, item.height), cgScreenFrame.height - 48)
-                let cx = min(max(sx, w / 2 + 12), max(w / 2 + 12, cgScreenFrame.width - w / 2 - 12))
-                let cy = min(max(sy, h / 2 + 28), max(h / 2 + 28, cgScreenFrame.height - h / 2 - 12))
-                let leftX = cx - w / 2
+                let leftX = min(max(sx, 12), max(12, cgScreenFrame.width - w - 12))
+                let topY = min(max(sy, 28), max(28, cgScreenFrame.height - h - 12))
                 Capsule()
                     .fill(strokeColor.opacity(0.26))
                     .overlay(Capsule().strokeBorder(strokeColor.opacity(0.48), lineWidth: 1.0))
                     .frame(width: max(8, w * drawProgress), height: h)
-                    .position(x: leftX + (w * drawProgress) / 2, y: cy)
+                    .position(x: leftX + (w * drawProgress) / 2, y: topY + h / 2)
 
             case .arrow:
                 let ex = (item.endX ?? (item.x + 70)) - cgScreenFrame.minX
