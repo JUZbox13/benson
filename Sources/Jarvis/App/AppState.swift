@@ -509,6 +509,8 @@ public final class AppState: ObservableObject {
     @Published public var isEnhancerModelInstalled: Bool = false
     @Published public var isEnhancerDownloading: Bool = false
     @Published public var enhancerStatusNote: String = ""
+    /// Newer stable GitHub release tag (e.g. "v0.6") when available; nil when up to date or unchecked.
+    @Published public var availableUpdateTag: String? = nil
 
     // Persisted preferences (non-secret)
     @Published public var providerChoice: LLMProviderChoice {

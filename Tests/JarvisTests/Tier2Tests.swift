@@ -203,4 +203,26 @@ final class Tier2Tests: XCTestCase {
         XCTAssertNil(OnboardingWindowController.autoPresentStep(hasCompletedOnboarding: false, needsSetup: false, needsVoicePack: false))
         XCTAssertNil(OnboardingWindowController.autoPresentStep(hasCompletedOnboarding: true, needsSetup: true, needsVoicePack: true))
     }
+
+    func testUpdateCheckerVersionComparisonAndParsing() throws {
+        XCTAssertTrue(UpdateChecker.isNewerVersion(latest: "v0.6", current: "0.5.0"))
+        XCTAssertTrue(UpdateChecker.isNewerVersion(latest: "v0.10", current: "0.5"))
+        XCTAssertTrue(UpdateChecker.isNewerVersion(latest: "v0.5.1", current: "0.5"))
+        XCTAssertFalse(UpdateChecker.isNewerVersion(latest: "v0.5", current: "0.5.0"))
+        XCTAssertFalse(UpdateChecker.isNewerVersion(latest: "v0.4", current: "0.5.0"))
+        XCTAssertFalse(UpdateChecker.isNewerVersion(latest: "v0.6-beta.1", current: "0.5.0"))
+        XCTAssertFalse(UpdateChecker.isNewerVersion(latest: "latest", current: "0.5.0"))
+
+        let newer = try XCTUnwrap(#"{"tag_name":"V0.6","draft":false,"prerelease":false}"#.data(using: .utf8))
+        XCTAssertEqual(UpdateChecker.extractNewerTag(from: newer, currentVersion: "0.5.0"), "v0.6")
+
+        let pre = try XCTUnwrap(#"{"tag_name":"v0.6","draft":false,"prerelease":true}"#.data(using: .utf8))
+        XCTAssertNil(UpdateChecker.extractNewerTag(from: pre, currentVersion: "0.5.0"))
+
+        let draft = try XCTUnwrap(#"{"tag_name":"v0.6","draft":true,"prerelease":false}"#.data(using: .utf8))
+        XCTAssertNil(UpdateChecker.extractNewerTag(from: draft, currentVersion: "0.5.0"))
+
+        let same = try XCTUnwrap(#"{"tag_name":"v0.5","draft":false,"prerelease":false}"#.data(using: .utf8))
+        XCTAssertNil(UpdateChecker.extractNewerTag(from: same, currentVersion: "0.5.0"))
+    }
 }

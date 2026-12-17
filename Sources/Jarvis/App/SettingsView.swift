@@ -71,6 +71,9 @@ public struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 headerRow
+                if let updateTag = appState.availableUpdateTag {
+                    updateBanner(tag: updateTag)
+                }
                 sessionBar
                 apiCard
                 if setupNeeded {
@@ -200,6 +203,37 @@ public struct SettingsView: View {
             .controlSize(.small)
             .help("Quit Benson completely")
         }
+    }
+
+    private func updateBanner(tag: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(Color.accentColor)
+            Text("Update available: \(tag)")
+                .font(.caption.weight(.medium))
+            Spacer()
+            Button {
+                NSWorkspace.shared.open(UpdateChecker.releasesPageURL)
+            } label: {
+                HStack(spacing: 3) {
+                    Text("Download")
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                .font(.caption2.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            .help("Opens the latest Benson release on GitHub (never auto-installs)")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.accentColor.opacity(0.22), lineWidth: 0.75)
+        )
     }
 
     private var hasMonthlyUsageStats: Bool {

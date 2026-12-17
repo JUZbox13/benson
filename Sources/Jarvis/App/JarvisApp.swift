@@ -299,6 +299,15 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 WakeAndSTTManager.shared.syncSTTMode()
             }
             .store(in: &cancellables)
+
+        // Passive, read-only once-per-launch check for a newer GitHub release (no telemetry or auto-install).
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard self != nil else { return }
+            if let latest = await UpdateChecker.checkForUpdate() {
+                AppState.shared.availableUpdateTag = latest
+            }
+        }
     }
 
     private func currentPopoverCGFrame() -> CGRect? {
