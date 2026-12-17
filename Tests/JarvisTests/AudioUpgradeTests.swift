@@ -179,7 +179,11 @@ final class AudioUpgradeTests: XCTestCase {
         }
         XCTAssertFalse(SmartTurnController.isTrustedDownloadURL(nil))
         XCTAssertEqual(SmartTurnController.modelFileURLs.count, 4)
-        XCTAssertFalse(SmartTurnController.requireVerifiedSHA256)
+        XCTAssertEqual(SmartTurnController.pinnedRevision, "75f069717f500947195fa1945c46ddb472559cff")
+        XCTAssertTrue(SmartTurnController.requireVerifiedSHA256)
+        XCTAssertTrue(SmartTurnController.modelRelativeFiles.allSatisfy {
+            SmartTurnController.expectedFileSHA256s[$0]?.count == 64
+        })
 
         // SHA-256 helper: matches valid digest, fails closed on mismatch, handles unpinned flag
         let tmp = FileManager.default.temporaryDirectory

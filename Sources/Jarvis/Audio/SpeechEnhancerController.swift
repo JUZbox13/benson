@@ -467,7 +467,7 @@ public final class SpeechEnhancerController {
         }
 
         var bestLag = lo
-        var bestScore = -.infinity
+        var bestScore = -Double.infinity
 
         micSlice.withUnsafeBufferPointer { mBuf in
             refSlice.withUnsafeBufferPointer { rBuf in
@@ -485,7 +485,7 @@ public final class SpeechEnhancerController {
                     }
                 } else {
                     var coarseLag = lo
-                    var coarseScore = -.infinity
+                    var coarseScore = -Double.infinity
                     var lag = lo
                     while lag <= hi {
                         let score = correlation(at: lag, micPtr: mPtr, refPtr: rPtr)

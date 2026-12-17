@@ -17,9 +17,9 @@ public final class SmartTurnController: @unchecked Sendable {
     public static let windowSamples = 128_000 // 8.0 seconds
     public static let defaultThreshold: Float = 0.5
 
-    /// Pinned revision / branch identifier for the Smart Turn v3.2 CoreML bundle.
-    /// Update alongside `expectedFileSHA256s` whenever pinning a verified commit SHA.
-    public static let pinnedRevision = "main"
+    /// Pinned HuggingFace commit SHA for the Smart Turn v3.2 CoreML bundle.
+    /// Update alongside `expectedFileSHA256s` whenever bumping the revision.
+    public static let pinnedRevision = "75f069717f500947195fa1945c46ddb472559cff"
     private static let hfRepoSlug = "aufklarer/Smart-Turn-v3.2-CoreML"
     public static var hfRepoBase: String {
         "https://huggingface.co/\(hfRepoSlug)/resolve/\(pinnedRevision)"
@@ -31,17 +31,16 @@ public final class SmartTurnController: @unchecked Sendable {
         "smart_turn.mlmodelc/weights/weight.bin"
     ]
 
-    /// Optional per-file lowercase SHA-256 hex digests for `modelRelativeFiles`.
-    /// Any non-empty entry is verified and fails closed on mismatch; leave empty until real digests are populated.
+    /// Pinned per-file lowercase SHA-256 hex digests for `modelRelativeFiles` at `pinnedRevision`.
     public static let expectedFileSHA256s: [String: String] = [
-        "smart_turn.mlmodelc/analytics/coremldata.bin": "",
-        "smart_turn.mlmodelc/coremldata.bin": "",
-        "smart_turn.mlmodelc/model.mil": "",
-        "smart_turn.mlmodelc/weights/weight.bin": ""
+        "smart_turn.mlmodelc/analytics/coremldata.bin": "1646746d0029e78d26be065e62602d4f89e51013ec238b653adf7d7d21057f89",
+        "smart_turn.mlmodelc/coremldata.bin": "9245ac99889c9d738cba6c89da9e851fd16488bf8effbc15a109d06b401c9383",
+        "smart_turn.mlmodelc/model.mil": "41a6d9ac0f7d01d738e56ecdf4435e55f139591541b7cf1a4dba6b9ce2f1c9ef",
+        "smart_turn.mlmodelc/weights/weight.bin": "b6295316741a0149e1fcab7cdf030e1b9bfb0eef778207accee91a2a9703a39c"
     ]
 
     /// When `true`, refuses to install any file whose `expectedFileSHA256s` entry is missing or empty.
-    public static let requireVerifiedSHA256 = false
+    public static let requireVerifiedSHA256 = true
 
     /// Exact HTTPS download URLs for the 4 Smart Turn v3.2 CoreML bundle files.
     public static var modelFileURLs: [(relativePath: String, url: URL)] {

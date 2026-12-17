@@ -391,7 +391,8 @@ public final class SpeakerVerifierController {
         guard persistStore() else {
             return false
         }
-        stateLock.withLock { $0.hasAnyProfile = !store.profiles.isEmpty }
+        let hasAnyProfile = !store.profiles.isEmpty
+        stateLock.withLock { $0.hasAnyProfile = hasAnyProfile }
         onStateChanged?()
         return true
     }
@@ -427,7 +428,8 @@ public final class SpeakerVerifierController {
             )
             pendingEnrollEmbeddings.removeValue(forKey: key)
             let saved = persistStore()
-            stateLock.withLock { $0.hasAnyProfile = !store.profiles.isEmpty }
+            let hasAnyProfile = !store.profiles.isEmpty
+        stateLock.withLock { $0.hasAnyProfile = hasAnyProfile }
             onStateChanged?()
             return (Self.requiredEnrollmentPhrases, saved)
         } else {
@@ -454,7 +456,8 @@ public final class SpeakerVerifierController {
         } else {
             _ = persistStore()
         }
-        stateLock.withLock { $0.hasAnyProfile = !store.profiles.isEmpty }
+        let hasAnyProfile = !store.profiles.isEmpty
+        stateLock.withLock { $0.hasAnyProfile = hasAnyProfile }
         onStateChanged?()
     }
 

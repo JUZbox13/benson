@@ -843,10 +843,10 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 }
             }
 
-            // 2. Attached sheets on the focused window (`kAXSheetsAttribute`)
+            // 2. Attached sheets on the focused window (`"AXSheets"`)
             if hasFocusedWindow {
                 var sheetsRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(rootEl, kAXSheetsAttribute as CFString, &sheetsRef) == .success,
+                if AXUIElementCopyAttributeValue(rootEl, "AXSheets" as CFString, &sheetsRef) == .success,
                    let sheets = sheetsRef as? [AXUIElement] {
                     for s in sheets.prefix(4) {
                         AXUIElementSetMessagingTimeout(s, 0.15)

@@ -335,8 +335,9 @@ public final class SystemAudioLoopback: @unchecked Sendable {
     internal func _testWriteSamples(_ samples: [Float]) {
         samples.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
+            let count = buf.count
             let box = SendableFloatPtr(ptr: base)
-            ringLock.withLock { $0.write(box.ptr, count: buf.count) }
+            ringLock.withLock { $0.write(box.ptr, count: count) }
         }
     }
 

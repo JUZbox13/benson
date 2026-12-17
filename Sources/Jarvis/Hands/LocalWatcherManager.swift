@@ -256,8 +256,9 @@ public final class LocalWatcherManager {
         } else {
             let appSuffix = (targetAppName?.isEmpty == false) ? " (\(targetAppName!))" : ""
             AppState.shared.appendLog("Watcher triggered: \(spec.label)\(appSuffix)")
-            let focusAction: (@MainActor () -> Void)? = targetBundleID.map { bid in
-                {
+            var focusAction: (@MainActor () -> Void)? = nil
+            if let bid = targetBundleID {
+                focusAction = { @MainActor in
                     if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first,
                        !app.isTerminated {
                         _ = app.activate(options: [])

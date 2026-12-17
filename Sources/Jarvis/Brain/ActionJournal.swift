@@ -481,7 +481,7 @@ public final class JarvisShortcutStore: @unchecked Sendable {
 
     private static func fileStamp(at path: String) -> FileStamp? {
         var st = stat()
-        guard Darwin.stat(path, &st) == 0 else { return nil }
+        guard Darwin.lstat(path, &st) == 0 else { return nil }
         return FileStamp(
             sec: Int(st.st_mtimespec.tv_sec),
             nsec: Int(st.st_mtimespec.tv_nsec),

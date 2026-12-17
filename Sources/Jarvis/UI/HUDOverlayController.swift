@@ -1244,20 +1244,29 @@ private struct HUDReplyPanelView: View {
     let onHoverChanged: @MainActor @Sendable (Bool) -> Void
     let onSizeChanged: @Sendable (CGSize) -> Void
 
+    @MainActor
+    private func makeActionHandler() -> (@MainActor @Sendable () -> Void)? {
+        guard appState.replyAction != nil else { return nil }
+        let state = appState
+        return { @MainActor in
+            let act = state.replyAction
+            state.dismissReply()
+            act?()
+        }
+    }
+
     var body: some View {
         ZStack {
             if appState.pendingConfirmation == nil, let reply = appState.replyText, !reply.isEmpty {
+                let state = appState
+                let actionHandler = makeActionHandler()
                 TypewriterReplyCardView(
                     fullText: reply,
-                    useLightSurface: appState.replyUseLightSurface,
-                    isStreaming: appState.isReplyStreaming,
-                    actionLabel: appState.replyActionLabel,
-                    onAction: appState.replyAction != nil ? {
-                        let act = appState.replyAction
-                        appState.dismissReply()
-                        act?()
-                    } : nil,
-                    onDismiss: { appState.dismissReply() },
+                    useLightSurface: state.replyUseLightSurface,
+                    isStreaming: state.isReplyStreaming,
+                    actionLabel: state.replyActionLabel,
+                    onAction: actionHandler,
+                    onDismiss: { @MainActor in state.dismissReply() },
                     onHoverChanged: onHoverChanged
                 )
                 .fixedSize(horizontal: false, vertical: true)
