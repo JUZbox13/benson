@@ -327,7 +327,16 @@ public final class CloudSTTClient: @unchecked Sendable {
     ) -> String {
         var out = cloudText.trimmingCharacters(in: .whitespacesAndNewlines)
         if capturedViaWakeWord {
-            if let afterWake = WakeAndSTTManager.extractAfterWakeWord(in: out, wakeWord: wakeWord) {
+            // Single-utterance refinement clips: strip a leading wake word first so a wake word
+            // mentioned later in the same command (e.g. "Benson, message Dad saying Hi, this is Benson")
+            // never discards the command text before it.
+            if let afterLeading = WakeAndSTTManager.stripLeadingWakeWord(in: out, wakeWord: wakeWord) {
+                out = afterLeading
+            } else if let afterWake = WakeAndSTTManager.extractAfterWakeWord(
+                in: out,
+                wakeWord: wakeWord,
+                requireDirectAddress: true
+            ), (!afterWake.isEmpty || out.split(whereSeparator: { $0.isWhitespace }).count <= 2) {
                 out = afterWake
             } else {
                 // When Apple Speech / Earlybird already confirmed the wake word, strip common fast-speech phonetic near-misses at start

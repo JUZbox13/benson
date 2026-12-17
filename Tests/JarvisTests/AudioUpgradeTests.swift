@@ -290,4 +290,104 @@ final class AudioUpgradeTests: XCTestCase {
             WakeAndSTTManager.shared.onListeningVoiceLevel = nil
         }
     }
+
+    func testWakeWordInsideOrAtEndOfCommandIsPreserved() {
+        // Explicit wake + trailing self-reference ("Hi, this is Benson") must NOT wipe the command to empty
+        XCTAssertEqual(
+            WakeAndSTTManager.extractAfterWakeWord(
+                in: "Benson, open WhatsApp and message my Dad saying Hi, this is Benson.",
+                wakeWord: "benson"
+            ),
+            "open WhatsApp and message my Dad saying Hi, this is Benson"
+        )
+        XCTAssertEqual(
+            WakeAndSTTManager.extractAfterWakeWord(
+                in: "Hey Benson, I'm Benson.",
+                wakeWord: "benson"
+            ),
+            "I'm Benson"
+        )
+        XCTAssertEqual(
+            WakeAndSTTManager.extractAfterWakeWord(
+                in: "Benson, open WhatsApp, thanks Benson.",
+                wakeWord: "benson"
+            ),
+            "open WhatsApp, thanks Benson"
+        )
+        // Punctuation before wake word still wakes normally
+        XCTAssertEqual(
+            WakeAndSTTManager.extractAfterWakeWord(
+                in: "What is it? Benson, open YouTube",
+                wakeWord: "benson"
+            ),
+            "open YouTube"
+        )
+        // Open-session non-address self-reference does NOT trigger direct-address wake trim
+        XCTAssertNil(
+            WakeAndSTTManager.extractAfterWakeWord(
+                in: "open WhatsApp and message my Dad saying Hi, this is Benson.",
+                wakeWord: "benson",
+                requireDirectAddress: true
+            )
+        )
+        XCTAssertEqual(
+            WakeAndSTTManager.extractActiveCommand(
+                fullText: "open WhatsApp and message my Dad saying Hi, this is Benson",
+                wakeWord: "benson",
+                capturedViaWakeWord: false,
+                baseline: ""
+            ),
+            "open WhatsApp and message my Dad saying Hi, this is Benson"
+        )
+        // Parakeet / Cloud single-utterance cleanup keeps the full command even with a trailing or misheard leading wake word
+        XCTAssertEqual(
+            CloudSTTClient.cleanCloudTranscript(
+                "Benson, open WhatsApp and message my Dad saying Hi, this is Benson.",
+                wakeWord: "benson",
+                capturedViaWakeWord: true
+            ),
+            "open WhatsApp and message my Dad saying Hi, this is Benson"
+        )
+        XCTAssertEqual(
+            CloudSTTClient.cleanCloudTranscript(
+                "Benson, open WhatsApp and message my friend Benson.",
+                wakeWord: "benson",
+                capturedViaWakeWord: true
+            ),
+            "open WhatsApp and message my friend Benson"
+        )
+        XCTAssertEqual(
+            CloudSTTClient.cleanCloudTranscript(
+                "Benson, open WhatsApp, thanks Benson.",
+                wakeWord: "benson",
+                capturedViaWakeWord: true
+            ),
+            "open WhatsApp, thanks Benson"
+        )
+        XCTAssertEqual(
+            CloudSTTClient.cleanCloudTranscript(
+                "Ansonsten, open WhatsApp and message my Dad saying Hi, this is Benson.",
+                wakeWord: "benson",
+                capturedViaWakeWord: true
+            ),
+            "Ansonsten, open WhatsApp and message my Dad saying Hi, this is Benson."
+        )
+        XCTAssertEqual(
+            CloudSTTClient.cleanCloudTranscript(
+                "open WhatsApp and message my Dad saying Hi, this is Benson.",
+                wakeWord: "benson",
+                capturedViaWakeWord: false
+            ),
+            "open WhatsApp and message my Dad saying Hi, this is Benson."
+        )
+        // Bare wake word and multi-word custom wake word still behave cleanly
+        XCTAssertEqual(
+            CloudSTTClient.cleanCloudTranscript("Hey Benson.", wakeWord: "benson", capturedViaWakeWord: true),
+            ""
+        )
+        XCTAssertEqual(
+            CloudSTTClient.cleanCloudTranscript("Hey Eleanor, open YouTube.", wakeWord: "Hey Eleanor", capturedViaWakeWord: true),
+            "open YouTube"
+        )
+    }
 }

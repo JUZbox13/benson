@@ -2670,7 +2670,8 @@ public final class WakeAndSTTManager {
                !capturedViaWakeWord,
                !capturedViaManualTrigger,
                !Self.looksLikeThirdPersonOrHypothetical(fullText),
-               let afterWake = Self.extractAfterWakeWord(in: fullText, wakeWord: appState.wakeWord, requireDirectAddress: true) {
+               let afterWake = Self.extractAfterWakeWord(in: fullText, wakeWord: appState.wakeWord, requireDirectAddress: true),
+               !(afterWake.isEmpty && latestCommandText.split(whereSeparator: { $0.isWhitespace }).count > 2) {
                 capturedViaWakeWord = true
                 AppState.shared.dismissReply()
                 AppState.shared.phase = .listening
@@ -5055,21 +5056,34 @@ public final class WakeAndSTTManager {
         let ordered = findWakeMatchRanges(in: transcript, wakeWord: wakeWord)
         guard !ordered.isEmpty else { return nil }
 
-        // Prefer the last match that isn't a noun-modifier preceded directly (no punctuation) by an article/preposition
-        let objectDeterminers: Set<String> = ["the", "a", "an", "my", "our", "this", "that", "about", "of", "for", "from"]
-        func isPrecededDirectlyByDeterminer(_ range: Range<String.Index>) -> Bool {
+        // Skip matches preceded directly (no punctuation) by a determiner, copula, preposition, or quote verb
+        // so noun/self references like "open the Jarvis folder" or "saying Hi, this is Benson" never wipe the command.
+        let nonAddressPrecedingWords: Set<String> = [
+            "the", "a", "an", "my", "our", "this", "that", "about", "of", "for", "from",
+            "is", "am", "im", "i'm", "it's", "that's", "name's", "was", "be",
+            "to", "with", "by", "as", "like", "called", "named", "signed",
+            "say", "saying", "said", "type", "write"
+        ]
+        let trimChars = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        func isPrecededDirectlyByNonAddress(_ range: Range<String.Index>) -> Bool {
             guard range.lowerBound > transcript.startIndex else { return false }
             let prefix = transcript[..<range.lowerBound]
             guard let lastChar = prefix.last, lastChar.isWhitespace else { return false }
             let trimmedRight = prefix.reversed().drop(while: { $0.isWhitespace })
-            let wordChars = trimmedRight.prefix(while: { $0.isLetter })
+            let wordChars = trimmedRight.prefix(while: { $0.isLetter || $0 == "'" || $0 == "’" })
             guard !wordChars.isEmpty else { return false }
-            let prevWord = String(wordChars.reversed()).lowercased()
-            return objectDeterminers.contains(prevWord)
+            let prevWord = String(wordChars.reversed()).lowercased().replacingOccurrences(of: "’", with: "'")
+            return nonAddressPrecedingWords.contains(prevWord)
+        }
+        func trimmedRemainder(after range: Range<String.Index>) -> String {
+            String(transcript[range.upperBound...]).trimmingCharacters(in: trimChars)
         }
 
+        let directMatches = ordered.filter { !isPrecededDirectlyByNonAddress($0) }
         let chosen: Range<String.Index>
-        if let lastDirect = ordered.last(where: { !isPrecededDirectlyByDeterminer($0) }) {
+        if let lastNonEmpty = directMatches.last(where: { !trimmedRemainder(after: $0).isEmpty }) {
+            chosen = lastNonEmpty
+        } else if let lastDirect = directMatches.last {
             chosen = lastDirect
         } else if requireDirectAddress {
             return nil
@@ -5077,9 +5091,7 @@ public final class WakeAndSTTManager {
             chosen = ordered.last!
         }
 
-        let remainder = String(transcript[chosen.upperBound...])
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-        return remainder
+        return trimmedRemainder(after: chosen)
     }
 
     private static func matchesAnyPhrase(in text: String, phrases: Set<String>) -> Bool {
