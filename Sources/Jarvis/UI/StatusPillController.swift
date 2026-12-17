@@ -42,6 +42,47 @@ public final class StatusPillController {
     private var isTemporarilyDodged: Bool = false
     private let panelWidth: CGFloat = 368
 
+    /// Fixed, transcription-free set of 1-word action labels permitted in the floating status pill during `.acting`.
+    public nonisolated static let allowedActingLabels: Set<String> = [
+        "Opening", "Clicking", "Typing", "Scrolling", "Searching", "Reading", "Waiting", "Working"
+    ]
+
+    /// Resolves the floating status pill title to a strict fixed-word vocabulary so spoken user transcripts
+    /// or arbitrary target strings never flash inside the pill.
+    public nonisolated static func resolvedStatusTitle(
+        phase: JarvisPhase,
+        liveStatusText: String,
+        isScreenRecording: Bool,
+        recordingCountdown: Int?,
+        isGuideActive: Bool,
+        guideProgressLabel: String
+    ) -> String {
+        if let cd = recordingCountdown, cd > 0 {
+            return "Recording in \(cd)…"
+        }
+        if isScreenRecording && phase == .sleeping {
+            return "Recording"
+        }
+        switch phase {
+        case .listening:
+            return "Listening"
+        case .thinking:
+            return "Thinking"
+        case .acting:
+            let live = liveStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return allowedActingLabels.contains(live) ? live : "Working"
+        case .confirming:
+            return "Confirm action"
+        case .error:
+            return "Error"
+        case .sleeping:
+            if isGuideActive {
+                return "Guide \(guideProgressLabel)"
+            }
+            return "Working"
+        }
+    }
+
     private init() {}
 
     public func start(appState: AppState) {
@@ -311,32 +352,14 @@ private struct SkydiveStatusWidgetView: View {
     }
 
     private var statusTitle: String {
-        if let cd = appState.screenRecordingCountdown, cd > 0 {
-            return "Recording in \(cd)…"
-        }
-        if appState.isScreenRecording && (appState.phase == .sleeping || appState.liveStatusText.isEmpty) {
-            return "Recording"
-        }
-        switch appState.phase {
-        case .listening:
-            let live = appState.liveStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return live.isEmpty ? "Listening" : live
-        case .thinking:
-            let live = appState.liveStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return live.isEmpty ? "Thinking" : live
-        case .acting:
-            let live = appState.liveStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return live.isEmpty ? "Working" : live
-        case .confirming:
-            return "Confirm action"
-        case .error:
-            return "Error"
-        case .sleeping:
-            if guideController.isActive {
-                return "Guide \(guideController.stepProgressLabel)"
-            }
-            return "Working"
-        }
+        StatusPillController.resolvedStatusTitle(
+            phase: appState.phase,
+            liveStatusText: appState.liveStatusText,
+            isScreenRecording: appState.isScreenRecording,
+            recordingCountdown: appState.screenRecordingCountdown,
+            isGuideActive: guideController.isActive,
+            guideProgressLabel: guideController.stepProgressLabel
+        )
     }
 
     private var orbColors: (outer: Color, core: Color, rim: Color) {

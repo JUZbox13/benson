@@ -25,6 +25,7 @@ DerivedData/
 *.swp
 *.tmp
 PRODUCT_NOTES.md
+POST_DRAFTS.md
 Vendor/
 Sources/COnnxShim/
 Sources/Jarvis/LipSync/

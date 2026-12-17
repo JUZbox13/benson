@@ -2147,14 +2147,18 @@ final class JarvisTests: XCTestCase {
             XCTAssertFalse(SafetyGate.sessionAllowKey(for: riskyMenu).isEmpty)
         }
 
-        // 8. C16a: Deterministic narrating single-line Status Pill labeler (0 extra tokens)
-        XCTAssertEqual(JarvisOrchestrator.narratingStatusLabel(for: step(op: "open_url", url: "https://www.youtube.com")), "Opening youtube.com")
-        XCTAssertEqual(JarvisOrchestrator.narratingStatusLabel(for: step(op: "ax_menu", target: "Export as PDF")), "Menu: Export as PDF")
-        XCTAssertEqual(JarvisOrchestrator.narratingStatusLabel(for: step(op: "click", x: 10, y: 20, label: "Export")), "Clicking Export")
-        XCTAssertEqual(JarvisOrchestrator.narratingStatusLabel(for: step(op: "scroll")), "Scrolling page")
-        XCTAssertEqual(JarvisOrchestrator.narratingStatusLabel(for: step(op: "web_search", query: "swift")), "Searching web")
-        XCTAssertEqual(JarvisOrchestrator.narratingStatusLabel(for: step(op: "zoom", x: 100, y: 200)), "Zooming in")
-        XCTAssertEqual(JarvisOrchestrator.thinkingStatusLabel(for: "open youtube and search swift"), "Open youtube and search")
+        // 8. C16a: Fixed 1-word Status Pill labeler (never echoes spoken transcripts or arbitrary targets)
+        XCTAssertEqual(JarvisOrchestrator.narratingStatusLabel(for: step(op: "open_url", url: "https://www.youtube.com")), "Opening")
+        XCTAssertEqual(JarvisOrchestrator.narratingStatusLabel(for: step(op: "ax_menu", target: "Export as PDF")), "Clicking")
+        XCTAssertEqual(JarvisOrchestrator.narratingStatusLabel(for: step(op: "click", x: 10, y: 20, label: "Export")), "Clicking")
+        XCTAssertEqual(JarvisOrchestrator.narratingStatusLabel(for: step(op: "scroll")), "Scrolling")
+        XCTAssertEqual(JarvisOrchestrator.narratingStatusLabel(for: step(op: "web_search", query: "swift")), "Searching")
+        XCTAssertEqual(JarvisOrchestrator.narratingStatusLabel(for: step(op: "zoom", x: 100, y: 200)), "Reading")
+        XCTAssertEqual(JarvisOrchestrator.thinkingStatusLabel(for: "open youtube and search swift"), "Thinking")
+        XCTAssertEqual(StatusPillController.resolvedStatusTitle(phase: .listening, liveStatusText: "secret words", isScreenRecording: false, recordingCountdown: nil, isGuideActive: false, guideProgressLabel: ""), "Listening")
+        XCTAssertEqual(StatusPillController.resolvedStatusTitle(phase: .thinking, liveStatusText: "Noted: secret", isScreenRecording: false, recordingCountdown: nil, isGuideActive: false, guideProgressLabel: ""), "Thinking")
+        XCTAssertEqual(StatusPillController.resolvedStatusTitle(phase: .acting, liveStatusText: "Opening secret.com", isScreenRecording: false, recordingCountdown: nil, isGuideActive: false, guideProgressLabel: ""), "Working")
+        XCTAssertEqual(StatusPillController.resolvedStatusTitle(phase: .acting, liveStatusText: "Searching", isScreenRecording: false, recordingCountdown: nil, isGuideActive: false, guideProgressLabel: ""), "Searching")
 
         // 9. C17c: Opt-in `memory.md` store (0 tokens when absent, redacts secrets, voice command parsing)
         let tempMemURL = FileManager.default.temporaryDirectory

@@ -1174,8 +1174,6 @@ public final class JarvisOrchestrator {
         // Wake any active `wait_ms` sleep immediately so the steering note takes effect right away!
         activeWaitTask?.cancel()
         activeWaitTask = nil
-        let preview = trimmed.count <= 18 ? trimmed : String(trimmed.prefix(17)) + "…"
-        AppState.shared.liveStatusText = "Noted: \(preview)"
         StatusPillController.shared.syncNow(appState: AppState.shared)
         SoundCuePlayer.shared.play(.wake)
         AppState.shared.appendLog("Steer: \(trimmed)")
@@ -4140,74 +4138,21 @@ public final class JarvisOrchestrator {
         return max(30, min(180, defaultSeconds))
     }
 
-    /// C16a: Deterministic 0-token single-line Status Pill label describing the active action.
+    /// C16a: Deterministic 1-word Status Pill label describing the active action (no user text or target details).
     public nonisolated static func narratingStatusLabel(for action: ActionStep) -> String {
-        func cleanShort(_ raw: String?, limit: Int = 18) -> String? {
-            guard let raw else { return nil }
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            if trimmed.count <= limit { return trimmed }
-            return String(trimmed.prefix(limit - 1)) + "…"
-        }
-
         switch action.op {
-        case "open_app":
-            if let t = cleanShort(action.target) { return "Opening \(t)" }
-            return "Opening app"
-        case "open_url":
-            if let raw = action.url ?? action.target {
-                let norm = raw.contains("://") ? raw : "https://\(raw)"
-                if let host = URL(string: norm)?.host {
-                    let clean = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-                    if let short = cleanShort(clean, limit: 20) { return "Opening \(short)" }
-                }
-            }
-            return "Opening page"
-        case "click", "double_click", "right_click":
-            if let l = cleanShort(action.label ?? action.target) { return "Clicking \(l)" }
-            return action.op == "double_click" ? "Double-clicking" : "Clicking target"
-        case "ax_press", "ocr_click":
-            if let l = cleanShort(action.target ?? action.label) { return "Clicking \(l)" }
-            return "Clicking button"
-        case "ax_menu":
-            if let t = cleanShort(action.target ?? action.label) { return "Menu: \(t)" }
-            return "Choosing menu"
-        case "type_text", "ax_set_value":
-            return "Typing text"
-        case "replace_selection":
-            return "Replacing text"
+        case "open_app", "open_url":
+            return "Opening"
+        case "click", "double_click", "right_click", "ax_press", "ocr_click", "ax_menu":
+            return "Clicking"
+        case "type_text", "ax_set_value", "replace_selection", "key", "hotkey":
+            return "Typing"
         case "scroll":
-            return "Scrolling page"
-        case "drag":
-            return "Dragging item"
-        case "hover":
-            return "Hovering target"
-        case "zoom":
-            return "Zooming in"
+            return "Scrolling"
         case "web_search":
-            return "Searching web"
-        case "fetch_url":
-            return "Reading page"
-        case "hotkey":
-            if let keys = action.keys, !keys.isEmpty {
-                return "Pressing \(keys.joined(separator: "+"))"
-            }
-            return "Pressing shortcut"
-        case "key":
-            if let k = cleanShort(action.key, limit: 12) { return "Pressing \(k)" }
-            return "Pressing key"
-        case "guide_steps":
-            return "Starting guide"
-        case "watch_screen":
-            return "Arming watcher"
-        case "cdp_eval":
-            return "Reading browser"
-        case "shell", "applescript":
-            return "Running command"
-        case "clipboard_set":
-            return "Copying text"
-        case "clear_drawings":
-            return "Clearing screen"
+            return "Searching"
+        case "fetch_url", "cdp_eval", "zoom":
+            return "Reading"
         case "wait_ms":
             return "Waiting"
         default:
@@ -4215,19 +4160,9 @@ public final class JarvisOrchestrator {
         }
     }
 
-    /// C16a: Concise 2–5 word thinking summary derived deterministically from the user command (0 extra tokens).
+    /// C16a: Fixed thinking label (never echoes spoken user transcription into the status pill).
     public nonisolated static func thinkingStatusLabel(for command: String) -> String {
-        let words = command
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-            .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
-        guard !words.isEmpty else { return "Thinking" }
-        let preview = words.prefix(4).joined(separator: " ")
-        if preview.count <= 26 {
-            return preview.prefix(1).uppercased() + preview.dropFirst()
-        }
-        let cut = String(preview.prefix(25)) + "…"
-        return cut.prefix(1).uppercased() + cut.dropFirst()
+        "Thinking"
     }
 
     private nonisolated static func focusedWindowHintOffMain(
