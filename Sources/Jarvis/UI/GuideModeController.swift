@@ -71,7 +71,7 @@ public final class GuideModeController: ObservableObject {
         lastAdvanceAt = CFAbsoluteTimeGetCurrent()
         if currentStepIndex + 1 < activeSteps.count {
             currentStepIndex += 1
-            SoundCuePlayer.shared.play(.wake)
+            SoundCuePlayer.shared.play(.noted)
             StatusPillController.shared.syncNow(appState: AppState.shared)
             startLocalTransitionWatch()
         } else {

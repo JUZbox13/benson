@@ -161,6 +161,82 @@ public final class EarlybirdTokenizer: @unchecked Sendable {
         return String(decoding: bytes, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// Encodes a short wake-word phrase into target SentencePiece BPE token IDs for lightweight dormant-only
+    /// logit biasing. Matches lowercase, title-case, and original-case `▁word` greedy longest-prefix pieces,
+    /// skipping special tokens (`<= 2`), `<0xHH>` byte fallback tokens, and single-character pieces.
+    public func wakeBiasTokenIDs(for phrase: String) -> [Int] {
+        let trimmed = phrase.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        guard !trimmed.isEmpty, idToToken.count > 3 else { return [] }
+        let words = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { $0.count >= 2 }
+        guard !words.isEmpty else { return [] }
+
+        var pieceToID: [String: Int] = [:]
+        pieceToID.reserveCapacity(idToToken.count)
+        for id in 3..<idToToken.count {
+            let piece = idToToken[id]
+            guard !piece.isEmpty,
+                  !(piece.count == 6 && piece.hasPrefix("<0x") && piece.hasSuffix(">")) else {
+                continue
+            }
+            if pieceToID[piece] == nil {
+                pieceToID[piece] = id
+            }
+        }
+
+        func greedyEncode(_ target: String) -> [Int] {
+            var ids: [Int] = []
+            var idx = target.startIndex
+            let maxPieceChars = 24
+            while idx < target.endIndex {
+                var matchedID: Int?
+                var matchedEnd = idx
+                let remaining = target.distance(from: idx, to: target.endIndex)
+                var len = min(remaining, maxPieceChars)
+                while len >= 1 {
+                    let end = target.index(idx, offsetBy: len)
+                    let sub = String(target[idx..<end])
+                    if let id = pieceToID[sub] {
+                        matchedID = id
+                        matchedEnd = end
+                        break
+                    }
+                    len -= 1
+                }
+                if let id = matchedID {
+                    ids.append(id)
+                    idx = matchedEnd
+                } else {
+                    idx = target.index(after: idx)
+                }
+            }
+            return ids
+        }
+
+        var seen: Set<Int> = []
+        var result: [Int] = []
+        for word in words {
+            let lower = word.lowercased()
+            let titled = lower.prefix(1).uppercased() + lower.dropFirst()
+            var forms: [String] = ["▁" + lower]
+            if titled != lower {
+                forms.append("▁" + titled)
+            }
+            if word != lower && word != titled {
+                forms.append("▁" + word)
+            }
+            for form in forms {
+                for id in greedyEncode(form) {
+                    let stripped = idToToken[id].replacingOccurrences(of: "▁", with: "")
+                    guard stripped.count >= 2 else { continue }
+                    if seen.insert(id).inserted {
+                        result.append(id)
+                    }
+                }
+            }
+        }
+        return result
+    }
 }
 
 // MARK: - Packed Quantized Weight Matrix (Group-128 Q4/Q8 + Fused NEON GEMV & L2-Tiled GEMM)
@@ -1707,11 +1783,15 @@ public final class EarlybirdStream {
         }
     }
 
+    public static let dormantWakeLogitBias: Float = 1.25
+
     private let model: EarlybirdModel
     private let nGuess: Int
     private let tokPerSecond: Double
     private let minSeconds: Double
     private let workspace = EarlybirdWorkspace()
+    private var dormantWakeTokenIDs: [Int] = []
+    private var dormantWakeBiasEnabled: Bool = true
 
     // Cached RoPE tables (grown lazily if sequence exceeds initial capacity)
     private var ropeCos: [[Float]] = []
@@ -1757,6 +1837,34 @@ public final class EarlybirdStream {
 
     public var durationSeconds: Double {
         Double(nSamples) / Double(EarlybirdModel.sampleRate)
+    }
+
+    /// Configures lightweight dormant-only logit bias (`+1.25`) for the given wake phrase (`nil` disables).
+    public func setDormantWakeBias(phrase: String?) {
+        guard let phrase, !phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            dormantWakeTokenIDs = []
+            return
+        }
+        setDormantWakeBias(tokenIDs: model.tokenizer.wakeBiasTokenIDs(for: phrase))
+    }
+
+    public func setDormantWakeBias(tokenIDs: [Int]) {
+        let vocab = model.vocabSize
+        dormantWakeTokenIDs = tokenIDs.filter { $0 > 2 && $0 < vocab }
+    }
+
+    func setDormantWakeBiasEnabled(_ enabled: Bool) {
+        dormantWakeBiasEnabled = enabled
+    }
+
+    @inline(__always)
+    private func applyDormantWakeBias(to logits: inout [Float], rowOffset: Int) {
+        guard dormantWakeBiasEnabled && !dormantWakeTokenIDs.isEmpty else { return }
+        let bias = Self.dormantWakeLogitBias
+        let vocab = model.vocabSize
+        for id in dormantWakeTokenIDs where id < vocab {
+            logits[rowOffset + id] += bias
+        }
     }
 
     /// Retain up to ~5 s (256 frames at 20 ms/frame) of warm capacity between utterances;
@@ -2637,12 +2745,15 @@ public final class EarlybirdStream {
         // Check all prior hypothesis tokens in ONE batched parallel pass
         var inputIDs = [EarlybirdModel.bosTokenID]
         inputIDs.append(contentsOf: prev)
-        let logits = runDecoder(ids: inputIDs, pos0: 0)
+        var logits = runDecoder(ids: inputIDs, pos0: 0)
 
         var keep = 0
+        var lastBiasedRow = -1
         var keptProbs: [Float] = []
         keptProbs.reserveCapacity(prev.count)
         while keep < prev.count && keep < maxNew {
+            applyDormantWakeBias(to: &logits, rowOffset: keep * V)
+            lastBiasedRow = keep
             let (bestTok, prob) = EarlybirdMath.argmaxAndProb(logits, rowOffset: keep * V, vocabSize: V, workspace: workspace)
             if bestTok != prev[keep] {
                 break
@@ -2658,6 +2769,9 @@ public final class EarlybirdStream {
         }
 
         if toks.count < maxNew {
+            if lastBiasedRow < keep {
+                applyDormantWakeBias(to: &logits, rowOffset: keep * V)
+            }
             var nextChoice = EarlybirdMath.argmaxAndProb(logits, rowOffset: keep * V, vocabSize: V, workspace: workspace)
             while toks.count < maxNew {
                 let t = nextChoice.token
@@ -2669,7 +2783,8 @@ public final class EarlybirdStream {
                 if toks.count >= maxNew {
                     break
                 }
-                let stepLogits = runDecoder(ids: [t], pos0: toks.count)
+                var stepLogits = runDecoder(ids: [t], pos0: toks.count)
+                applyDormantWakeBias(to: &stepLogits, rowOffset: 0)
                 nextChoice = EarlybirdMath.argmaxAndProb(stepLogits, rowOffset: 0, vocabSize: V, workspace: workspace)
             }
         }
@@ -2718,6 +2833,7 @@ public final class EarlybirdStream {
 
 private enum EarlybirdStreamEvent: Sendable {
     case samples([Float], generation: UInt64, isCommandActive: Bool, includeGuess: Bool)
+    case setDormantWakeBias(String?)
     case reset(generation: UInt64)
     case finish(generation: UInt64, requestID: UUID)
     case unload(expectedLoadGen: UInt64)
@@ -2735,6 +2851,8 @@ private actor EarlybirdModelWorker {
     private var activeGeneration: UInt64 = 0
     private var lastReportedText: String = ""
     private var lastReportedGuess: String = ""
+    private var dormantWakePhrase: String? = nil
+    private var dormantWakeTokenIDs: [Int] = []
     private var pendingFinishes: [(id: UUID, generation: UInt64, continuation: CheckedContinuation<EarlybirdUpdate?, Never>)] = []
 
     func isLoaded() -> Bool {
@@ -2746,7 +2864,12 @@ private actor EarlybirdModelWorker {
         if model == nil {
             let loaded = try EarlybirdModel.loadDefault()
             model = loaded
-            stream = loaded.makeStream(guessWords: 2)
+            let newStream = loaded.makeStream(guessWords: 2)
+            if let phrase = dormantWakePhrase {
+                dormantWakeTokenIDs = loaded.tokenizer.wakeBiasTokenIDs(for: phrase)
+                newStream.setDormantWakeBias(tokenIDs: dormantWakeTokenIDs)
+            }
+            stream = newStream
         }
         return loadGeneration
     }
@@ -2793,6 +2916,7 @@ private actor EarlybirdModelWorker {
         switch event {
         case .samples(let samples, let gen, let isCommandActive, let includeGuess):
             guard gen == activeGeneration, let stream else { return }
+            stream.setDormantWakeBiasEnabled(!isCommandActive)
             // Cap unbounded non-command background speech at 20s so encoder/decoder KV stays tiny & ~4 ms/step,
             // while NEVER wiping an active user command/dictation utterance!
             if EarlybirdLocalSTT.shouldAutoResetContext(durationSeconds: stream.durationSeconds, isCommandActive: isCommandActive) {
@@ -2816,6 +2940,19 @@ private actor EarlybirdModelWorker {
                 }
             }
 
+        case .setDormantWakeBias(let phrase):
+            let normalized = phrase?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effective = (normalized?.isEmpty == false) ? normalized : nil
+            if effective != dormantWakePhrase || (effective != nil && dormantWakeTokenIDs.isEmpty && model != nil) {
+                dormantWakePhrase = effective
+                if let effective, let model {
+                    dormantWakeTokenIDs = model.tokenizer.wakeBiasTokenIDs(for: effective)
+                } else {
+                    dormantWakeTokenIDs = []
+                }
+            }
+            stream?.setDormantWakeBias(tokenIDs: dormantWakeTokenIDs)
+
         case .reset(let gen):
             activeGeneration = gen
             stream?.reset()
@@ -2835,6 +2972,7 @@ private actor EarlybirdModelWorker {
             activeGeneration &+= 1
             stream = nil
             model = nil
+            dormantWakeTokenIDs = []
             lastReportedText = ""
             lastReportedGuess = ""
             drainAllPendingFinishes()
@@ -2868,6 +3006,7 @@ public final class EarlybirdLocalSTT {
     private var streamGeneration: UInt64 = 0
     private var suppressedUpdateGeneration: UInt64 = 0
     private var lastLoadGeneration: UInt64 = 0
+    private var currentDormantWakePhrase: String? = nil
 
     /// Lock-protected reference to the active FIFO continuation, generation & command-active/guess state so CoreAudio's
     /// realtime tap can push 16 kHz Float chunks directly without touching `@MainActor`.
@@ -2942,6 +3081,23 @@ public final class EarlybirdLocalSTT {
     /// Gate next-word guess decoding (skipped when idle, after speculative target fired, during steering or live dictation).
     public func setGuessEnabled(_ enabled: Bool) {
         feedGate.setGuessEnabled(enabled)
+    }
+
+    /// Enables or disables lightweight (+1.25) dormant-only logit biasing for `phrase` (e.g. the wake word).
+    /// Pass `nil` whenever the session is awake or a command is active so dictation/commands are never biased.
+    public func setDormantWakeBias(phrase: String?) {
+        let normalized = phrase?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = (normalized?.isEmpty == false) ? normalized : nil
+        guard effective != currentDormantWakePhrase else { return }
+        currentDormantWakePhrase = effective
+        if let cont = eventContinuation {
+            cont.yield(.setDormantWakeBias(effective))
+        } else {
+            let workerRef = worker
+            Task {
+                await workerRef.processEvent(.setDormantWakeBias(effective)) { _, _ in }
+            }
+        }
     }
 
     /// Immediately suppress any trailing partial callbacks from the current generation right as `commitCommand()` begins.
@@ -3180,6 +3336,7 @@ public final class EarlybirdLocalSTT {
         self.eventContinuation = cont
         self.feedGate.configure(continuation: cont, generation: gen)
         cont.yield(.reset(generation: gen))
+        cont.yield(.setDormantWakeBias(currentDormantWakePhrase))
 
         let workerRef = worker
         let gateRef = self

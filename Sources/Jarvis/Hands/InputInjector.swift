@@ -38,8 +38,93 @@ public final class InputInjector: @unchecked Sendable {
         var rightOptionHeld: Bool = false
     }
 
+    private final class ClipboardRestoreState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var generation: UInt64 = 0
+        private var pendingWorkItem: DispatchWorkItem?
+        private var savedOriginalItems: [[(NSPasteboard.PasteboardType, Data)]]?
+        private var lastExpectedChangeCount: Int?
+
+        func isOurPendingPaste(changeCount: Int) -> Bool {
+            lock.withLock {
+                savedOriginalItems != nil && lastExpectedChangeCount == changeCount
+            }
+        }
+
+        func beginPaste(
+            currentChangeCount: Int,
+            snapshotLoader: () -> [[(NSPasteboard.PasteboardType, Data)]]
+        ) -> UInt64 {
+            lock.lock()
+            generation &+= 1
+            let token = generation
+            pendingWorkItem?.cancel()
+            pendingWorkItem = nil
+            let reuseOriginal = (savedOriginalItems != nil && lastExpectedChangeCount == currentChangeCount)
+            lock.unlock()
+
+            if !reuseOriginal {
+                let fresh = snapshotLoader()
+                lock.lock()
+                if generation == token {
+                    savedOriginalItems = fresh
+                }
+                lock.unlock()
+            }
+            return token
+        }
+
+        func scheduleRestore(token: UInt64, expectedChangeCount: Int, delaySeconds: Double) {
+            let item = DispatchWorkItem { [weak self] in
+                self?.performRestoreIfCurrent(token: token)
+            }
+            let shouldSchedule: Bool = lock.withLock {
+                guard generation == token else { return false }
+                lastExpectedChangeCount = expectedChangeCount
+                pendingWorkItem?.cancel()
+                pendingWorkItem = item
+                return true
+            }
+            if shouldSchedule {
+                DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delaySeconds), execute: item)
+            }
+        }
+
+        private func performRestoreIfCurrent(token: UInt64) {
+            let payload: (expected: Int, items: [[(NSPasteboard.PasteboardType, Data)]])? = lock.withLock {
+                guard generation == token,
+                      let expected = lastExpectedChangeCount,
+                      let items = savedOriginalItems else {
+                    return nil
+                }
+                pendingWorkItem = nil
+                savedOriginalItems = nil
+                lastExpectedChangeCount = nil
+                return (expected, items)
+            }
+            guard let payload else { return }
+            let pb = NSPasteboard.general
+            guard pb.changeCount == payload.expected else { return }
+            pb.clearContents()
+            if !payload.items.isEmpty {
+                let restored: [NSPasteboardItem] = payload.items.compactMap { pairs in
+                    guard !pairs.isEmpty else { return nil }
+                    let item = NSPasteboardItem()
+                    for (t, d) in pairs {
+                        _ = item.setData(d, forType: t)
+                    }
+                    return item
+                }
+                if !restored.isEmpty {
+                    _ = pb.writeObjects(restored)
+                }
+            }
+        }
+    }
+
     private let tapState = OSAllocatedUnfairLock(initialState: TapState())
     private let lifecycleLock = NSLock()
+    private let clipboardRestore = ClipboardRestoreState()
     /// Reused HID event source (avoids repeated `CGEventSourceCreate` allocations across mouse/key bursts).
     /// Zero suppression interval ensures physical user input isn't blocked for 250 ms after synthetic events/warps.
     private let cachedEventSource: CGEventSource? = {
@@ -51,6 +136,28 @@ public final class InputInjector: @unchecked Sendable {
     static let humanOverrideMinDistance: CGFloat = 65
     static let hoverPreservingCursorDelayUs: useconds_t = 140_000
     static let clipboardRestoreDelayUs: useconds_t = 180_000
+    public static let inlineTypingMaxLength: Int = 120
+    private static let maxClipboardSnapshotBytes: Int = 5 * 1024 * 1024
+    public static let chatAppsRequiringShiftReturn: Set<String> = [
+        "slack",
+        "discord",
+        "whatsapp",
+        "messages",
+        "telegram",
+        "chatgpt",
+        "microsoft teams"
+    ]
+
+    /// Returns `true` when inline newline typing inside `frontmostAppName` should emit `Shift+Return`
+    /// instead of raw `Return` so short multiline messages don't prematurely send in chat apps.
+    public nonisolated static func shouldUseShiftReturnForNewline(frontmostAppName: String?) -> Bool {
+        guard let raw = frontmostAppName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        return chatAppsRequiringShiftReturn.contains(raw)
+            || chatAppsRequiringShiftReturn.contains(where: { raw.hasPrefix($0 + " ") })
+    }
     /// Private magic tag stamped on Jarvis's own synthetic CGEvents so our CGEventTap
     /// NEVER lets Jarvis trigger its own Option+Space Notch Bar or Esc kill-switch.
     private static let syntheticEventTag: Int64 = 0x4A52_5653_0001
@@ -463,13 +570,16 @@ public final class InputInjector: @unchecked Sendable {
     }
 
     /// Background Mode non-hijacking hover: animates Jarvis's custom HUD cursor and triggers hover at `point`
-    /// without gliding the user's OS mouse, restoring the physical pointer via `CGWarpMouseCursorPosition`.
-    public func hoverPreservingCursor(at point: CGPoint) {
-        let savedCursor = currentMouseLocation()
+    /// without gliding the user's OS mouse. Pass `restoreCursor: false` to keep the pointer parked over
+    /// hover-revealed controls until the next screenshot turn.
+    public func hoverPreservingCursor(at point: CGPoint, restoreCursor: Bool = true) {
+        let savedCursor = restoreCursor ? currentMouseLocation() : nil
         onCursorGlideFrame?(point)
         moveMouse(to: point)
         usleep(Self.hoverPreservingCursorDelayUs)
-        warpRestorePhysicalCursor(to: savedCursor)
+        if let savedCursor {
+            warpRestorePhysicalCursor(to: savedCursor)
+        }
     }
 
     /// C4: Reliable HTML5/Canvas/Game drag (Chess.com, Figma, native macOS):
@@ -555,28 +665,23 @@ public final class InputInjector: @unchecked Sendable {
     }
 
     public func scroll(deltaY: Int32, deltaX: Int32 = 0, at point: CGPoint? = nil, preserveCursor: Bool = false) {
-        if let point {
-            if preserveCursor {
-                let savedCursor = currentMouseLocation()
-                onCursorGlideFrame?(point)
-                moveMouse(to: point)
-                usleep(8_000)
-                if let scrollEv = CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .line, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) {
-                    scrollEv.flags = []
-                    tagAndPost(scrollEv)
-                }
-                usleep(15_000)
-                warpRestorePhysicalCursor(to: savedCursor)
-                return
-            } else {
-                glideMouse(to: point, durationMs: 70)
-                usleep(10_000)
-            }
-        }
-        if let scrollEv = CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .line, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) {
-            scrollEv.flags = []
-            tagAndPost(scrollEv)
-        }
+        guard deltaY != 0 || deltaX != 0 else { return }
+        // Route through stepped `scrollSmooth` (~28 px per line tick) instead of a single giant discrete `.line`
+        // event so Chromium, Electron, and native scroll views respond smoothly and predictably.
+        let pixelsPerLine: Int64 = 28
+        let totalY = Int32(clamping: Int64(deltaY) * pixelsPerLine)
+        let totalX = Int32(clamping: Int64(deltaX) * pixelsPerLine)
+        let mag = max(abs(Int(deltaY)), abs(Int(deltaX)))
+        let steps = min(8, max(3, mag))
+        let stepDelayUs: useconds_t = mag >= 10 ? 9_000 : 11_000
+        scrollSmooth(
+            totalPixelsY: totalY,
+            steps: steps,
+            stepDelayUs: stepDelayUs,
+            at: point,
+            preserveCursor: preserveCursor,
+            totalPixelsX: totalX
+        )
     }
 
     /// Silky trackpad-style ease-out pixel scroll burst (~45–110 ms) for instant live voice scrolling
@@ -587,13 +692,21 @@ public final class InputInjector: @unchecked Sendable {
         steps: Int = 6,
         stepDelayUs: useconds_t = 11_000,
         at point: CGPoint? = nil,
-        preserveCursor: Bool = true
+        preserveCursor: Bool = true,
+        totalPixelsX: Int32 = 0
     ) {
         let savedCursor: CGPoint?
         if let point {
-            savedCursor = preserveCursor ? currentMouseLocation() : nil
-            moveMouse(to: point)
-            usleep(8_000)
+            if preserveCursor {
+                savedCursor = currentMouseLocation()
+                onCursorGlideFrame?(point)
+                moveMouse(to: point)
+                usleep(8_000)
+            } else {
+                savedCursor = nil
+                glideMouse(to: point, durationMs: 38)
+                usleep(8_000)
+            }
         } else {
             savedCursor = nil
         }
@@ -605,18 +718,23 @@ public final class InputInjector: @unchecked Sendable {
         }
         let count = max(1, steps)
         let denom = Double(count * (count + 1)) / 2.0
-        var remaining = totalPixelsY
+        var remainingY = totalPixelsY
+        var remainingX = totalPixelsX
         for i in 0..<count {
-            let chunk: Int32
+            let chunkY: Int32
+            let chunkX: Int32
             if i == count - 1 {
-                chunk = remaining
+                chunkY = remainingY
+                chunkX = remainingX
             } else {
                 let weight = Double(count - i) / denom
-                chunk = Int32((Double(totalPixelsY) * weight).rounded())
-                remaining -= chunk
+                chunkY = Int32((Double(totalPixelsY) * weight).rounded())
+                chunkX = Int32((Double(totalPixelsX) * weight).rounded())
+                remainingY &-= chunkY
+                remainingX &-= chunkX
             }
-            if chunk != 0 {
-                if let scrollEv = CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .pixel, wheelCount: 2, wheel1: chunk, wheel2: 0, wheel3: 0) {
+            if chunkY != 0 || chunkX != 0 {
+                if let scrollEv = CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .pixel, wheelCount: 2, wheel1: chunkY, wheel2: chunkX, wheel3: 0) {
                     scrollEv.flags = []
                     tagAndPost(scrollEv)
                 }
@@ -655,46 +773,85 @@ public final class InputInjector: @unchecked Sendable {
         return chunks
     }
 
-    /// Pasteboard-preserving Cmd+V fast path for long safe text (>24 chars); restores user's prior pasteboard
-    /// items cleanly unless another app modified the pasteboard during paste or a password manager holds a concealed item.
-    private func pastePreservingClipboard(_ text: String) -> Bool {
-        let pb = NSPasteboard.general
-        if SystemToolsEngine.isPasteboardConcealed(pb.types ?? []) {
-            return false
-        }
-        let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
-            item.types.compactMap { type in
-                guard let data = item.data(forType: type) else { return nil }
-                return (type, data)
+    /// Snapshots lightweight, materialized pasteboard items while skipping lazy/promised items, redundant
+    /// TIFF representations (when PNG exists), heavy media types, and items exceeding 5 MB.
+    private static func snapshotPasteboardSafely(_ pb: NSPasteboard) -> [[(NSPasteboard.PasteboardType, Data)]] {
+        guard let items = pb.pasteboardItems, !items.isEmpty else { return [] }
+        let maxBytes = maxClipboardSnapshotBytes
+        let skippedHeavyTypes: Set<String> = [
+            "public.movie", "public.audio", "public.mpeg-4", "com.apple.quicktime-movie"
+        ]
+        var totalBytes = 0
+        var saved: [[(NSPasteboard.PasteboardType, Data)]] = []
+        saved.reserveCapacity(min(items.count, 16))
+
+        for item in items.prefix(16) {
+            guard totalBytes < maxBytes else { break }
+            let types = item.types
+            let lowerTypes = Set(types.map { $0.rawValue.lowercased() })
+            // Never trigger synchronous fulfillment of lazy/promised pasteboard items.
+            if lowerTypes.contains(where: { $0.contains("promise") }) {
+                continue
+            }
+            let hasPNG = lowerTypes.contains("public.png")
+            var pairs: [(NSPasteboard.PasteboardType, Data)] = []
+            var itemBytes = 0
+            var itemTooLarge = false
+            for type in types {
+                let low = type.rawValue.lowercased()
+                if hasPNG && low == "public.tiff" { continue }
+                if skippedHeavyTypes.contains(low) { continue }
+                if low.contains("concealedtype") || low.contains("transienttype") || low.contains("autogeneratedtype") {
+                    continue
+                }
+                guard let data = item.data(forType: type) else { continue }
+                if data.count > maxBytes || itemBytes + data.count > maxBytes || totalBytes + itemBytes + data.count > maxBytes {
+                    itemTooLarge = true
+                    break
+                }
+                itemBytes += data.count
+                pairs.append((type, data))
+            }
+            if !itemTooLarge && !pairs.isEmpty {
+                totalBytes += itemBytes
+                saved.append(pairs)
             }
         }
-        pb.clearContents()
+        return saved
+    }
+
+    /// Pasteboard-preserving Cmd+V fast path for long safe text (>120 chars); waits ~30 ms synchronously
+    /// for `Cmd+V` dispatch and restores the user's prior pasteboard asynchronously after 180 ms via a
+    /// lock-protected, `changeCount`-guarded, cancellable token (preserving the original snapshot across rapid back-to-back pastes).
+    private func pastePreservingClipboard(_ text: String) -> Bool {
+        let pb = NSPasteboard.general
+        let initialChangeCount = pb.changeCount
+        let isOwnPending = clipboardRestore.isOurPendingPaste(changeCount: initialChangeCount)
+        if !isOwnPending && SystemToolsEngine.isPasteboardConcealed(pb.types ?? []) {
+            return false
+        }
         let transientItem = NSPasteboardItem()
         guard transientItem.setString(text, forType: .string) else { return false }
         _ = transientItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-        guard pb.writeObjects([transientItem]) else { return false }
+
+        let token = clipboardRestore.beginPaste(currentChangeCount: initialChangeCount) {
+            Self.snapshotPasteboardSafely(pb)
+        }
+        pb.clearContents()
+        guard pb.writeObjects([transientItem]) else {
+            clipboardRestore.scheduleRestore(token: token, expectedChangeCount: pb.changeCount, delaySeconds: 0)
+            return false
+        }
         let expectedChangeCount = pb.changeCount
 
         usleep(12_000)
         let ok = pressHotkey(["cmd", "v"])
-        usleep(Self.clipboardRestoreDelayUs)
-
-        if pb.changeCount == expectedChangeCount {
-            pb.clearContents()
-            if !savedItems.isEmpty {
-                let restored: [NSPasteboardItem] = savedItems.compactMap { pairs in
-                    guard !pairs.isEmpty else { return nil }
-                    let item = NSPasteboardItem()
-                    for (t, d) in pairs {
-                        _ = item.setData(d, forType: t)
-                    }
-                    return item
-                }
-                if !restored.isEmpty {
-                    _ = pb.writeObjects(restored)
-                }
-            }
-        }
+        usleep(30_000)
+        clipboardRestore.scheduleRestore(
+            token: token,
+            expectedChangeCount: expectedChangeCount,
+            delaySeconds: Double(Self.clipboardRestoreDelayUs) / 1_000_000.0
+        )
         return ok
     }
 
@@ -713,8 +870,8 @@ public final class InputInjector: @unchecked Sendable {
     public func typeText(_ text: String) {
         guard !text.isEmpty else { return }
 
-        // Fast pasteboard-preserving Cmd+V path for long safe text (>24 chars) when Secure Input is inactive
-        if text.count > 24,
+        // Fast pasteboard-preserving Cmd+V path for long safe text (>120 chars) when Secure Input is inactive
+        if text.count > Self.inlineTypingMaxLength,
            !isSecureInputActive(),
            !text.contains("\0"),
            !PrivacyRedactor.containsSecret(text),
@@ -722,10 +879,15 @@ public final class InputInjector: @unchecked Sendable {
             return
         }
 
-        // Split on newlines and send real Return keypresses so web editors (X/Draft.js, Slack, Notion)
-        // never drop or swallow line breaks inside Unicode keyboard events.
+        // Split on newlines and send real Return (or Shift+Return for short multiline strings in chat apps)
+        // so web editors (X/Draft.js, Slack, Notion) never drop line breaks or prematurely send messages.
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        let useShiftReturn = normalized.count <= Self.inlineTypingMaxLength
+            && lines.count > 1
+            && Self.shouldUseShiftReturnForNewline(
+                frontmostAppName: NSWorkspace.shared.frontmostApplication?.localizedName
+            )
         let src = cachedEventSource ?? CGEventSource(stateID: .hidSystemState)
 
         for (lineIdx, lineSub) in lines.enumerated() {
@@ -746,7 +908,11 @@ public final class InputInjector: @unchecked Sendable {
                 }
             }
             if lineIdx < lines.count - 1 {
-                _ = pressKey("return")
+                if useShiftReturn {
+                    _ = pressKey("return", modifiers: ["shift"])
+                } else {
+                    _ = pressKey("return")
+                }
                 usleep(20_000)
             }
         }

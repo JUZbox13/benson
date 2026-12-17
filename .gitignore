@@ -1,5 +1,6 @@
 .build/
 build/
+dist/
 DerivedData/
 .DS_Store
 .swiftpm/
@@ -10,6 +11,7 @@ DerivedData/
 *.pkg
 *.zip
 *.p12
+*.pfx
 *.cer
 *.key
 *.pem
@@ -26,6 +28,7 @@ DerivedData/
 *.tmp
 PRODUCT_NOTES.md
 POST_DRAFTS.md
+memory.md
 Vendor/
 Sources/COnnxShim/
 Sources/Jarvis/LipSync/

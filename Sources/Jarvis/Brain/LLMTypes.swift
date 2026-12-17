@@ -167,6 +167,39 @@ public struct PlanAnnotation: Codable, Sendable {
     public let label: String?
     public let color: String?
     public let persist: Bool?
+    public let ax_id: Int?
+    public let target_text: String?
+    public let end_target_text: String?
+
+    public init(
+        kind: String,
+        x: Double,
+        y: Double,
+        end_x: Double? = nil,
+        end_y: Double? = nil,
+        width: Double? = nil,
+        height: Double? = nil,
+        label: String? = nil,
+        color: String? = nil,
+        persist: Bool? = nil,
+        ax_id: Int? = nil,
+        target_text: String? = nil,
+        end_target_text: String? = nil
+    ) {
+        self.kind = kind
+        self.x = x
+        self.y = y
+        self.end_x = end_x
+        self.end_y = end_y
+        self.width = width
+        self.height = height
+        self.label = label
+        self.color = color
+        self.persist = persist
+        self.ax_id = ax_id
+        self.target_text = target_text
+        self.end_target_text = end_target_text
+    }
 }
 
 public struct GuideStepSpec: Codable, Sendable, Equatable {
@@ -212,6 +245,9 @@ public struct ActionStep: Codable, Sendable {
     public let kind: String?
     public let color: String?
     public let persist: Bool?
+    public let ax_id: Int?
+    public let target_text: String?
+    public let end_target_text: String?
 
     public init(
         op: String,
@@ -239,7 +275,10 @@ public struct ActionStep: Codable, Sendable {
         then_command: String? = nil,
         kind: String? = nil,
         color: String? = nil,
-        persist: Bool? = nil
+        persist: Bool? = nil,
+        ax_id: Int? = nil,
+        target_text: String? = nil,
+        end_target_text: String? = nil
     ) {
         self.op = op
         self.id = id
@@ -267,6 +306,9 @@ public struct ActionStep: Codable, Sendable {
         self.kind = kind
         self.color = color
         self.persist = persist
+        self.ax_id = ax_id
+        self.target_text = target_text
+        self.end_target_text = end_target_text
     }
 }
 
@@ -1185,20 +1227,23 @@ public enum JarvisPrompts {
             "escalate_deep": ["type": "boolean", "description": "True to hand off to deeper reasoning model (Sonnet 5.5 / Sol)."],
             "annotate": [
                 "type": "array",
-                "description": "Direct on-screen drawings in the attached screenshot's exact pixel coordinates. For box/highlight: set (x, y) to top-left corner and (end_x, end_y) to bottom-right corner. For circle/label: (x, y) is center (width/height = diameter). For arrow/line: (x, y) is start, (end_x, end_y) is end.",
+                "description": "Direct on-screen drawings in the attached screenshot's exact pixel coordinates. For box/highlight/underline: set (x, y) to top-left corner and (end_x, end_y) to bottom-right corner. For circle/label: (x, y) is center (width/height = diameter), or pass (x, y) and (end_x, end_y) for circle corners. For arrow/line: (x, y) is start, (end_x, end_y) is end. Provide ax_id, target_text, or end_target_text when available for exact snapping.",
                 "items": [
                     "type": "object",
                     "properties": [
-                        "kind": ["type": "string", "enum": ["circle", "box", "arrow", "line", "highlight", "label"]],
-                        "x": ["type": "number", "description": "Left edge for box/highlight; center X for circle/label; start X for arrow/line."],
-                        "y": ["type": "number", "description": "Top edge for box/highlight; center Y for circle/label; start Y for arrow/line."],
-                        "end_x": ["type": "number", "description": "Right edge for box/highlight; end X for arrow/line."],
-                        "end_y": ["type": "number", "description": "Bottom edge for box/highlight; end Y for arrow/line."],
+                        "kind": ["type": "string", "enum": ["circle", "box", "arrow", "line", "highlight", "underline", "label"]],
+                        "x": ["type": "number", "description": "Left edge for box/highlight/underline; center X (or left edge with end_x) for circle; center X for label; start X for arrow/line."],
+                        "y": ["type": "number", "description": "Top edge for box/highlight/underline; center Y (or top edge with end_y) for circle; center Y for label; start Y for arrow/line."],
+                        "end_x": ["type": "number", "description": "Right edge for box/highlight/underline/circle; end X for arrow/line."],
+                        "end_y": ["type": "number", "description": "Bottom edge for box/highlight/underline/circle; end Y for arrow/line."],
                         "width": ["type": "number"],
                         "height": ["type": "number"],
                         "label": ["type": "string"],
                         "color": ["type": "string", "description": "Optional color name (red, blue, green, yellow, orange, purple) or #RRGGBB."],
-                        "persist": ["type": "boolean", "description": "True to keep drawing visible on screen until user clears it."]
+                        "persist": ["type": "boolean", "description": "True to keep drawing visible on screen until user clears it."],
+                        "ax_id": ["type": "integer", "description": "Optional AX element ID for exact semantic snapping."],
+                        "target_text": ["type": "string", "description": "Optional visible target text for exact OCR substring snapping."],
+                        "end_target_text": ["type": "string", "description": "Optional visible text for snapping the end point of an arrow/line."]
                     ],
                     "required": ["kind", "x", "y"]
                 ]

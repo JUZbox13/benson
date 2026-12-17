@@ -4,6 +4,7 @@ import SwiftUI
 
 public extension Notification.Name {
     static let bensonSettingsPopoverClosed = Notification.Name("com.kenveroworks.benson.settingsPopoverClosed")
+    static let bensonOpenSettingsPopover = Notification.Name("com.kenveroworks.benson.openSettingsPopover")
 }
 
 @MainActor
@@ -69,6 +70,9 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         WakeAndSTTManager.shared.onSmartDictationReady = { cleaned in
             JarvisOrchestrator.shared.handleSmartDictation(cleaned)
         }
+        WakeAndSTTManager.shared.onListeningVoiceLevel = { level in
+            VoiceMeterState.shared.update(level)
+        }
 
         Self.wireHardwareCallbacks()
         InputInjector.shared.updateHotkeys(
@@ -79,6 +83,28 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         InputInjector.shared.startHardwareMonitor()
         SileroVADController.shared.setEnabled(state.useSileroVAD)
         SmartTurnController.shared.setEnabled(state.useSmartTurn)
+
+        SpeakerVerifierController.shared.onStateChanged = {
+            let verifier = SpeakerVerifierController.shared
+            let appState = AppState.shared
+            appState.isSpeakerModelInstalled = verifier.isModelInstalled
+            appState.isSpeakerEnrolled = verifier.isEnrolled
+            appState.isSpeakerDownloading = verifier.isDownloading
+            appState.speakerStatusNote = verifier.statusNote
+        }
+        SpeakerVerifierController.shared.setEnabled(state.useSpeakerVerification)
+
+        SpeechEnhancerController.shared.onStateChanged = {
+            let enhancer = SpeechEnhancerController.shared
+            let appState = AppState.shared
+            appState.isEnhancerModelInstalled = enhancer.isModelInstalled
+            appState.isEnhancerDownloading = enhancer.isDownloading
+            appState.enhancerStatusNote = enhancer.statusNote
+        }
+        SpeechEnhancerController.shared.setEnabled(state.useSpeechEnhancement)
+
+        OpenAIClient.shared.useFastMode = state.useOpenAIFastMode
+        OpenAIClient.shared.useWebSocketMode = state.useOpenAIWebSocket
 
         Task {
             // Skips Speech Recognition prompt when Earlybird is on disk (.earlybird/.parakeet)
@@ -106,10 +132,17 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         }
 
         state.$phase
-            .combineLatest(state.$isWakeListeningEnabled, state.$isSessionAwake)
+            .combineLatest(state.$isWakeListeningEnabled, state.$isSessionAwake, state.$activeWatcherSummary)
             .receive(on: RunLoop.main)
-            .sink { [weak self] _, _, _ in
+            .sink { [weak self] _, _, _, _ in
                 self?.refreshMenuBarAppearance()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: .bensonOpenSettingsPopover)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.openSettingsFromExternal()
             }
             .store(in: &cancellables)
 
@@ -158,6 +191,49 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
             .store(in: &cancellables)
 
+        // Opt-in CoreML wespeaker_v2 speaker verification (macOS 15+, off by default)
+        state.$useSpeakerVerification
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { enabled in
+                SpeakerVerifierController.shared.setEnabled(enabled)
+            }
+            .store(in: &cancellables)
+
+        // Opt-in CoreML LocalVQE acoustic echo cancellation (macOS 14.2+, off by default)
+        state.$useSpeechEnhancement
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { enabled in
+                SpeechEnhancerController.shared.setEnabled(enabled)
+            }
+            .store(in: &cancellables)
+
+        // Opt-in OpenAI Responses API Fast Mode (service_tier: fast)
+        state.$useOpenAIFastMode
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { enabled in
+                OpenAIClient.shared.useFastMode = enabled
+            }
+            .store(in: &cancellables)
+
+        // Opt-in OpenAI Responses API persistent WebSocket mode (off by default; auto-falls back to REST)
+        state.$useOpenAIWebSocket
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { enabled in
+                OpenAIClient.shared.useWebSocketMode = enabled
+                if !enabled {
+                    OpenAIClient.shared.resetWebSocketSession()
+                }
+            }
+            .store(in: &cancellables)
+
         // C8 + C17b: Live configurable hotkeys & Push-to-Talk trigger
         state.$notchBarHotkey
             .combineLatest(state.$abortHotkey, state.$pushToTalkTrigger)
@@ -173,6 +249,11 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             .receive(on: RunLoop.main)
             .sink { phase in
                 ScreenVisionEngine.shared.setActingHighFPS(phase == .acting)
+                let isListening = (phase == .listening)
+                WakeAndSTTManager.shared.setListeningMeterActive(isListening)
+                if !isListening {
+                    VoiceMeterState.shared.update(0)
+                }
             }
             .store(in: &cancellables)
 
@@ -334,10 +415,13 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         )
         let host = NSHostingController(rootView: rootView)
         pop.contentViewController = host
-        pop.contentSize = NSSize(width: 444, height: 590)
+        pop.contentSize = NSSize(width: 444, height: 600)
         self.popover = pop
         PopoverMetricsState.shared.onRequestCloseSettingsPopover = { [weak self] in
             self?.closePopoverAndYieldFocus()
+        }
+        PopoverMetricsState.shared.onRequestOpenSettingsPopover = { [weak self] in
+            self?.openSettingsFromExternal()
         }
 
         refreshMenuBarAppearance()
@@ -349,7 +433,9 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         let symbolName: String
         switch state.phase {
         case .sleeping:
-            if !state.isWakeListeningEnabled {
+            if state.activeWatcherSummary != nil {
+                symbolName = "eye.circle.fill"
+            } else if !state.isWakeListeningEnabled {
                 symbolName = "waveform.slash"
             } else {
                 symbolName = state.isSessionAwake ? "waveform.circle.fill" : "waveform.circle"
@@ -366,6 +452,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             button.imagePosition = .imageLeading
         }
         button.title = " Benson"
+        button.toolTip = state.activeWatcherSummary
     }
 
     @objc private func handleStatusBarClick(_ sender: AnyObject?) {
@@ -382,6 +469,11 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         } else {
             showPopover()
         }
+    }
+
+    /// Opens the menu-bar Settings popover programmatically (e.g. from a reply-card "Add Key" button).
+    public func openSettingsFromExternal() {
+        showPopover()
     }
 
     private func showPopover() {
@@ -433,6 +525,23 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         newSessItem.target = self
         menu.addItem(newSessItem)
 
+        if AppState.shared.activeWatcherSummary != nil {
+            let cancelWatcherItem = NSMenuItem(title: "Cancel Watcher", action: #selector(menuCancelWatcher), keyEquivalent: "")
+            cancelWatcherItem.target = self
+            menu.addItem(cancelWatcherItem)
+        }
+
+        if AppState.shared.lastReplyText != nil {
+            menu.addItem(.separator())
+            let showLastItem = NSMenuItem(title: "Show Last Reply", action: #selector(menuShowLastReply), keyEquivalent: "")
+            showLastItem.target = self
+            menu.addItem(showLastItem)
+
+            let copyLastItem = NSMenuItem(title: "Copy Last Reply", action: #selector(menuCopyLastReply), keyEquivalent: "")
+            copyLastItem.target = self
+            menu.addItem(copyLastItem)
+        }
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Quit Benson", action: #selector(menuQuit), keyEquivalent: "q")
@@ -454,6 +563,20 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         JarvisOrchestrator.shared.clearSession(showConfirmation: true)
     }
 
+    @objc private func menuCancelWatcher() {
+        LocalWatcherManager.shared.cancelAll()
+    }
+
+    @objc private func menuShowLastReply() {
+        AppState.shared.recallLastReply()
+    }
+
+    @objc private func menuCopyLastReply() {
+        guard let text = AppState.shared.lastReplyText, !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        _ = NSPasteboard.general.setString(text, forType: .string)
+    }
+
     @objc private func menuQuit() {
         quitApp()
     }
@@ -466,8 +589,13 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         GuideModeController.shared.stop(completed: false)
         SileroVADController.shared.unload()
         SmartTurnController.shared.setEnabled(false)
+        SpeakerVerifierController.shared.setEnabled(false)
+        SpeechEnhancerController.shared.setEnabled(false)
+        OpenAIClient.shared.resetWebSocketSession()
         EarlybirdLocalSTT.shared.unloadFromMemory()
         ParakeetLocalSTT.shared.unloadFromMemory()
+        WakeAndSTTManager.shared.setListeningMeterActive(false)
+        VoiceMeterState.shared.update(0)
         WakeAndSTTManager.shared.stopListening()
         ScreenVisionEngine.shared.purgeSystemAudioBuffer()
         ScreenVisionEngine.shared.stopLiveBuffer()

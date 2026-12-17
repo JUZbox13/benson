@@ -31,6 +31,8 @@ public final class LocalWatcherManager {
 
     private var activeTask: Task<Void, Never>?
     private var activeSpec: LocalWatchSpec?
+    private var armedAppBundleID: String?
+    private var armedAppName: String?
 
     public var isWatching: Bool {
         activeTask != nil
@@ -129,6 +131,16 @@ public final class LocalWatcherManager {
     ) {
         cancelAll(silent: true)
         activeSpec = spec
+        if let front = NSWorkspace.shared.frontmostApplication,
+           let bid = front.bundleIdentifier,
+           !bid.isEmpty,
+           bid != Bundle.main.bundleIdentifier {
+            armedAppBundleID = bid
+            armedAppName = front.localizedName
+        } else {
+            armedAppBundleID = nil
+            armedAppName = nil
+        }
         AppState.shared.activeWatcherSummary = "Watching: \(spec.label)"
         AppState.shared.appendLog("Local watcher armed ($0): \(spec.label)")
         SoundCuePlayer.shared.play(.wake)
@@ -215,6 +227,8 @@ public final class LocalWatcherManager {
         activeTask = nil
         let hadWatcher = activeSpec != nil
         activeSpec = nil
+        armedAppBundleID = nil
+        armedAppName = nil
         AppState.shared.activeWatcherSummary = nil
         if hadWatcher && !silent {
             SoundCuePlayer.shared.play(.abort)
@@ -228,6 +242,10 @@ public final class LocalWatcherManager {
     ) {
         activeTask = nil
         activeSpec = nil
+        let targetBundleID = armedAppBundleID
+        let targetAppName = armedAppName
+        armedAppBundleID = nil
+        armedAppName = nil
         AppState.shared.activeWatcherSummary = nil
         SoundCuePlayer.shared.play(.done)
 
@@ -236,14 +254,34 @@ public final class LocalWatcherManager {
             AppState.shared.showReply("Triggered: \(followUp)", autoHideAfter: 3.0)
             onTriggeredCommand(followUp)
         } else {
-            AppState.shared.appendLog("Watcher triggered: \(spec.label)")
-            AppState.shared.showReply("Ready: \(spec.label)", autoHideAfter: 6.0)
+            let appSuffix = (targetAppName?.isEmpty == false) ? " (\(targetAppName!))" : ""
+            AppState.shared.appendLog("Watcher triggered: \(spec.label)\(appSuffix)")
+            let focusAction: (@MainActor () -> Void)? = targetBundleID.map { bid in
+                {
+                    if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first,
+                       !app.isTerminated {
+                        _ = app.activate(options: [])
+                    } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+                        let config = NSWorkspace.OpenConfiguration()
+                        config.activates = true
+                        NSWorkspace.shared.openApplication(at: url, configuration: config)
+                    }
+                }
+            }
+            AppState.shared.showReply(
+                "Ready: \(spec.label)",
+                autoHideAfter: 6.0,
+                actionLabel: focusAction != nil ? "Focus" : nil,
+                action: focusAction
+            )
         }
     }
 
     private func finishWatcher(message: String) {
         activeTask = nil
         activeSpec = nil
+        armedAppBundleID = nil
+        armedAppName = nil
         AppState.shared.activeWatcherSummary = nil
         AppState.shared.appendLog(message)
         AppState.shared.showReply(message, autoHideAfter: 4.0)

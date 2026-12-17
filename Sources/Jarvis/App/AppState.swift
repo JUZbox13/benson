@@ -41,6 +41,7 @@ public struct HUDDrawing: Identifiable, Sendable, Equatable {
         case highlight
         case label
         case ripple
+        case underline
     }
 
     public let id: UUID
@@ -303,6 +304,8 @@ public final class PopoverMetricsState: ObservableObject {
 
     /// Callback wired by `JarvisAppDelegate` to dismiss the Settings popover and yield focus back to the user's app.
     public var onRequestCloseSettingsPopover: (() -> Void)?
+    /// Callback wired by `JarvisAppDelegate` to open the Settings popover (e.g. from a reply-card "Add Key" chip).
+    public var onRequestOpenSettingsPopover: (() -> Void)?
 
     private init() {}
 
@@ -388,6 +391,24 @@ public final class CursorOverlayState: ObservableObject {
     private init() {}
 }
 
+/// Isolated ~20 Hz listening voice-level state so orb audio reactivity redraws ONLY the tiny orb subview
+/// while `phase == .listening` (0% idle cost when sleeping, thinking, or acting).
+@MainActor
+public final class VoiceMeterState: ObservableObject {
+    public static let shared = VoiceMeterState()
+
+    @Published public var level: Float = 0
+
+    private init() {}
+
+    public func update(_ raw: Float) {
+        let clamped: Float = raw.isFinite ? min(1, max(0, raw)) : 0
+        if abs(level - clamped) > 0.002 || (clamped == 0 && level != 0) || (clamped == 1 && level != 1) {
+            level = clamped
+        }
+    }
+}
+
 @MainActor
 public final class AppState: ObservableObject {
     public static let shared = AppState()
@@ -415,6 +436,11 @@ public final class AppState: ObservableObject {
     @Published public var replyUseLightSurface: Bool = false
     /// True while `replyText` is actively receiving live SSE deltas (prevents resetting the typewriter reveal).
     @Published public var isReplyStreaming: Bool = false
+    /// Optional compact single-action button shown inside the reply card (e.g. "Show", "Focus", "Add Key").
+    @Published public var replyActionLabel: String? = nil
+    public var replyAction: (@MainActor () -> Void)? = nil
+    /// RAM-only copy of the most recent reply for quick recall/copy from the menu bar (never written to disk).
+    @Published public var lastReplyText: String? = nil
     @Published public var drawings: [HUDDrawing] = []
 
     /// Backwards-compatible accessors routed to isolated `CursorOverlayState` (60 Hz glides never invalidate `AppState`!).
@@ -430,6 +456,8 @@ public final class AppState: ObservableObject {
     @Published public var pendingConfirmation: PendingConfirmation?
     /// C16a: Deterministic single-line status narration shown inside the top pill (0 extra tokens).
     @Published public var liveStatusText: String = ""
+    /// Brief (~1 s) emerald stroke flash on the status pill acknowledging a live steering note.
+    @Published public var steeringNotedFlash: Bool = false
     /// C13: Compact clickable Mini-PiP preview of background CDP browser actions.
     @Published public var backgroundPiPThumbnail: Data? = nil
     @Published public var backgroundPiPTabID: String? = nil
@@ -437,6 +465,9 @@ public final class AppState: ObservableObject {
     /// C11b: Brief 4s `↩ Undo` chip shown right after completing reversible actions.
     @Published public var canUndoLastTask: Bool = false
     @Published public var lastTaskUndoSummary: String = ""
+    @Published public var undoChipDuration: Double = 4.2
+    @Published public var undoChipStartedAt: Date? = nil
+    @Published public var isUndoHoverPaused: Bool = false
     /// C15: Active zero-token local screen watcher summary (nil when none active).
     @Published public var activeWatcherSummary: String? = nil
     /// Voice screen recording state + optional countdown seconds.
@@ -469,6 +500,15 @@ public final class AppState: ObservableObject {
     @Published public var isSmartTurnLoaded: Bool = false
     @Published public var isSmartTurnDownloading: Bool = false
     @Published public var smartTurnStatusNote: String = ""
+    @Published public var isSpeakerModelInstalled: Bool = false
+    @Published public var isSpeakerEnrolled: Bool = false
+    @Published public var isSpeakerDownloading: Bool = false
+    @Published public var speakerStatusNote: String = ""
+    @Published public var speakerEnrollProgress: Int = 0
+    @Published public var isSpeakerEnrollingPhrase: Bool = false
+    @Published public var isEnhancerModelInstalled: Bool = false
+    @Published public var isEnhancerDownloading: Bool = false
+    @Published public var enhancerStatusNote: String = ""
 
     // Persisted preferences (non-secret)
     @Published public var providerChoice: LLMProviderChoice {
@@ -533,6 +573,30 @@ public final class AppState: ObservableObject {
     /// Optional CoreML Smart Turn v3.2 prosodic end-of-turn detector (strictly OFF by default, ~16 MB opt-in download).
     @Published public var useSmartTurn: Bool {
         didSet { UserDefaults.standard.set(useSmartTurn, forKey: "jarvis.useSmartTurn") }
+    }
+    /// Opt-in escalation to deep models (Sonnet 5.5 / Sol) on hard or stuck turns (default OFF: fast-only).
+    @Published public var useDeepEscalation: Bool {
+        didSet { UserDefaults.standard.set(useDeepEscalation, forKey: "jarvis.useDeepEscalation") }
+    }
+    /// Opt-in speculative buffered LLM stream overlapped with open-mic triage (default OFF).
+    @Published public var useSpeculativeTriageOverlap: Bool {
+        didSet { UserDefaults.standard.set(useSpeculativeTriageOverlap, forKey: "jarvis.useSpeculativeTriageOverlap") }
+    }
+    /// Opt-in OpenAI Responses API Fast Mode (`service_tier: "fast"`, ~2x token cost; default OFF).
+    @Published public var useOpenAIFastMode: Bool {
+        didSet { UserDefaults.standard.set(useOpenAIFastMode, forKey: "jarvis.useOpenAIFastMode") }
+    }
+    /// Opt-in OpenAI Responses API persistent WebSocket mode with `store: false` (default OFF; auto-falls back to REST).
+    @Published public var useOpenAIWebSocket: Bool {
+        didSet { UserDefaults.standard.set(useOpenAIWebSocket, forKey: "jarvis.useOpenAIWebSocket") }
+    }
+    /// Opt-in on-device CoreML `wespeaker_v2` speaker verification (macOS 15+, default OFF).
+    @Published public var useSpeakerVerification: Bool {
+        didSet { UserDefaults.standard.set(useSpeakerVerification, forKey: "jarvis.useSpeakerVerification") }
+    }
+    /// Opt-in on-device CoreML `LocalVQE` acoustic echo cancellation via Core Audio Process Tap (macOS 14.2+, default OFF).
+    @Published public var useSpeechEnhancement: Bool {
+        didSet { UserDefaults.standard.set(useSpeechEnhancement, forKey: "jarvis.useSpeechEnhancement") }
     }
     /// C8: Hold-to-Talk push-to-talk trigger (strictly OFF by default so existing Right Option scripts are untouched).
     @Published public var pushToTalkTrigger: PushToTalkTrigger {
@@ -603,6 +667,8 @@ public final class AppState: ObservableObject {
     private var drawingFadeTask: Task<Void, Never>?
     private var cursorHideTask: Task<Void, Never>?
     private var undoChipHideTask: Task<Void, Never>?
+    private var undoChipRemainingSeconds: Double = 4.2
+    private var steeringNotedTask: Task<Void, Never>?
     private var logFlushTask: Task<Void, Never>?
     private var hasPendingLogFlush: Bool = false
     private var monthlyUsageBuckets: [DailyUsageBucket] = []
@@ -634,6 +700,12 @@ public final class AppState: ObservableObject {
         self.requireVoiceConfirmation = defaults.object(forKey: "jarvis.confirmDestructive") as? Bool ?? true
         self.useSileroVAD = defaults.object(forKey: "jarvis.useSileroVAD") as? Bool ?? true
         self.useSmartTurn = defaults.object(forKey: "jarvis.useSmartTurn") as? Bool ?? false
+        self.useDeepEscalation = defaults.object(forKey: "jarvis.useDeepEscalation") as? Bool ?? false
+        self.useSpeculativeTriageOverlap = defaults.object(forKey: "jarvis.useSpeculativeTriageOverlap") as? Bool ?? false
+        self.useOpenAIFastMode = defaults.object(forKey: "jarvis.useOpenAIFastMode") as? Bool ?? false
+        self.useOpenAIWebSocket = defaults.object(forKey: "jarvis.useOpenAIWebSocket") as? Bool ?? false
+        self.useSpeakerVerification = defaults.object(forKey: "jarvis.useSpeakerVerification") as? Bool ?? false
+        self.useSpeechEnhancement = defaults.object(forKey: "jarvis.useSpeechEnhancement") as? Bool ?? false
         self.pushToTalkTrigger = PushToTalkTrigger(rawValue: defaults.string(forKey: "jarvis.pushToTalkTrigger") ?? "") ?? .off
         self.pushToTalkMode = PushToTalkMode(rawValue: defaults.string(forKey: "jarvis.pushToTalkMode") ?? "") ?? .command
         self.enableSystemAudioEar = defaults.object(forKey: "jarvis.enableSystemAudioEar") as? Bool ?? false
@@ -657,6 +729,9 @@ public final class AppState: ObservableObject {
         self.isParakeetInstalled = ParakeetLocalSTT.isModelDownloaded()
         self.isSileroVADInstalled = SileroVADController.isModelCachedOnDisk()
         self.isSmartTurnInstalled = SmartTurnController.isModelCachedOnDisk()
+        self.isSpeakerModelInstalled = SpeakerVerifierController.isModelCachedOnDisk()
+        self.isSpeakerEnrolled = SpeakerVerifierController.shared.isEnrolled
+        self.isEnhancerModelInstalled = SpeechEnhancerController.isModelCachedOnDisk()
         if let raw = defaults.data(forKey: Self.monthlyUsageKey),
            let decoded = try? JSONDecoder().decode([DailyUsageBucket].self, from: raw) {
             let pruned = RollingUsageLedger.pruned(decoded)
@@ -861,6 +936,8 @@ public final class AppState: ObservableObject {
         replyHideTask?.cancel()
         replyHideTask = nil
         self.replyAnchorPoint = anchor
+        self.replyActionLabel = nil
+        self.replyAction = nil
         self.isReplyStreaming = true
         if self.replyText != trimmed {
             self.replyText = trimmed
@@ -870,6 +947,7 @@ public final class AppState: ObservableObject {
     private var isReplyHoverPaused: Bool = false
     private var lastReplyReadTime: Double = 6.0
     private var demoTourTask: Task<Void, Never>?
+    private var demoDrawingIDs: Set<UUID> = []
 
     /// Re-sample dark/light reply-card polarity directly behind the card's actual rendered rect
     /// (called by `HUDOverlayController` after repositioning outside drawings).
@@ -903,16 +981,30 @@ public final class AppState: ObservableObject {
             if self.pendingConfirmation == nil && !self.isReplyHoverPaused {
                 self.replyText = nil
                 self.replyAnchorPoint = nil
+                self.replyActionLabel = nil
+                self.replyAction = nil
             }
         }
     }
 
     public func stopOfflineDemoTour() {
+        let wasRunning = (demoTourTask != nil)
         demoTourTask?.cancel()
         demoTourTask = nil
+        guard wasRunning else { return }
+        hideAgentCursor()
+        if !demoDrawingIDs.isEmpty {
+            let ids = demoDrawingIDs
+            demoDrawingIDs.removeAll()
+            drawings.removeAll { ids.contains($0.id) }
+        }
+        VoiceMeterState.shared.update(0)
+        if liveStatusText == "Working" {
+            liveStatusText = ""
+        }
     }
 
-    /// Keyless, zero-permission ~8s offline visual tour showcasing Benson's orb, hand-drawn overlay, and reply card.
+    /// Keyless, zero-permission offline visual tour showcasing Benson's orb, cursor arc, hand-drawn overlay, and reply card.
     public func playOfflineDemoTour() {
         guard phase == .sleeping, pendingConfirmation == nil else { return }
         demoTourTask?.cancel()
@@ -920,41 +1012,101 @@ public final class AppState: ObservableObject {
             guard let self else { return }
             defer {
                 self.demoTourTask = nil
+                VoiceMeterState.shared.update(0)
             }
             let primary = NSScreen.screens.first ?? NSScreen.main
-            let w = primary?.frame.width ?? 1440
-            let h = primary?.frame.height ?? 900
-            let cx = Double(w * 0.5)
-            let cy = Double(h * 0.44)
+            let w = Double(primary?.frame.width ?? 1440)
+            let h = Double(primary?.frame.height ?? 900)
 
-            self.liveStatusText = "Demo: Listening"
+            // Clamp safely for 13" displays while leaving open right-hand space for the adaptive reply card.
+            let boxW = min(300.0, max(190.0, w * 0.23))
+            let boxH = min(92.0, max(68.0, h * 0.11))
+            let boxLeft = min(max(170.0, w * 0.28 - boxW * 0.5), max(170.0, w - boxW - 40.0))
+            let boxTop = min(max(190.0, h * 0.42 - boxH * 0.5), max(190.0, h - boxH - 180.0))
+            let boxCenter = CGPoint(x: boxLeft + boxW * 0.5, y: boxTop + boxH * 0.5)
+            let circleCX = max(64.0, boxLeft - 96.0)
+            let circleCY = min(max(190.0, Double(boxCenter.y) - 10.0), max(190.0, h - 160.0))
+
+            self.liveStatusText = ""
             self.phase = .listening
-            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            SoundCuePlayer.shared.play(.wake)
+            let demoLevels: [Float] = [0.22, 0.48, 0.66, 0.38, 0.58, 0.30, 0.12, 0.0]
+            for lvl in demoLevels {
+                guard !Task.isCancelled, self.phase == .listening else { return }
+                VoiceMeterState.shared.update(lvl)
+                try? await Task.sleep(nanoseconds: 110_000_000)
+            }
             guard !Task.isCancelled, self.phase == .listening else { return }
 
-            self.liveStatusText = "Demo: Thinking"
             self.phase = .thinking
-            try? await Task.sleep(nanoseconds: 900_000_000)
+            SoundCuePlayer.shared.play(.noted)
+            try? await Task.sleep(nanoseconds: 680_000_000)
             guard !Task.isCancelled, self.phase == .thinking else { return }
 
+            self.liveStatusText = "Working"
+            self.phase = .acting
+            let startPt = CGPoint(x: circleCX, y: circleCY)
+            let ctrlPt = CGPoint(x: (startPt.x + boxCenter.x) * 0.5, y: min(startPt.y, boxCenter.y) - 48)
+            let steps = 16
+            for i in 1...steps {
+                guard !Task.isCancelled, self.phase == .acting else { return }
+                let t = CGFloat(i) / CGFloat(steps)
+                let ease = t * t * (3 - 2 * t)
+                let inv = 1 - ease
+                let px = inv * inv * startPt.x + 2 * inv * ease * ctrlPt.x + ease * ease * boxCenter.x
+                let py = inv * inv * startPt.y + 2 * inv * ease * ctrlPt.y + ease * ease * boxCenter.y
+                self.moveAgentCursor(
+                    to: CGPoint(x: px, y: py),
+                    clicked: i == steps,
+                    autoHideAfter: i == steps ? 0.9 : 0.4
+                )
+                try? await Task.sleep(nanoseconds: 22_000_000)
+            }
+            guard !Task.isCancelled, self.phase == .acting else { return }
+
+            let arrowStartX = circleCX + 32.0
+            let arrowEndX = max(arrowStartX + 24.0, boxLeft - 10.0)
+            let circle = HUDDrawing(
+                kind: .circle,
+                x: circleCX,
+                y: circleCY,
+                width: 48,
+                height: 48,
+                label: "Start",
+                colorHex: "green",
+                persist: false
+            )
+            let arrow = HUDDrawing(
+                kind: .arrow,
+                x: arrowStartX,
+                y: circleCY,
+                endX: arrowEndX,
+                endY: Double(boxCenter.y),
+                colorHex: "amber",
+                persist: false
+            )
             let box = HUDDrawing(
                 kind: .box,
-                x: cx - 190,
-                y: cy - 55,
-                width: 380,
-                height: 110,
+                x: boxLeft,
+                y: boxTop,
+                width: boxW,
+                height: boxH,
                 label: "Hand-drawn highlight",
                 colorHex: "blue",
                 persist: false
             )
-            self.addDrawings([box], defaultFadeSeconds: 6.5)
+            let demoItems = [circle, arrow, box]
+            self.demoDrawingIDs = Set(demoItems.map(\.id))
+            self.addDrawings(demoItems, defaultFadeSeconds: 6.5)
+
+            SoundCuePlayer.shared.play(.done)
             self.phase = .sleeping
             self.liveStatusText = ""
             self.showReply(
-                "Offline Demo\nBenson listens 100% locally, draws right over your screen, and pauses this card while you hover to copy or scroll. Add an API key (or local Ollama) whenever you're ready!",
+                "Offline Demo\nBenson listens **100% locally**, draws right over your screen, and pauses this card while you hover to copy or scroll. Add an API key (or local Ollama) whenever you're ready!",
                 autoHideAfter: 6.0,
                 speak: false,
-                anchor: CGPoint(x: box.x, y: box.y)
+                anchor: boxCenter
             )
         }
     }
@@ -963,7 +1115,9 @@ public final class AppState: ObservableObject {
         _ text: String,
         autoHideAfter seconds: Double? = 6.0,
         speak: Bool = true,
-        anchor: CGPoint? = nil
+        anchor: CGPoint? = nil,
+        actionLabel: String? = nil,
+        action: (@MainActor () -> Void)? = nil
     ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -973,9 +1127,14 @@ public final class AppState: ObservableObject {
         } else {
             self.replyUseLightSurface = (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
         }
+        let cleanedActionLabel = actionLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasValidAction = (cleanedActionLabel?.isEmpty == false) && action != nil
         self.replyAnchorPoint = anchor
+        self.replyActionLabel = hasValidAction ? cleanedActionLabel : nil
+        self.replyAction = hasValidAction ? action : nil
         self.isReplyStreaming = false
         self.replyText = trimmed
+        self.lastReplyText = trimmed
         if speak && voiceReplyChoice != .off {
             DarianTTSPlayer.shared.speak(trimmed, voice: voiceReplyChoice)
         }
@@ -993,12 +1152,23 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public func clearLastReply() {
+        lastReplyText = nil
+    }
+
+    public func recallLastReply() {
+        guard let last = lastReplyText, !last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        showReply(last, speak: false)
+    }
+
     public func dismissReply() {
         replyHideTask?.cancel()
         isReplyHoverPaused = false
         isReplyStreaming = false
         replyText = nil
         replyAnchorPoint = nil
+        replyActionLabel = nil
+        replyAction = nil
         DarianTTSPlayer.shared.stop()
     }
 
@@ -1049,17 +1219,65 @@ public final class AppState: ObservableObject {
         agentCursorPoint = nil
     }
 
+    /// Briefly acknowledge a live steering note on the status pill with an emerald rim flash and `"Noted"` label.
+    public func flashSteeringNoted() {
+        steeringNotedTask?.cancel()
+        steeringNotedFlash = true
+        liveStatusText = "Noted"
+        steeringNotedTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.steeringNotedFlash = false
+            if self.liveStatusText == "Noted" {
+                self.liveStatusText = ""
+            }
+            self.steeringNotedTask = nil
+        }
+    }
+
     public func showUndoChip(summary: String, durationSeconds: Double = 4.2) {
+        let dur = max(0.5, durationSeconds)
         undoChipHideTask?.cancel()
+        undoChipHideTask = nil
         lastTaskUndoSummary = summary
+        undoChipDuration = dur
+        undoChipRemainingSeconds = dur
+        isUndoHoverPaused = false
+        undoChipStartedAt = Date()
         canUndoLastTask = true
         StatusPillController.shared.syncNow(appState: self)
+        scheduleUndoChipAutoHide(after: dur)
+    }
+
+    private func scheduleUndoChipAutoHide(after seconds: Double) {
+        undoChipHideTask?.cancel()
+        let clamped = max(0.25, seconds)
         undoChipHideTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(durationSeconds * 1_000_000_000))
-            guard !Task.isCancelled, let self else { return }
+            try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+            guard !Task.isCancelled, let self, !self.isUndoHoverPaused else { return }
+            self.undoChipHideTask = nil
             self.canUndoLastTask = false
             self.lastTaskUndoSummary = ""
+            self.undoChipStartedAt = nil
             StatusPillController.shared.syncNow(appState: self)
+        }
+    }
+
+    public func setUndoHoverPaused(_ paused: Bool) {
+        guard isUndoHoverPaused != paused else { return }
+        isUndoHoverPaused = paused
+        if paused {
+            undoChipHideTask?.cancel()
+            undoChipHideTask = nil
+            if let started = undoChipStartedAt {
+                let elapsed = max(0, Date().timeIntervalSince(started))
+                undoChipRemainingSeconds = max(0.8, undoChipDuration - elapsed)
+            }
+        } else if canUndoLastTask {
+            let resumed = min(undoChipDuration, max(1.2, undoChipRemainingSeconds))
+            undoChipRemainingSeconds = resumed
+            undoChipStartedAt = Date().addingTimeInterval(-(undoChipDuration - resumed))
+            scheduleUndoChipAutoHide(after: resumed)
         }
     }
 
@@ -1068,6 +1286,8 @@ public final class AppState: ObservableObject {
         undoChipHideTask = nil
         canUndoLastTask = false
         lastTaskUndoSummary = ""
+        undoChipStartedAt = nil
+        isUndoHoverPaused = false
     }
 
     public func updateBackgroundPiP(jpegData: Data, tabID: String, tabTitle: String) {

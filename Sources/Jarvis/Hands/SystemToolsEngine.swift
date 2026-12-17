@@ -480,9 +480,36 @@ public actor SystemToolsEngine {
     public static let shared = SystemToolsEngine()
     private static let lookupCache = SystemLookupCache()
 
+    private struct CDPPoolKey: Hashable, Sendable {
+        let port: Int
+        let tabID: String
+    }
+
+    private struct PooledCDPWebSocket {
+        let tab: CDPTab
+        let wsURL: URL
+        let task: URLSessionWebSocketTask
+        var lastUsedAt: CFAbsoluteTime
+    }
+
+    private static let cdpSocketIdleTimeoutSeconds: CFAbsoluteTime = 30.0
+    private static let cdpSocketPoolMaxEntries: Int = 12
+    private static let supportedBrowsers: [String] = [
+        "Safari",
+        "Google Chrome",
+        "Brave Browser",
+        "Arc",
+        "Microsoft Edge",
+        "Firefox",
+        "Orion"
+    ]
+
     private let noRedirectDelegate = LocalCDPNoRedirectDelegate()
     private let session: URLSession
     private var nextCDPRequestID: Int = 0
+    private var cdpSocketPool: [CDPPoolKey: PooledCDPWebSocket] = [:]
+    private var cdpIdleSweepTask: Task<Void, Never>?
+    private var cdpBrowserCache: [Int: (name: String, expiresAt: CFAbsoluteTime)] = [:]
 
     private init() {
         let cfg = URLSessionConfiguration.ephemeral
@@ -506,9 +533,52 @@ public actor SystemToolsEngine {
         }
     }
 
+    /// Maps an application name or bundle identifier to its canonical supported browser name, if recognized.
+    public nonisolated static func canonicalSupportedBrowserName(appName: String?, bundleID: String? = nil) -> String? {
+        let bid = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch bid {
+        case "com.apple.safari":
+            return "Safari"
+        case "com.google.chrome", "com.google.chrome.beta", "com.google.chrome.canary", "com.google.chrome.dev":
+            return "Google Chrome"
+        case "com.brave.browser", "com.brave.browser.beta", "com.brave.browser.nightly":
+            return "Brave Browser"
+        case "company.thebrowser.browser":
+            return "Arc"
+        case "com.microsoft.edgemac", "com.microsoft.edgemac.beta", "com.microsoft.edgemac.dev", "com.microsoft.edgemac.canary":
+            return "Microsoft Edge"
+        case "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly":
+            return "Firefox"
+        case "com.kagi.kagimacos":
+            return "Orion"
+        default:
+            break
+        }
+        let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !name.isEmpty else { return nil }
+        if let exact = supportedBrowsers.first(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+            return exact
+        }
+        let low = name.lowercased()
+        return supportedBrowsers.first(where: { low.hasPrefix($0.lowercased() + " ") })
+    }
+
+    /// Prefers the frontmost supported browser over `defaultBrowserName()`.
+    public nonisolated static func preferredBrowserName() -> String {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           let matched = canonicalSupportedBrowserName(appName: front.localizedName, bundleID: front.bundleIdentifier) {
+            return matched
+        }
+        return defaultBrowserName()
+    }
+
     /// Resolve and launch an installed macOS app strictly from trusted Applications directories
     /// (never executes arbitrary paths in ~/Downloads or /tmp and never passes `-` flags to `/usr/bin/open`).
-    public func openApp(_ name: String, excludedAppNames: Set<String> = []) async -> ToolExecResult {
+    public func openApp(
+        _ name: String,
+        excludedAppNames: Set<String> = [],
+        privacyShieldEnabled: Bool = true
+    ) async -> ToolExecResult {
         var trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ToolExecResult(ok: false, output: "Empty app name") }
         // Accept standard macOS system bundle paths like "/System/Applications/Utilities/Terminal.app"
@@ -528,7 +598,7 @@ public actor SystemToolsEngine {
             return ToolExecResult(ok: false, output: "Blocked unsafe app target: \(trimmed)")
         }
 
-        if !excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: trimmed, bundleID: "", userExcludedApps: excludedAppNames) {
+        if privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: trimmed, bundleID: "", userExcludedApps: excludedAppNames) {
             return ToolExecResult(ok: false, output: "Blocked launching Privacy Shield hidden app: \(trimmed)")
         }
 
@@ -536,14 +606,13 @@ public actor SystemToolsEngine {
             return ToolExecResult(ok: false, output: "App not found in Applications: \(trimmed)")
         }
 
-        if let bundle = Bundle(url: appURL),
-           let bid = bundle.bundleIdentifier,
-           PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bid)
-            || (!excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: trimmed, bundleID: bid, userExcludedApps: excludedAppNames)) {
+        let displayName = appURL.deletingPathExtension().lastPathComponent
+        let bid = Bundle(url: appURL)?.bundleIdentifier ?? ""
+        if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bid)
+            || (privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: displayName, bundleID: bid, userExcludedApps: excludedAppNames)) {
             return ToolExecResult(ok: false, output: "Blocked launching protected app: \(trimmed)")
         }
 
-        let displayName = appURL.deletingPathExtension().lastPathComponent
         return await Self.launchTrustedApp(at: appURL, displayName: displayName)
     }
 
@@ -627,18 +696,31 @@ public actor SystemToolsEngine {
         return nil
     }
 
-    private nonisolated static func openURLWithConfiguration(_ url: URL, activates: Bool) async -> Bool {
+    private nonisolated static func openURLWithConfiguration(
+        _ url: URL,
+        activates: Bool,
+        preferredBrowser: String? = nil
+    ) async -> Bool {
         await withCheckedContinuation { cont in
             let config = NSWorkspace.OpenConfiguration()
             config.activates = activates
+            if let preferredBrowser,
+               preferredBrowser.caseInsensitiveCompare(defaultBrowserName()) != .orderedSame,
+               let appURL = resolveTrustedAppURL(named: preferredBrowser) {
+                NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config) { _, error in
+                    cont.resume(returning: error == nil)
+                }
+                return
+            }
             NSWorkspace.shared.open(url, configuration: config) { _, error in
                 cont.resume(returning: error == nil)
             }
         }
     }
 
-    /// Opens a public HTTP(S) URL in the default browser — reusing & focusing an existing tab on the
-    /// same domain via fast CDP (~3 ms, independent of AppleScript toggle) or bounded AppleScript.
+    /// Opens a public HTTP(S) URL in the frontmost supported browser (falling back to the default browser) —
+    /// reusing & navigating an existing tab on the same domain via fast CDP (~3 ms, independent of AppleScript toggle)
+    /// or bounded AppleScript.
     public func openURL(
         _ raw: String,
         allowTabReuse: Bool = true,
@@ -653,17 +735,27 @@ public actor SystemToolsEngine {
             return ToolExecResult(ok: false, output: "Blocked unsafe URL scheme: \(raw)")
         }
 
+        let browser = Self.preferredBrowserName()
         if let rawHost = url.host?.lowercased(), !rawHost.isEmpty {
             let cleanHost = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
             let isRootNav = (url.path.isEmpty || url.path == "/") && url.query == nil && url.fragment == nil
-            let browser = Self.defaultBrowserName()
 
-            // Fast-path 1: Instant ~3 ms loopback CDP tab activation whenever CDP is enabled (independent of AppleScript!)
-            if let port = cdpPort, isRootNav {
-                if await activateCDPTab(matchingHost: cleanHost, port: port, browserName: browser, activateBrowser: activateBrowser) {
+            // Fast-path 1: Instant loopback CDP tab activation & navigation (both root and non-root paths,
+            // independent of the AppleScript toggle), activating whichever browser actually serves `cdpPort`.
+            if let port = cdpPort {
+                if let outcome = await activateOrNavigateCDPTab(
+                    matchingHost: cleanHost,
+                    targetURL: normalized,
+                    keepExistingPathIfRoot: isRootNav,
+                    port: port,
+                    fallbackBrowserName: browser,
+                    activateBrowser: activateBrowser
+                ) {
                     return ToolExecResult(
                         ok: true,
-                        output: "Focused existing \(cleanHost) tab in \(browser) (reused, no duplicate tab)"
+                        output: outcome.navigated
+                            ? "Navigated existing \(cleanHost) tab to \(normalized) in \(outcome.browserName)"
+                            : "Focused existing \(cleanHost) tab in \(outcome.browserName) (reused, no duplicate tab)"
                     )
                 }
             }
@@ -724,13 +816,17 @@ public actor SystemToolsEngine {
             }
         }
 
-        let ok = await Self.openURLWithConfiguration(url, activates: activateBrowser)
+        let ok = await Self.openURLWithConfiguration(url, activates: activateBrowser, preferredBrowser: browser)
         return ToolExecResult(ok: ok, output: ok ? "Opened \(normalized)" : "Failed to open \(normalized)")
     }
 
     /// Gracefully terminates a running macOS app (<5 ms, $0) via `NSRunningApplication.terminate()`,
     /// refusing to terminate Finder, Jarvis itself, or Privacy Shield protected apps.
-    public nonisolated func closeApp(_ appName: String, excludedAppNames: Set<String> = []) -> ToolExecResult {
+    public nonisolated func closeApp(
+        _ appName: String,
+        excludedAppNames: Set<String> = [],
+        privacyShieldEnabled: Bool = true
+    ) -> ToolExecResult {
         let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"), !trimmed.hasPrefix("-") else {
             return ToolExecResult(ok: false, output: "Invalid app name: \(appName)")
@@ -739,7 +835,7 @@ public actor SystemToolsEngine {
         if low == "finder" || low == "jarvis" || low == "benson" {
             return ToolExecResult(ok: false, output: "Blocked closing protected system/self app: \(trimmed)")
         }
-        if !excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: trimmed, bundleID: "", userExcludedApps: excludedAppNames) {
+        if privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: trimmed, bundleID: "", userExcludedApps: excludedAppNames) {
             return ToolExecResult(ok: false, output: "Blocked closing Privacy Shield app: \(trimmed)")
         }
 
@@ -755,7 +851,7 @@ public actor SystemToolsEngine {
 
         let bid = target.bundleIdentifier ?? ""
         if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bid)
-            || (!excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: target.localizedName ?? trimmed, bundleID: bid, userExcludedApps: excludedAppNames)) {
+            || (privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: target.localizedName ?? trimmed, bundleID: bid, userExcludedApps: excludedAppNames)) {
             return ToolExecResult(ok: false, output: "Blocked closing protected app: \(trimmed)")
         }
 
@@ -777,7 +873,7 @@ public actor SystemToolsEngine {
             return ToolExecResult(ok: false, output: "Invalid URL for tab close: \(raw)")
         }
         let cleanHost = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
-        let browser = Self.defaultBrowserName()
+        let browser = Self.preferredBrowserName()
 
         // Fast-path 1: Loopback CDP tab close (~3 ms)
         if let port = cdpPort {
@@ -789,7 +885,9 @@ public actor SystemToolsEngine {
                 if let (_, resp) = try? await session.data(from: closeURL),
                    let http = resp as? HTTPURLResponse,
                    (200..<300).contains(http.statusCode) {
-                    return ToolExecResult(ok: true, output: "Closed \(cleanHost) tab in \(browser)")
+                    evictPooledCDPSocket(port: safePort, tabID: match.id)
+                    let cdpBrowser = await resolveCDPBrowserName(port: safePort, fallback: browser)
+                    return ToolExecResult(ok: true, output: "Closed \(cleanHost) tab in \(cdpBrowser)")
                 }
             }
         }
@@ -829,33 +927,112 @@ public actor SystemToolsEngine {
         case "Google Chrome": bid = "com.google.Chrome"
         case "Safari": bid = "com.apple.Safari"
         case "Arc": bid = "company.thebrowser.Browser"
+        case "Microsoft Edge": bid = "com.microsoft.edgemac"
+        case "Firefox": bid = "org.mozilla.firefox"
+        case "Orion": bid = "com.kagi.kagimacOS"
         default: bid = nil
         }
         if let bid {
             return !NSRunningApplication.runningApplications(withBundleIdentifier: bid).isEmpty
         }
-        return NSWorkspace.shared.runningApplications.contains { $0.localizedName == browser }
+        return NSWorkspace.shared.runningApplications.contains {
+            $0.localizedName == browser
+                || canonicalSupportedBrowserName(appName: $0.localizedName, bundleID: $0.bundleIdentifier) == browser
+        }
     }
 
-    private func activateCDPTab(matchingHost cleanHost: String, port: Int, browserName: String, activateBrowser: Bool) async -> Bool {
+    private nonisolated static func activateRunningBrowser(named browserName: String) {
+        for app in NSWorkspace.shared.runningApplications {
+            if app.localizedName == browserName
+                || canonicalSupportedBrowserName(appName: app.localizedName, bundleID: app.bundleIdentifier) == browserName {
+                app.activate()
+                break
+            }
+        }
+    }
+
+    /// Identifies which browser actually serves loopback CDP `port` via `/json/version` (15 s cache),
+    /// falling back gracefully to a running Chromium browser or `fallback`.
+    private func resolveCDPBrowserName(port: Int, fallback: String) async -> String {
+        let safePort = Self.clampedPort(port)
+        let now = CFAbsoluteTimeGetCurrent()
+        if let cached = cdpBrowserCache[safePort], now < cached.expiresAt {
+            return cached.name
+        }
+        let chromiumOrder = ["Brave Browser", "Google Chrome", "Arc", "Microsoft Edge"]
+        var resolved: String? = nil
+        if let versionURL = URL(string: "http://127.0.0.1:\(safePort)/json/version"),
+           let (data, resp) = try? await session.data(from: versionURL),
+           let http = resp as? HTTPURLResponse,
+           (200..<300).contains(http.statusCode),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let browserField = (obj["Browser"] as? String ?? "").lowercased()
+            let uaField = (obj["User-Agent"] as? String ?? "").lowercased()
+            let combined = "\(browserField) \(uaField)"
+            if combined.contains("brave") {
+                resolved = "Brave Browser"
+            } else if combined.contains("edg/") || combined.contains("edge") {
+                resolved = "Microsoft Edge"
+            } else if combined.contains("arc/") || browserField.hasPrefix("arc ") || browserField == "arc" {
+                resolved = "Arc"
+            } else if combined.contains("chrome") || combined.contains("chromium") {
+                // Brave and Arc often mask their CDP Browser/User-Agent strings as Chrome;
+                // prefer `fallback` if it is a running Chromium browser, else the first running Chromium browser.
+                if chromiumOrder.contains(fallback) && Self.isBrowserRunning(named: fallback) {
+                    resolved = fallback
+                } else {
+                    resolved = chromiumOrder.first(where: { Self.isBrowserRunning(named: $0) }) ?? "Google Chrome"
+                }
+            }
+        }
+        let finalName = resolved
+            ?? (chromiumOrder.contains(fallback) && Self.isBrowserRunning(named: fallback) ? fallback : nil)
+            ?? chromiumOrder.first(where: { Self.isBrowserRunning(named: $0) })
+            ?? fallback
+        cdpBrowserCache[safePort] = (finalName, now + 15.0)
+        return finalName
+    }
+
+    private func activateOrNavigateCDPTab(
+        matchingHost cleanHost: String,
+        targetURL: String,
+        keepExistingPathIfRoot: Bool,
+        port: Int,
+        fallbackBrowserName: String,
+        activateBrowser: Bool
+    ) async -> (navigated: Bool, browserName: String)? {
         let safePort = Self.clampedPort(port)
         let tabs = await listCDPTabs(port: safePort)
         guard let match = tabs.first(where: { Self.tabURLMatchesHost($0.url, targetHost: cleanHost) }),
+              Self.isValidCDPTabID(match.id),
               let activateURL = URL(string: "http://127.0.0.1:\(safePort)/json/activate/\(match.id)") else {
-            return false
+            return nil
         }
+
+        let needsNavigate = !keepExistingPathIfRoot && match.url != targetURL
+        var didNavigate = false
+        if needsNavigate {
+            let navResp = await sendCDPCommand(
+                method: "Page.navigate",
+                params: ["url": targetURL],
+                port: safePort,
+                tabID: match.id,
+                timeoutSeconds: 2.5
+            )
+            guard navResp.ok else { return nil }
+            didNavigate = true
+        }
+
         do {
             let (_, resp) = try await session.data(from: activateURL)
-            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return false }
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+            let servingBrowser = await resolveCDPBrowserName(port: safePort, fallback: fallbackBrowserName)
             if activateBrowser {
-                for app in NSWorkspace.shared.runningApplications where app.localizedName == browserName {
-                    app.activate()
-                    break
-                }
+                Self.activateRunningBrowser(named: servingBrowser)
             }
-            return true
+            return (didNavigate, servingBrowser)
         } catch {
-            return false
+            return nil
         }
     }
 
@@ -1026,7 +1203,7 @@ public actor SystemToolsEngine {
             end tell
         end timeout
         """
-        let res = await runAppleScript(script, timeoutSeconds: 2.5)
+        let res = await runAppleScript(script, timeoutSeconds: 2.5, sanitizedEnvironment: true)
         guard res.ok, !res.output.isEmpty, res.output != "OK" else { return [] }
         return res.output
             .split(separator: "\n", omittingEmptySubsequences: true)
@@ -1038,13 +1215,23 @@ public actor SystemToolsEngine {
 
     // MARK: - AppleScript & Sanitized Shell (Timeout + Output Capped, No RC Secret Inheritance)
 
-    public func runAppleScript(_ script: String, arguments: [String] = [], timeoutSeconds: Double = 8.0) async -> ToolExecResult {
+    public func runAppleScript(
+        _ script: String,
+        arguments: [String] = [],
+        timeoutSeconds: Double = 8.0,
+        sanitizedEnvironment: Bool = false
+    ) async -> ToolExecResult {
         var args = ["-e", script]
         if !arguments.isEmpty {
             args.append("--")
             args.append(contentsOf: arguments)
         }
-        return await runProcess(executable: "/usr/bin/osascript", arguments: args, timeoutSeconds: timeoutSeconds)
+        return await runProcess(
+            executable: "/usr/bin/osascript",
+            arguments: args,
+            timeoutSeconds: timeoutSeconds,
+            sanitizedEnvironment: sanitizedEnvironment
+        )
     }
 
     /// Runs `/bin/zsh -f -c` (`-f` skips ~/.zshrc & ~/.zprofile so user API/cloud env secrets are NEVER inherited).
@@ -1266,21 +1453,33 @@ public actor SystemToolsEngine {
         return (true, rawText.count > capped ? String(rawText.prefix(capped)) : rawText)
     }
 
+    private struct CDPEvalOutcome: Sendable {
+        let result: ToolExecResult?
+        let keepAlive: Bool
+    }
+
     private nonisolated static func runCDPWebSocketEval(
-        task: URLSessionWebSocketTask,
+        taskBox: SendableBox<URLSessionWebSocketTask>,
         payloadString: String,
         expectedID: Int,
         timeoutSeconds: Double = 3.0,
-        maxOutputChars: Int = 3000
-    ) async -> ToolExecResult? {
+        maxOutputChars: Int = 3000,
+        closeOnExit: Bool = true,
+        alreadyResumed: Bool = false
+    ) async -> CDPEvalOutcome {
         // Default URLSessionWebSocketTask max message size is 1 MB; allow up to 8 MB for base64 viewport screenshots.
-        task.maximumMessageSize = max(task.maximumMessageSize, 8 * 1024 * 1024)
-        let taskBox = SendableBox(task)
+        taskBox.value.maximumMessageSize = max(taskBox.value.maximumMessageSize, 8 * 1024 * 1024)
         let timedOut = AtomicFlag()
-        task.resume()
-        defer { task.cancel(with: .normalClosure, reason: nil) }
+        if !alreadyResumed {
+            taskBox.value.resume()
+        }
+        defer {
+            if closeOnExit {
+                taskBox.value.cancel(with: .normalClosure, reason: nil)
+            }
+        }
 
-        return await withTaskGroup(of: ToolExecResult?.self) { group in
+        return await withTaskGroup(of: CDPEvalOutcome?.self) { group in
             group.addTask {
                 do {
                     try await taskBox.value.send(.string(payloadString))
@@ -1300,29 +1499,173 @@ public actor SystemToolsEngine {
                             expectedID: expectedID,
                             maxOutputChars: maxOutputChars
                         ) {
-                            return ToolExecResult(ok: matched.ok, output: matched.output)
+                            return CDPEvalOutcome(
+                                result: ToolExecResult(ok: matched.ok, output: matched.output),
+                                keepAlive: !closeOnExit
+                            )
                         }
                     }
                 } catch {
                     if timedOut.isSet() {
-                        return ToolExecResult(ok: false, output: "CDP eval timed out after \(Int(timeoutSeconds))s")
+                        return CDPEvalOutcome(
+                            result: ToolExecResult(ok: false, output: "CDP eval timed out after \(Int(timeoutSeconds))s"),
+                            keepAlive: false
+                        )
                     }
-                    return nil
+                    return CDPEvalOutcome(result: nil, keepAlive: false)
                 }
-                return nil
+                return CDPEvalOutcome(result: nil, keepAlive: false)
             }
             group.addTask {
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
                 guard !Task.isCancelled else { return nil }
                 timedOut.setTrue()
                 taskBox.value.cancel(with: .goingAway, reason: nil)
-                return ToolExecResult(ok: false, output: "CDP eval timed out after \(Int(timeoutSeconds))s")
+                return CDPEvalOutcome(
+                    result: ToolExecResult(ok: false, output: "CDP eval timed out after \(Int(timeoutSeconds))s"),
+                    keepAlive: false
+                )
             }
 
-            let first = await group.next() ?? nil
+            while let next = await group.next() {
+                if let outcome = next {
+                    group.cancelAll()
+                    return outcome
+                }
+            }
             group.cancelAll()
-            return first
+            return CDPEvalOutcome(result: nil, keepAlive: false)
         }
+    }
+
+    private func pruneExpiredCDPSockets() {
+        let now = CFAbsoluteTimeGetCurrent()
+        var expiredKeys: [CDPPoolKey] = []
+        for (key, entry) in cdpSocketPool {
+            if (now - entry.lastUsedAt) >= Self.cdpSocketIdleTimeoutSeconds
+                || entry.task.state == .canceling
+                || entry.task.state == .completed {
+                expiredKeys.append(key)
+            }
+        }
+        for key in expiredKeys {
+            if let removed = cdpSocketPool.removeValue(forKey: key) {
+                removed.task.cancel(with: .normalClosure, reason: nil)
+            }
+        }
+        if cdpSocketPool.isEmpty {
+            cdpIdleSweepTask?.cancel()
+            cdpIdleSweepTask = nil
+        }
+    }
+
+    private func scheduleCDPIdleSweepIfNeeded() {
+        guard !cdpSocketPool.isEmpty, cdpIdleSweepTask == nil else { return }
+        cdpIdleSweepTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 31_000_000_000)
+                guard !Task.isCancelled, let self else { break }
+                let hasRemaining = await self.sweepCDPPoolAndCheckRemaining()
+                if !hasRemaining { break }
+            }
+        }
+    }
+
+    private func sweepCDPPoolAndCheckRemaining() -> Bool {
+        pruneExpiredCDPSockets()
+        if cdpSocketPool.isEmpty {
+            cdpIdleSweepTask = nil
+            return false
+        }
+        return true
+    }
+
+    private func evictPooledCDPSocket(port: Int, tabID: String) {
+        let key = CDPPoolKey(port: port, tabID: tabID)
+        if let removed = cdpSocketPool.removeValue(forKey: key) {
+            removed.task.cancel(with: .normalClosure, reason: nil)
+        }
+        if cdpSocketPool.isEmpty {
+            cdpIdleSweepTask?.cancel()
+            cdpIdleSweepTask = nil
+        }
+    }
+
+    private func returnPooledCDPSocket(key: CDPPoolKey, tab: CDPTab, wsURL: URL, task: URLSessionWebSocketTask) {
+        guard task.state == .running else {
+            task.cancel(with: .goingAway, reason: nil)
+            return
+        }
+        if let displaced = cdpSocketPool.removeValue(forKey: key), displaced.task !== task {
+            displaced.task.cancel(with: .normalClosure, reason: nil)
+        }
+        if cdpSocketPool.count >= Self.cdpSocketPoolMaxEntries,
+           let oldestKey = cdpSocketPool.min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt })?.key,
+           let evicted = cdpSocketPool.removeValue(forKey: oldestKey) {
+            evicted.task.cancel(with: .normalClosure, reason: nil)
+        }
+        cdpSocketPool[key] = PooledCDPWebSocket(tab: tab, wsURL: wsURL, task: task, lastUsedAt: CFAbsoluteTimeGetCurrent())
+        scheduleCDPIdleSweepIfNeeded()
+    }
+
+    /// Executes a CDP JSON-RPC command over a checked-out persistent WebSocket for `(port, tab.id)`,
+    /// avoiding concurrent `receive()` contention and reconnecting once automatically if a pooled socket dropped.
+    private func executePooledCDPRequest(
+        port: Int,
+        tab: CDPTab,
+        wsURL: URL,
+        payloadString: String,
+        expectedID: Int,
+        timeoutSeconds: Double,
+        maxOutputChars: Int,
+        allowReconnectRetry: Bool = true
+    ) async -> ToolExecResult? {
+        pruneExpiredCDPSockets()
+        let key = CDPPoolKey(port: port, tabID: tab.id)
+        let task: URLSessionWebSocketTask
+        let wasReused: Bool
+
+        if let existing = cdpSocketPool.removeValue(forKey: key),
+           existing.wsURL == wsURL,
+           existing.task.state == .running {
+            task = existing.task
+            wasReused = true
+        } else {
+            task = session.webSocketTask(with: wsURL)
+            task.maximumMessageSize = max(task.maximumMessageSize, 8 * 1024 * 1024)
+            task.resume()
+            wasReused = false
+        }
+
+        let taskBox = SendableBox(task)
+        let outcome = await Self.runCDPWebSocketEval(
+            taskBox: taskBox,
+            payloadString: payloadString,
+            expectedID: expectedID,
+            timeoutSeconds: timeoutSeconds,
+            maxOutputChars: maxOutputChars,
+            closeOnExit: false,
+            alreadyResumed: true
+        )
+        if outcome.keepAlive && taskBox.value.state == .running && !Task.isCancelled {
+            returnPooledCDPSocket(key: key, tab: tab, wsURL: wsURL, task: taskBox.value)
+            return outcome.result
+        }
+
+        taskBox.value.cancel(with: .goingAway, reason: nil)
+        if wasReused && allowReconnectRetry && outcome.result == nil && !Task.isCancelled {
+            return await executePooledCDPRequest(
+                port: port,
+                tab: tab,
+                wsURL: wsURL,
+                payloadString: payloadString,
+                expectedID: expectedID,
+                timeoutSeconds: timeoutSeconds,
+                maxOutputChars: maxOutputChars,
+                allowReconnectRetry: false
+            )
+        }
+        return outcome.result
     }
 
     /// Evaluate JavaScript in the active browser tab via validated loopback CDP WebSocket
@@ -1351,8 +1694,15 @@ public actor SystemToolsEngine {
             ]
             if let data = try? JSONSerialization.data(withJSONObject: payload),
                let str = String(data: data, encoding: .utf8) {
-                let task = session.webSocketTask(with: wsURL)
-                if let res = await Self.runCDPWebSocketEval(task: task, payloadString: str, expectedID: reqID, timeoutSeconds: 3.0) {
+                if let res = await executePooledCDPRequest(
+                    port: safePort,
+                    tab: targetTab,
+                    wsURL: wsURL,
+                    payloadString: str,
+                    expectedID: reqID,
+                    timeoutSeconds: 3.0,
+                    maxOutputChars: 3000
+                ) {
                     return res
                 }
             }
@@ -1390,6 +1740,39 @@ public actor SystemToolsEngine {
         timeoutSeconds: Double = 3.0
     ) async -> (ok: Bool, rawJSON: [String: Any]?, rawOutput: String, tab: CDPTab?) {
         let safePort = Self.clampedPort(port)
+        pruneExpiredCDPSockets()
+
+        nextCDPRequestID = (nextCDPRequestID % 900_000) + 1
+        let reqID = nextCDPRequestID
+        let payload: [String: Any] = [
+            "id": reqID,
+            "method": method,
+            "params": params
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let str = String(data: data, encoding: .utf8) else {
+            return (false, nil, "Failed to encode CDP command", nil)
+        }
+
+        // Fast-path: reuse cached WebSocket target metadata for an explicit `tabID` without an extra `/json` GET.
+        if let tabID, !tabID.isEmpty,
+           let pooled = cdpSocketPool[CDPPoolKey(port: safePort, tabID: tabID)],
+           pooled.task.state == .running,
+           Self.isValidLocalCDPWebSocketURL(pooled.wsURL, expectedPort: safePort) {
+            if let res = await executePooledCDPRequest(
+                port: safePort,
+                tab: pooled.tab,
+                wsURL: pooled.wsURL,
+                payloadString: str,
+                expectedID: reqID,
+                timeoutSeconds: timeoutSeconds,
+                maxOutputChars: 6_000_000
+            ) {
+                let json = res.output.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                return (res.ok, json, String(res.output.prefix(3000)), pooled.tab)
+            }
+        }
+
         let tabs = await listCDPTabs(port: safePort)
         let targetTab: CDPTab?
         if let tabID, !tabID.isEmpty,
@@ -1407,21 +1790,11 @@ public actor SystemToolsEngine {
             return (false, nil, "No local CDP tab available", nil)
         }
 
-        nextCDPRequestID = (nextCDPRequestID % 900_000) + 1
-        let reqID = nextCDPRequestID
-        let payload: [String: Any] = [
-            "id": reqID,
-            "method": method,
-            "params": params
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload),
-              let str = String(data: data, encoding: .utf8) else {
-            return (false, nil, "Failed to encode CDP command", tab)
-        }
-        let task = session.webSocketTask(with: wsURL)
-        // Parse full JSON up to 6 MB (so base64 Page.captureScreenshot and 40-element DOM snapshots don't truncate mid-JSON).
-        guard let res = await Self.runCDPWebSocketEval(
-            task: task,
+        // Parse full JSON up to 6 MB (so base64 Page.captureScreenshot and DOM snapshots don't truncate mid-JSON).
+        guard let res = await executePooledCDPRequest(
+            port: safePort,
+            tab: tab,
+            wsURL: wsURL,
             payloadString: str,
             expectedID: reqID,
             timeoutSeconds: timeoutSeconds,
@@ -1433,35 +1806,126 @@ public actor SystemToolsEngine {
         return (res.ok, json, String(res.output.prefix(3000)), tab)
     }
 
-    /// C3: Compact read-only viewport DOM snapshot over loopback CDP (`Runtime.evaluate`) extracting visible
-    /// interactive controls (`a, button, input, textarea, select, [role=button], [contenteditable=true]`,
-    /// strictly skipping password fields!) with short label & viewport rect.
+    private struct CDPDOMItem: Decodable {
+        let tag: String
+        let label: String
+        let cx: Double
+        let cy: Double
+        let w: Double
+        let h: Double
+    }
+
+    /// C3: Compact read-only viewport DOM snapshot over loopback CDP (`Runtime.evaluate`) extracting visible,
+    /// unoccluded interactive controls across light DOM, open `shadowRoot`s, and same-origin `iframe`s
+    /// (strictly skipping password fields!). When both `webAreaOrigin` and `frame` are provided, projects
+    /// viewport CSS coordinates into the attached screenshot's pixel coordinate space.
     public func captureCDPInteractiveDOM(
         port: Int = 9222,
         preferredWindowTitle: String? = nil,
-        maxElements: Int = 40
+        maxElements: Int = 40,
+        webAreaOrigin: CGPoint? = nil,
+        frame: CapturedFrame? = nil
     ) async -> String? {
         let cap = max(5, min(60, maxElements))
-        let js = """
+        let js = #"""
         (() => {
           const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
-          const nodes = document.querySelectorAll('a,button,input,textarea,select,[role="button"],[contenteditable="true"]');
+          const cap = \#(cap);
+          const maxVisited = 2500;
+          const maxDepth = 16;
+          const selector = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="switch"],[role="textbox"],[role="combobox"],[contenteditable="true"],[contenteditable=""]';
           const out = [];
-          for (const el of nodes) {
-            if (out.length >= \(cap)) break;
-            if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') continue;
-            const r = el.getBoundingClientRect();
-            if (r.width < 6 || r.height < 6 || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
-            const st = window.getComputedStyle(el);
-            if (st.visibility === 'hidden' || st.display === 'none' || parseFloat(st.opacity) === 0) continue;
-            const label = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.name || '').replace(/\\s+/g, ' ').trim().slice(0, 48);
-            if (!label && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') continue;
-            const tag = el.tagName.toLowerCase();
-            out.push(`${tag} "${label}" @(${Math.round(r.left + r.width/2)},${Math.round(r.top + r.height/2)}) ${Math.round(r.width)}x${Math.round(r.height)}`);
+          const seen = new Set();
+          let visited = 0;
+
+          function isVisibleAndUnoccluded(el, doc, win, ox, oy, ownerFrame, r) {
+            if (r.width < 6 || r.height < 6) return false;
+            const gx0 = ox + r.left, gy0 = oy + r.top, gx1 = ox + r.right, gy1 = oy + r.bottom;
+            if (gy1 < 0 || gy0 > vh || gx1 < 0 || gx0 > vw) return false;
+            const st = win.getComputedStyle(el);
+            if (!st || st.visibility === 'hidden' || st.display === 'none' || parseFloat(st.opacity) === 0 || st.pointerEvents === 'none') return false;
+            const lcx = Math.min(Math.max(r.left + r.width / 2, 1), Math.max(1, (win.innerWidth || vw) - 1));
+            const lcy = Math.min(Math.max(r.top + r.height / 2, 1), Math.max(1, (win.innerHeight || vh) - 1));
+            const gcx = ox + lcx, gcy = oy + lcy;
+            if (gcx < 0 || gcx > vw || gcy < 0 || gcy > vh) return false;
+            if (ownerFrame && typeof document.elementFromPoint === 'function') {
+              const outerHit = document.elementFromPoint(gcx, gcy);
+              if (outerHit && outerHit !== ownerFrame && !ownerFrame.contains(outerHit)) return false;
+            }
+            const root = el.getRootNode ? el.getRootNode() : doc;
+            if (typeof doc.elementFromPoint === 'function') {
+              const topHit = doc.elementFromPoint(lcx, lcy);
+              if (topHit && topHit !== el && !el.contains(topHit)) {
+                let inHost = false;
+                let cur = root;
+                while (cur && cur.host) {
+                  if (cur.host === topHit || topHit.contains(cur.host)) { inHost = true; break; }
+                  cur = cur.host.getRootNode ? cur.host.getRootNode() : null;
+                }
+                if (!inHost) return false;
+                if (root !== doc && typeof root.elementFromPoint === 'function') {
+                  const shHit = root.elementFromPoint(lcx, lcy);
+                  if (shHit && shHit !== el && !el.contains(shHit)) return false;
+                }
+              }
+            }
+            return true;
           }
-          return out.join('\\n');
+
+          function walkRoot(root, doc, win, ox, oy, ownerFrame, depth) {
+            if (!root || depth > maxDepth || out.length >= cap || visited >= maxVisited) return;
+            let all;
+            try { all = root.querySelectorAll('*'); } catch (e) { return; }
+            for (const el of all) {
+              if (out.length >= cap || visited >= maxVisited) break;
+              visited++;
+              const tag = el.tagName;
+              if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') continue;
+              if (tag === 'IFRAME' || tag === 'FRAME') {
+                try {
+                  const cDoc = el.contentDocument;
+                  if (cDoc) {
+                    const fr = el.getBoundingClientRect();
+                    if (fr.width >= 10 && fr.height >= 10) {
+                      walkRoot(cDoc, cDoc, cDoc.defaultView || win, ox + fr.left, oy + fr.top, ownerFrame || el, depth + 1);
+                    }
+                  }
+                } catch (e) {}
+                continue;
+              }
+              if (!seen.has(el) && el.matches && el.matches(selector)) {
+                seen.add(el);
+                if (tag === 'INPUT') {
+                  const t = (el.type || '').toLowerCase();
+                  if (t === 'password' || t === 'hidden') continue;
+                }
+                if (el.disabled) continue;
+                const r = el.getBoundingClientRect();
+                if (isVisibleAndUnoccluded(el, doc, win, ox, oy, ownerFrame, r)) {
+                  const label = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.name || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+                  if (label || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+                    const role = el.getAttribute('role') || tag.toLowerCase();
+                    out.push({
+                      tag: role.toLowerCase(),
+                      label: label,
+                      cx: ox + r.left + r.width / 2,
+                      cy: oy + r.top + r.height / 2,
+                      w: r.width,
+                      h: r.height
+                    });
+                  }
+                }
+              }
+              if (el.shadowRoot) {
+                walkRoot(el.shadowRoot, doc, win, ox, oy, ownerFrame, depth + 1);
+              }
+            }
+          }
+
+          walkRoot(document, document, window, 0, 0, null, 0);
+          return JSON.stringify(out);
         })()
-        """
+        """#
         let resp = await sendCDPCommand(
             method: "Runtime.evaluate",
             params: ["expression": js, "returnByValue": true],
@@ -1472,12 +1936,43 @@ public actor SystemToolsEngine {
         guard resp.ok,
               let resultObj = resp.rawJSON?["result"] as? [String: Any],
               let inner = resultObj["result"] as? [String: Any],
-              let val = inner["value"] as? String else {
+              let val = inner["value"] as? String,
+              let jsonData = val.data(using: .utf8),
+              let items = try? JSONDecoder().decode([CDPDOMItem].self, from: jsonData),
+              !items.isEmpty else {
             return nil
         }
-        let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return "Interactive Browser DOM (viewport CSS px — reference only; use screenshot px for click/annotate):\n" + String(trimmed.prefix(3500))
+
+        let canProject: Bool = {
+            guard webAreaOrigin != nil, let frame else { return false }
+            return frame.logicalBounds.width > 0 && frame.logicalBounds.height > 0
+                && frame.encodedSize.width > 0 && frame.encodedSize.height > 0
+        }()
+
+        var lines: [String] = []
+        lines.reserveCapacity(items.count)
+        for item in items {
+            let safeLabel = String(PrivacyRedactor.redactText(item.label).prefix(48))
+            if canProject, let origin = webAreaOrigin, let frame {
+                let logicalPt = CGPoint(x: origin.x + item.cx, y: origin.y + item.cy)
+                if let imgPt = frame.toImagePoint(logicalPoint: logicalPt) {
+                    let sx = frame.encodedSize.width / frame.logicalBounds.width
+                    let sy = frame.encodedSize.height / frame.logicalBounds.height
+                    let pw = max(1, Int((item.w * Double(sx)).rounded()))
+                    let ph = max(1, Int((item.h * Double(sy)).rounded()))
+                    lines.append("\(item.tag) \"\(safeLabel)\" @(\(Int(imgPt.x.rounded())),\(Int(imgPt.y.rounded()))) \(pw)x\(ph)")
+                } else {
+                    lines.append("\(item.tag) \"\(safeLabel)\" [off-crop]")
+                }
+            } else {
+                lines.append("\(item.tag) \"\(safeLabel)\" @(\(Int(item.cx.rounded())),\(Int(item.cy.rounded()))) \(Int(item.w.rounded()))x\(Int(item.h.rounded()))")
+            }
+        }
+        let body = lines.joined(separator: "\n")
+        let header = canProject
+            ? "Interactive Browser DOM (coords in attached screenshot px):\n"
+            : "Interactive Browser DOM (viewport CSS px — reference only; use screenshot px for click/annotate):\n"
+        return header + String(body.prefix(3500))
     }
 
     /// C13: Zero-hijack background browser screenshot via CDP `Page.captureScreenshot` (no focus steal!).
@@ -1557,29 +2052,110 @@ public actor SystemToolsEngine {
         return ToolExecResult(ok: resp.ok, output: resp.ok ? "CDP background inserted \(text.count) chars" : resp.rawOutput)
     }
 
+    /// Normalized CDP `Input.dispatchKeyEvent` descriptor.
+    public struct CDPKeyEventSpec: Sendable, Equatable {
+        public let key: String
+        public let code: String
+        public let windowsVirtualKeyCode: Int
+        public let text: String?
+
+        public init(key: String, code: String, windowsVirtualKeyCode: Int, text: String?) {
+            self.key = key
+            self.code = code
+            self.windowsVirtualKeyCode = windowsVirtualKeyCode
+            self.text = text
+        }
+    }
+
+    /// Maps a key name (e.g. `"Return"`, `"Tab"`, `"Escape"`, `"a"`, `" "`) to its CDP `Input.dispatchKeyEvent`
+    /// fields (including `text: "\r"` for Enter so `keypress`-based forms submit cleanly).
+    public nonisolated static func cdpKeyEventSpec(for rawKey: String) -> CDPKeyEventSpec {
+        if rawKey == " " {
+            return CDPKeyEventSpec(key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " ")
+        }
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "return", "enter", "kp_enter":
+            return CDPKeyEventSpec(key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r")
+        case "escape", "esc":
+            return CDPKeyEventSpec(key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, text: nil)
+        case "tab":
+            return CDPKeyEventSpec(key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, text: nil)
+        case "backspace", "delete", "del", "bksp":
+            return CDPKeyEventSpec(key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, text: nil)
+        case "forwarddelete", "forward_delete":
+            return CDPKeyEventSpec(key: "Delete", code: "Delete", windowsVirtualKeyCode: 46, text: nil)
+        case "space", "spacebar":
+            return CDPKeyEventSpec(key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " ")
+        case "up", "arrowup", "arrow_up":
+            return CDPKeyEventSpec(key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38, text: nil)
+        case "down", "arrowdown", "arrow_down":
+            return CDPKeyEventSpec(key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40, text: nil)
+        case "left", "arrowleft", "arrow_left":
+            return CDPKeyEventSpec(key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37, text: nil)
+        case "right", "arrowright", "arrow_right":
+            return CDPKeyEventSpec(key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39, text: nil)
+        case "home":
+            return CDPKeyEventSpec(key: "Home", code: "Home", windowsVirtualKeyCode: 36, text: nil)
+        case "end":
+            return CDPKeyEventSpec(key: "End", code: "End", windowsVirtualKeyCode: 35, text: nil)
+        case "pageup", "page_up":
+            return CDPKeyEventSpec(key: "PageUp", code: "PageUp", windowsVirtualKeyCode: 33, text: nil)
+        case "pagedown", "page_down":
+            return CDPKeyEventSpec(key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34, text: nil)
+        default:
+            break
+        }
+        if rawKey.count == 1, let ch = rawKey.first, let scalar = ch.unicodeScalars.first, !scalar.properties.isDefaultIgnorableCodePoint {
+            if let ascii = ch.asciiValue {
+                if (ascii >= 65 && ascii <= 90) || (ascii >= 97 && ascii <= 122) {
+                    let upper = Character(rawKey.uppercased())
+                    let vk = Int(upper.asciiValue ?? ascii)
+                    return CDPKeyEventSpec(key: rawKey, code: "Key\(upper)", windowsVirtualKeyCode: vk, text: rawKey)
+                }
+                if ascii >= 48 && ascii <= 57 {
+                    return CDPKeyEventSpec(key: rawKey, code: "Digit\(rawKey)", windowsVirtualKeyCode: Int(ascii), text: rawKey)
+                }
+                if ascii >= 32 && ascii <= 126 {
+                    return CDPKeyEventSpec(key: rawKey, code: "", windowsVirtualKeyCode: Int(ascii), text: rawKey)
+                }
+            }
+            if rawKey.unicodeScalars.allSatisfy({ $0.value >= 32 }) {
+                return CDPKeyEventSpec(key: rawKey, code: "", windowsVirtualKeyCode: 0, text: rawKey)
+            }
+        }
+        return CDPKeyEventSpec(key: rawKey, code: "", windowsVirtualKeyCode: 0, text: nil)
+    }
+
+    /// Builds the `Input.dispatchKeyEvent` params dictionary for `type` (`"keyDown"` or `"keyUp"`).
+    /// Includes `"text"` / `"unmodifiedText"` strictly on `"keyDown"`.
+    public nonisolated static func cdpDispatchKeyParams(for key: String, type: String = "keyDown") -> [String: Any] {
+        let spec = cdpKeyEventSpec(for: key)
+        var params: [String: Any] = [
+            "type": type,
+            "key": spec.key,
+            "windowsVirtualKeyCode": spec.windowsVirtualKeyCode
+        ]
+        if !spec.code.isEmpty {
+            params["code"] = spec.code
+        }
+        if type == "keyDown", let text = spec.text {
+            params["text"] = text
+            params["unmodifiedText"] = text
+        }
+        return params
+    }
+
     /// C13: Zero-hijack background browser key dispatch via CDP `Input.dispatchKeyEvent`.
     public func cdpDispatchKey(
         port: Int = 9222,
         tabID: String? = nil,
         key: String
     ) async -> ToolExecResult {
-        let normalizedKey: String
-        let keyCode: Int
-        switch key.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) {
-        case "return", "enter": normalizedKey = "Enter"; keyCode = 13
-        case "escape", "esc": normalizedKey = "Escape"; keyCode = 27
-        case "tab": normalizedKey = "Tab"; keyCode = 9
-        case "backspace", "delete", "del": normalizedKey = "Backspace"; keyCode = 8
-        case "space", " ": normalizedKey = " "; keyCode = 32
-        case "up", "arrowup": normalizedKey = "ArrowUp"; keyCode = 38
-        case "down", "arrowdown": normalizedKey = "ArrowDown"; keyCode = 40
-        case "left", "arrowleft": normalizedKey = "ArrowLeft"; keyCode = 37
-        case "right", "arrowright": normalizedKey = "ArrowRight"; keyCode = 39
-        default: normalizedKey = key; keyCode = 0
-        }
+        let spec = Self.cdpKeyEventSpec(for: key)
         let down = await sendCDPCommand(
             method: "Input.dispatchKeyEvent",
-            params: ["type": "keyDown", "key": normalizedKey, "windowsVirtualKeyCode": keyCode],
+            params: Self.cdpDispatchKeyParams(for: key, type: "keyDown"),
             port: port,
             tabID: tabID,
             timeoutSeconds: 2.0
@@ -1587,12 +2163,12 @@ public actor SystemToolsEngine {
         guard down.ok else { return ToolExecResult(ok: false, output: down.rawOutput) }
         let up = await sendCDPCommand(
             method: "Input.dispatchKeyEvent",
-            params: ["type": "keyUp", "key": normalizedKey, "windowsVirtualKeyCode": keyCode],
+            params: Self.cdpDispatchKeyParams(for: key, type: "keyUp"),
             port: port,
             tabID: tabID,
             timeoutSeconds: 2.0
         )
-        return ToolExecResult(ok: up.ok, output: up.ok ? "CDP background key '\(normalizedKey)'" : up.rawOutput)
+        return ToolExecResult(ok: up.ok, output: up.ok ? "CDP background key '\(spec.key)'" : up.rawOutput)
     }
 
     private nonisolated static func isValidCDPTabID(_ tabID: String) -> Bool {
@@ -1610,11 +2186,8 @@ public actor SystemToolsEngine {
         do {
             let (_, resp) = try await session.data(from: activateURL)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return false }
-            let browser = Self.defaultBrowserName()
-            for app in NSWorkspace.shared.runningApplications where app.localizedName == browser {
-                app.activate()
-                break
-            }
+            let browser = await resolveCDPBrowserName(port: safePort, fallback: Self.preferredBrowserName())
+            Self.activateRunningBrowser(named: browser)
             return true
         } catch {
             return false

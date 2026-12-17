@@ -1,5 +1,6 @@
 import Accelerate
 @preconcurrency import CoreML
+import Darwin
 import FluidAudio
 import Foundation
 import os
@@ -18,13 +19,48 @@ public final class SileroVADController: @unchecked Sendable {
         public let isVoiceActive: Bool
         public let probability: Float
         public let updatedAt: CFAbsoluteTime
+        public let lastSpeechAt: CFAbsoluteTime
 
-        public init(isReady: Bool, isVoiceActive: Bool, probability: Float, updatedAt: CFAbsoluteTime) {
+        public init(
+            isReady: Bool,
+            isVoiceActive: Bool,
+            probability: Float,
+            updatedAt: CFAbsoluteTime,
+            lastSpeechAt: CFAbsoluteTime = 0
+        ) {
             self.isReady = isReady
             self.isVoiceActive = isVoiceActive
             self.probability = probability
             self.updatedAt = updatedAt
+            self.lastSpeechAt = lastSpeechAt
         }
+    }
+
+    /// Completed 4096-sample VAD chunks ready to yield *after* the caller releases any outer audio-tap lock.
+    public struct PendingChunkBatch: Sendable {
+        fileprivate let continuation: AsyncStream<[Float]>.Continuation?
+        fileprivate let first: [Float]?
+        fileprivate let overflow: [[Float]]
+
+        public static let empty = PendingChunkBatch(continuation: nil, first: nil, overflow: [])
+
+        public var isEmpty: Bool {
+            first == nil
+        }
+
+        public func yield() {
+            guard let continuation else { return }
+            if let first {
+                continuation.yield(first)
+            }
+            for chunk in overflow {
+                continuation.yield(chunk)
+            }
+        }
+    }
+
+    private struct SendableFloatBuffer: @unchecked Sendable {
+        let base: UnsafeBufferPointer<Float>
     }
 
     private struct TapState: Sendable {
@@ -33,8 +69,18 @@ public final class SileroVADController: @unchecked Sendable {
         var isVoiceActive: Bool = false
         var probability: Float = 0
         var updatedAt: CFAbsoluteTime = 0
+        var lastSpeechAt: CFAbsoluteTime = 0
         var continuation: AsyncStream<[Float]>.Continuation?
-        var accumulator: [Float] = []
+        var ring: [Float] = []
+        var ringRead: Int = 0
+        var ringWrite: Int = 0
+        var ringCount: Int = 0
+
+        mutating func resetRingCursors() {
+            ringRead = 0
+            ringWrite = 0
+            ringCount = 0
+        }
     }
 
     private let tapState = OSAllocatedUnfairLock(initialState: TapState())
@@ -72,7 +118,8 @@ public final class SileroVADController: @unchecked Sendable {
                 isReady: s.enabled && s.isReady,
                 isVoiceActive: s.isVoiceActive,
                 probability: s.probability,
-                updatedAt: s.updatedAt
+                updatedAt: s.updatedAt,
+                lastSpeechAt: s.lastSpeechAt
             )
         }
     }
@@ -83,7 +130,8 @@ public final class SileroVADController: @unchecked Sendable {
             if !enabled {
                 s.isVoiceActive = false
                 s.probability = 0
-                s.accumulator.removeAll(keepingCapacity: true)
+                s.lastSpeechAt = 0
+                s.resetRingCursors()
             }
         }
         if enabled {
@@ -95,8 +143,9 @@ public final class SileroVADController: @unchecked Sendable {
         }
     }
 
-    /// Gently normalizes quiet speech chunks before Silero VAD so soft/mumbled trailing consonants
-    /// stay above the exit threshold without amplifying dead silence.
+    /// Gently normalizes quiet speech chunks without amplifying dead silence.
+    /// Retained for compatibility/tests; the live Silero VAD feed passes raw high-pass-filtered samples directly
+    /// so FluidAudio's Silero model receives natural amplitude information.
     public nonisolated static func normalizedChunkForVAD(_ chunk: [Float]) -> [Float] {
         guard !chunk.isEmpty else { return chunk }
         let n = vDSP_Length(chunk.count)
@@ -124,30 +173,93 @@ public final class SileroVADController: @unchecked Sendable {
         return out
     }
 
-    /// Feed converted 16 kHz mono Float32 samples from the real-time audio tap (lock-free, zero MainActor hops).
-    public func pushAudioFloat16k(_ samples: UnsafeBufferPointer<Float>) {
-        guard !samples.isEmpty else { return }
+    /// Copy 16 kHz mono Float32 samples into the pre-allocated fixed circular buffer (zero heap allocations
+    /// until a full 4096-sample chunk completes) and return any ready chunks so callers holding an outer lock
+    /// can call `.yield()` strictly after unlocking.
+    public func enqueueAudioFloat16k(_ samples: UnsafeBufferPointer<Float>) -> PendingChunkBatch {
+        guard !samples.isEmpty else { return .empty }
         let chunkSize = VadManager.chunkSize // 4096 samples (256 ms)
-        let incoming = Array(samples)
+        let box = SendableFloatBuffer(base: samples)
+        let sampleStride = MemoryLayout<Float>.stride
 
-        let (cont, readyChunks): (AsyncStream<[Float]>.Continuation?, [[Float]]) = tapState.withLock { s in
-            guard s.enabled, s.isReady, let c = s.continuation else { return (nil, []) }
-            s.accumulator.append(contentsOf: incoming)
-            var chunks: [[Float]] = []
-            while s.accumulator.count >= chunkSize {
-                chunks.append(Array(s.accumulator.prefix(chunkSize)))
-                s.accumulator.removeFirst(chunkSize)
+        return tapState.withLock { s -> PendingChunkBatch in
+            guard s.enabled, s.isReady, let c = s.continuation,
+                  s.ring.count >= chunkSize,
+                  let srcBase = box.base.baseAddress else {
+                return .empty
             }
-            if s.accumulator.count > chunkSize * 4 {
-                s.accumulator.removeFirst(s.accumulator.count - chunkSize)
-            }
-            return (c, chunks)
-        }
 
-        guard let cont, !readyChunks.isEmpty else { return }
-        for chunk in readyChunks {
-            cont.yield(chunk)
+            let cap = s.ring.count
+            let incomingCount = box.base.count
+            let srcPtr: UnsafePointer<Float>
+            let writeCount: Int
+            if incomingCount >= cap {
+                srcPtr = srcBase.advanced(by: incomingCount - cap)
+                writeCount = cap
+                s.resetRingCursors()
+            } else {
+                srcPtr = srcBase
+                writeCount = incomingCount
+                let overflowCount = (s.ringCount + writeCount) - cap
+                if overflowCount > 0 {
+                    s.ringRead = (s.ringRead + overflowCount) % cap
+                    s.ringCount -= overflowCount
+                }
+            }
+
+            let writeStart = s.ringWrite
+            let firstPart = min(writeCount, cap - writeStart)
+            let secondPart = writeCount - firstPart
+            s.ring.withUnsafeMutableBufferPointer { dstBuf in
+                guard let dstBase = dstBuf.baseAddress else { return }
+                _ = memcpy(dstBase.advanced(by: writeStart), srcPtr, firstPart * sampleStride)
+                if secondPart > 0 {
+                    _ = memcpy(dstBase, srcPtr.advanced(by: firstPart), secondPart * sampleStride)
+                }
+            }
+            s.ringWrite = (writeStart + writeCount) % cap
+            s.ringCount += writeCount
+
+            guard s.ringCount >= chunkSize else { return .empty }
+
+            var firstChunk: [Float]?
+            var overflowChunks: [[Float]] = []
+            while s.ringCount >= chunkSize {
+                let readStart = s.ringRead
+                let part1 = min(chunkSize, cap - readStart)
+                let part2 = chunkSize - part1
+                let chunk = [Float](unsafeUninitializedCapacity: chunkSize) { outBuf, initCount in
+                    guard let outBase = outBuf.baseAddress else {
+                        initCount = 0
+                        return
+                    }
+                    s.ring.withUnsafeBufferPointer { ringBuf in
+                        guard let ringBase = ringBuf.baseAddress else {
+                            initCount = 0
+                            return
+                        }
+                        _ = memcpy(outBase, ringBase.advanced(by: readStart), part1 * sampleStride)
+                        if part2 > 0 {
+                            _ = memcpy(outBase.advanced(by: part1), ringBase, part2 * sampleStride)
+                        }
+                        initCount = chunkSize
+                    }
+                }
+                s.ringRead = (readStart + chunkSize) % cap
+                s.ringCount -= chunkSize
+                if firstChunk == nil {
+                    firstChunk = chunk
+                } else {
+                    overflowChunks.append(chunk)
+                }
+            }
+            return PendingChunkBatch(continuation: c, first: firstChunk, overflow: overflowChunks)
         }
+    }
+
+    /// Feed converted 16 kHz mono Float32 samples from the real-time audio tap (yields strictly outside the lock).
+    public func pushAudioFloat16k(_ samples: UnsafeBufferPointer<Float>) {
+        enqueueAudioFloat16k(samples).yield()
     }
 
     /// Reset LSTM hidden/cell state cleanly (e.g. after TTS mute or recognition session recycle).
@@ -155,7 +267,8 @@ public final class SileroVADController: @unchecked Sendable {
         tapState.withLock { s in
             s.isVoiceActive = false
             s.probability = 0
-            s.accumulator.removeAll(keepingCapacity: true)
+            s.lastSpeechAt = 0
+            s.resetRingCursors()
         }
         Task.detached(priority: .utility) { [weak self] in
             await self?.worker.resetState()
@@ -181,7 +294,7 @@ public final class SileroVADController: @unchecked Sendable {
                 AppState.shared.isSileroVADInstalled = Self.isModelCachedOnDisk()
                 AppState.shared.isSileroVADLoaded = loaded
                 if loaded {
-                    AppState.shared.appendLog("Silero CoreML VAD active (ANE neural speech detector)")
+                    AppState.shared.appendLog("Silero CoreML VAD active (CPU neural speech detector)")
                 }
             }
         }
@@ -221,11 +334,16 @@ public final class SileroVADController: @unchecked Sendable {
 
     private func startConsumerPipeline() async {
         let (stream, cont) = AsyncStream<[Float]>.makeStream(bufferingPolicy: .bufferingNewest(4))
+        let ringCapacity = VadManager.chunkSize * 4
         let prevCont: AsyncStream<[Float]>.Continuation? = tapState.withLock { s in
             let old = s.continuation
             s.continuation = cont
             s.isReady = true
-            s.accumulator.removeAll(keepingCapacity: true)
+            s.lastSpeechAt = 0
+            if s.ring.count != ringCapacity {
+                s.ring = [Float](repeating: 0, count: ringCapacity)
+            }
+            s.resetRingCursors()
             return old
         }
         prevCont?.finish()
@@ -236,6 +354,9 @@ public final class SileroVADController: @unchecked Sendable {
                 s.probability = prob
                 s.isVoiceActive = active
                 s.updatedAt = now
+                if active {
+                    s.lastSpeechAt = now
+                }
             }
         }
     }
@@ -247,7 +368,9 @@ public final class SileroVADController: @unchecked Sendable {
             s.isReady = false
             s.isVoiceActive = false
             s.probability = 0
-            s.accumulator.removeAll(keepingCapacity: true)
+            s.lastSpeechAt = 0
+            s.resetRingCursors()
+            s.ring.removeAll(keepingCapacity: false)
             return old
         }
         prevCont?.finish()
@@ -263,7 +386,7 @@ private actor SileroVADWorker {
     private var streamState: VadStreamState = .initial()
     private var consumerTask: Task<Void, Never>?
 
-    private let vadConfig = VadConfig(defaultThreshold: 0.40, debugMode: false, computeUnits: .cpuAndNeuralEngine)
+    private let vadConfig = VadConfig(defaultThreshold: 0.40, debugMode: false, computeUnits: .cpuOnly)
     private let segConfig = VadSegmentationConfig(
         minSpeechDuration: 0.12,
         minSilenceDuration: 0.0, // WakeAndSTTManager owns endpoint silence timing; avoid stacking 768–1,024 ms of Silero hangover.
@@ -329,8 +452,7 @@ private actor SileroVADWorker {
     private func process(chunk: [Float], config: VadSegmentationConfig) async -> (probability: Float, isActive: Bool)? {
         guard let mgr = vadManager else { return nil }
         do {
-            let normalized = SileroVADController.normalizedChunkForVAD(chunk)
-            let res = try await mgr.processStreamingChunk(normalized, state: streamState, config: config)
+            let res = try await mgr.processStreamingChunk(chunk, state: streamState, config: config)
             streamState = res.state
             let active = res.state.triggered || res.probability >= vadConfig.defaultThreshold
             return (res.probability, active)

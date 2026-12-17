@@ -45,13 +45,26 @@ private final class ModernAudioFeedBox: @unchecked Sendable {
     }
 
     func feed(_ buffer: AVAudioPCMBuffer) {
+        let bufFmt = buffer.format
         let (conv, dstFormat, cont): (AVAudioConverter?, AVAudioFormat?, AsyncStream<AnalyzerInput>.Continuation?) = lock.withLock {
-            (converter, targetFormat, continuation)
+            guard let dst = targetFormat, let c = continuation else { return (nil, nil, nil) }
+            // Rebuild converter on the fly when CoreAudio changes the tap format (e.g. AEC toggles or Bluetooth HFP switches).
+            if buffer.frameLength > 0, !bufFmt.isEqual(dst) {
+                let needsRebuild = converter == nil
+                    || converter?.inputFormat.sampleRate != bufFmt.sampleRate
+                    || converter?.inputFormat.channelCount != bufFmt.channelCount
+                    || converter?.inputFormat.commonFormat != bufFmt.commonFormat
+                    || converter?.inputFormat.isInterleaved != bufFmt.isInterleaved
+                if needsRebuild {
+                    converter = AVAudioConverter(from: bufFmt, to: dst)
+                }
+            }
+            return (converter, dst, c)
         }
-        guard let conv, let dstFormat, let cont else { return }
+        guard let dstFormat, let cont else { return }
 
         // Zero-copy pass-through when native mic format already matches SpeechAnalyzer's optimal format
-        if buffer.format.isEqual(dstFormat), buffer.frameLength > 0 {
+        if bufFmt.isEqual(dstFormat), buffer.frameLength > 0 {
             let frames = Int64(buffer.frameLength)
             lock.withLock {
                 totalTargetFrames += frames
@@ -60,10 +73,11 @@ private final class ModernAudioFeedBox: @unchecked Sendable {
             return
         }
 
-        let srcRate = buffer.format.sampleRate
+        guard let conv else { return }
+        let srcRate = bufFmt.sampleRate
         guard srcRate > 0 else { return }
         let ratio = dstFormat.sampleRate / srcRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
+        let capacity = max(16, AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 16)
         guard let converted = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: capacity) else { return }
 
         let once = converterOnce

@@ -6,6 +6,7 @@ import CoreText
 import CoreVideo
 import Foundation
 import ImageIO
+import os
 @preconcurrency import ScreenCaptureKit
 import VideoToolbox
 import Vision
@@ -105,6 +106,7 @@ private final class SystemAudioCircularBuffer: @unchecked Sendable {
 }
 
 public struct CapturedFrame: Sendable {
+    public let id: UUID
     public let jpegData: Data
     /// Exact global macOS top-left logical bounds represented by this image (handles Monitor 2,
     /// non-native Retina scaling, active-window crops, AND 1:1 Retina cursor/retry crops with one formula).
@@ -128,8 +130,10 @@ public struct CapturedFrame: Sendable {
         isWindowCrop: Bool,
         redactedCount: Int,
         cursorInImage: CGPoint?,
-        retryMarkerInImage: CGPoint? = nil
+        retryMarkerInImage: CGPoint? = nil,
+        id: UUID = UUID()
     ) {
+        self.id = id
         self.jpegData = jpegData
         self.logicalBounds = logicalBounds
         self.encodedSize = encodedSize
@@ -191,14 +195,19 @@ public struct OCRHit: Sendable {
     }
 }
 
-/// Zero-copy `CVPixelBuffer` wrapper for passing live `SCStream` frames across isolation boundaries.
-private struct PixelBufferBox: @unchecked Sendable {
-    let buffer: CVPixelBuffer
-}
-
 /// Zero-copy `CMSampleBuffer` wrapper for passing live `SCStream` `.audio` buffers across isolation boundaries.
 private struct SampleBufferBox: @unchecked Sendable {
     let buffer: CMSampleBuffer
+}
+
+/// Live `SCStream` screen-output event delivered from `LiveRingStreamOutput`.
+private enum LiveStreamEvent: @unchecked Sendable {
+    /// Complete frame with optional normalized top-left dirty-rect union (`nil` forces full-frame OCR).
+    case complete(CVPixelBuffer, dirtyNormalizedTopLeft: CGRect?)
+    /// Compositor confirmed no pixel changes since the prior frame.
+    case idle
+    /// Stream temporarily/permanently has no valid frame (`.suspended`, `.stopped`, `.blank`).
+    case inactive(SCFrameStatus)
 }
 
 /// Zero-copy latest raw frame held by the live `SCStream` ring buffer (zero idle `CGImage`/OCR/JPEG work!).
@@ -206,22 +215,24 @@ private struct RawBufferedFrame: @unchecked Sendable {
     let pixelBuffer: CVPixelBuffer
     let logicalBounds: CGRect
     let dHash: UInt64
-    let capturedAt: CFAbsoluteTime
+    var capturedAt: CFAbsoluteTime
     let excludedAppsKey: String
     let rawFrameSeq: UInt64
 }
 
-/// Lazily materialized redacted `CGImage`, JPEG, and Vision OCR observations cached per `rawFrameSeq`.
+/// Lazily materialized redacted `CGImage`, JPEG (native + 1 downscaled `(maxWidth, jpegData)` slot),
+/// and Vision OCR observations cached per `rawFrameSeq`.
 private struct MaterializedFrame: @unchecked Sendable {
     let cgImage: CGImage
-    let jpegData: Data?
-    let jpegQuality: CGFloat
+    var jpegData: Data?
+    var jpegQuality: CGFloat
+    var scaledJPEG: (maxWidth: Int, quality: CGFloat, data: Data)?
     let ocrObservations: [VNRecognizedTextObservation]?
     let logicalBounds: CGRect
     let encodedSize: CGSize
     let dHash: UInt64
     let redactedCount: Int
-    let capturedAt: CFAbsoluteTime
+    var capturedAt: CFAbsoluteTime
     let privacyEnabled: Bool
     let excludedAppsKey: String
     let rawFrameSeq: UInt64
@@ -238,21 +249,86 @@ private struct CachedCaptureImage: @unchecked Sendable {
     let ocrObservations: [VNRecognizedTextObservation]?
 }
 
+/// Frame-ID-keyed OCR snapshot cache (last 2 entries), intentionally separate from `invalidateBufferedFrame()`
+/// so `textLineRects(for:)` and annotation helpers still succeed right after a mutating action invalidates the live ring buffer.
+private struct CachedOCRSnapshot: @unchecked Sendable {
+    let frameID: UUID
+    let cgImage: CGImage
+    let logicalBounds: CGRect
+    var observations: [VNRecognizedTextObservation]?
+    let dHash: UInt64
+}
+
 /// Nonisolated `SCStreamOutput` bridge receiving GPU-scaled `CVPixelBuffer` frames and optional `.audio` PCM
 /// sample buffers on dedicated background queues.
 private final class LiveRingStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    let onFrame: @Sendable (PixelBufferBox) -> Void
+    let onEvent: @Sendable (LiveStreamEvent) -> Void
     let onAudio: (@Sendable (SampleBufferBox) -> Void)?
     let onStopped: @Sendable () -> Void
 
     init(
-        onFrame: @escaping @Sendable (PixelBufferBox) -> Void,
+        onEvent: @escaping @Sendable (LiveStreamEvent) -> Void,
         onAudio: (@Sendable (SampleBufferBox) -> Void)? = nil,
         onStopped: @escaping @Sendable () -> Void
     ) {
-        self.onFrame = onFrame
+        self.onEvent = onEvent
         self.onAudio = onAudio
         self.onStopped = onStopped
+    }
+
+    private static func decodeCGRect(_ raw: Any?) -> CGRect? {
+        guard let raw else { return nil }
+        let obj = raw as AnyObject
+        guard CFGetTypeID(obj) == CFDictionaryGetTypeID() else { return nil }
+        return CGRect(dictionaryRepresentation: obj as! CFDictionary)
+    }
+
+    private static func extractNormalizedDirtyRect(
+        from attachment: [SCStreamFrameInfo: Any]?,
+        pixelBuffer: CVPixelBuffer
+    ) -> CGRect? {
+        guard let rawRects = attachment?[.dirtyRects] as? [Any], !rawRects.isEmpty else {
+            return nil
+        }
+        let pbW = CGFloat(CVPixelBufferGetWidth(pixelBuffer))
+        let pbH = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
+        guard pbW >= 8, pbH >= 8 else { return nil }
+
+        let contentRect = decodeCGRect(attachment?[.contentRect])
+        let scaleFactor = CGFloat((attachment?[.scaleFactor] as? NSNumber)?.doubleValue ?? 0)
+        var union = CGRect.null
+        var sawNonEmpty = false
+
+        for item in rawRects {
+            guard let r = decodeCGRect(item),
+                  r.origin.x.isFinite, r.origin.y.isFinite, r.width.isFinite, r.height.isFinite else {
+                return nil
+            }
+            guard r.width > 0, r.height > 0 else { continue }
+            sawNonEmpty = true
+            if r.minX >= -2 && r.minY >= -2 && r.maxX <= pbW + 2 && r.maxY <= pbH + 2 {
+                let normPB = CGRect(x: r.minX / pbW, y: r.minY / pbH, width: r.width / pbW, height: r.height / pbH)
+                union = union.isNull ? normPB : union.union(normPB)
+                if let cr = contentRect, cr.width > 8, cr.height > 8,
+                   r.maxX <= cr.width + 2, r.maxY <= cr.height + 2 {
+                    let normCR = CGRect(x: r.minX / cr.width, y: r.minY / cr.height, width: r.width / cr.width, height: r.height / cr.height)
+                    union = union.union(normCR)
+                }
+            } else if let cr = contentRect, scaleFactor > 1.0, cr.width > 8, cr.height > 8,
+                      r.minX >= -4, r.minY >= -4,
+                      r.maxX <= cr.width * scaleFactor + 4, r.maxY <= cr.height * scaleFactor + 4 {
+                let bw = cr.width * scaleFactor
+                let bh = cr.height * scaleFactor
+                let normBacking = CGRect(x: r.minX / bw, y: r.minY / bh, width: r.width / bw, height: r.height / bh)
+                union = union.isNull ? normBacking : union.union(normBacking)
+            } else {
+                return nil
+            }
+        }
+        guard sawNonEmpty, !union.isNull else { return nil }
+        let clamped = union.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard !clamped.isNull, clamped.width > 0, clamped.height > 0 else { return nil }
+        return clamped
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -262,14 +338,28 @@ private final class LiveRingStreamOutput: NSObject, SCStreamOutput, SCStreamDele
             return
         }
         guard type == .screen else { return }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-           let statusRaw = attachments.first?[.status] as? Int,
-           let status = SCFrameStatus(rawValue: statusRaw),
-           status != .complete {
-            return
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]]
+        let firstAttachment = attachments?.first
+        if let statusRaw = firstAttachment?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw) {
+            switch status {
+            case .complete:
+                break
+            case .idle:
+                onEvent(.idle)
+                return
+            case .suspended, .stopped, .blank:
+                onEvent(.inactive(status))
+                return
+            case .started:
+                return
+            @unknown default:
+                return
+            }
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        onFrame(PixelBufferBox(buffer: pixelBuffer))
+        let dirty = Self.extractNormalizedDirtyRect(from: firstAttachment, pixelBuffer: pixelBuffer)
+        onEvent(.complete(pixelBuffer, dirtyNormalizedTopLeft: dirty))
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -303,25 +393,93 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     private var currentStreamCapturesAudio: Bool = false
     private var isBufferStarting = false
     private var isRetargetingDisplay = false
+    private var isStreamSuspended = false
     private var isActingHighFPS = false
     private var settleHighFPSCount = 0
     private var currentStreamHighFPS = false
     private var latestRaw: RawBufferedFrame?
     private var latestMaterialized: MaterializedFrame?
     private var lastCapturedCache: CachedCaptureImage?
+    private var ocrSnapshotCache: [CachedOCRSnapshot] = []
     private var latestRawHash: UInt64 = 0
     private var rawFrameSeq: UInt64 = 0
+    private var idleEventSeq: UInt64 = 0
     private var minValidFrameTime: CFAbsoluteTime = 0
+    private var awaitingPostActionSince: CFAbsoluteTime? = nil
+    private var lastFrameConfirmedUnchanged: Bool = false
+    private var pendingDirtyNormalizedTopLeft: CGRect? = nil
+    private var pendingDirtyRequiresFullOCR: Bool = false
+    private var frameWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var workspaceObservers: [NSObjectProtocol] = []
 
-    /// Invalidate cached ring-buffer frames right after a mutating UI/navigation action so Turn 2+ or `ocr_click`
-    /// NEVER reads a stale pre-click screenshot!
+    private static func excludedAppsCacheKey(privacyShieldEnabled: Bool, excludedAppNames: Set<String>) -> String {
+        "\(privacyShieldEnabled ? 1 : 0)|" + excludedAppNames.sorted().joined(separator: ",")
+    }
+
+    /// True when the most recent live `SCStream` event confirmed no pixel changes (`.idle`) on a healthy stream.
+    public var wasLastFrameConfirmedUnchanged: Bool {
+        lock.withLock {
+            liveStream != nil
+                && !isStreamSuspended
+                && !isRetargetingDisplay
+                && awaitingPostActionSince == nil
+                && lastFrameConfirmedUnchanged
+        }
+    }
+
+    /// True when the live stream is healthy, matches `hash`, and has confirmed via `.idle` that no pixel change
+    /// occurred since `hash` was captured (safe for tail-safe duplicate-frame skipping).
+    public func isScreenConfirmedUnchanged(since hash: UInt64) -> Bool {
+        guard hash != 0 else { return false }
+        return lock.withLock {
+            liveStream != nil
+                && !isStreamSuspended
+                && !isRetargetingDisplay
+                && awaitingPostActionSince == nil
+                && lastFrameConfirmedUnchanged
+                && latestRawHash == hash
+        }
+    }
+
+    /// Computes aspect-preserving integer output pixel dimensions so `SCStreamConfiguration.scalesToFit = true`
+    /// never injects letterbox or pillarbox padding that would shift `CapturedFrame.toLogicalPoint`.
+    public static func aspectPreservingPixelSize(
+        logicalSize: CGSize,
+        pointPixelScale: CGFloat = 1.0,
+        maxWidth: CGFloat? = nil,
+        maxLongEdge: CGFloat = 1280
+    ) -> (width: Int, height: Int) {
+        let lw = max(1, logicalSize.width.isFinite ? logicalSize.width : 1)
+        let lh = max(1, logicalSize.height.isFinite ? logicalSize.height : 1)
+        let scale = max(1.0, pointPixelScale.isFinite ? pointPixelScale : 1.0)
+        var w = lw * scale
+        var h = lh * scale
+        let longCap = max(64, maxLongEdge)
+        let currentLong = max(w, h)
+        if currentLong > longCap {
+            let factor = longCap / currentLong
+            w *= factor
+            h *= factor
+        }
+        if let maxWidth, maxWidth >= 64, w > maxWidth {
+            let factor = maxWidth / w
+            w *= factor
+            h *= factor
+        }
+        return (max(2, Int(w.rounded())), max(2, Int(h.rounded())))
+    }
+
+    /// Gate cached ring-buffer frames behind `awaitingPostActionSince` right after a mutating UI/navigation action
+    /// so Turn 2+ or `ocr_click` never reads a stale pre-click screenshot — while keeping the prior frame cached so
+    /// if a no-op action yields `SCFrameStatus.idle` after this timestamp, it can be reused cleanly!
+    /// Leaves the 2-entry frame-ID-keyed `ocrSnapshotCache` intact so `textLineRects(for:)` still succeeds on recent frames.
     public func invalidateBufferedFrame() {
         lock.withLock {
-            latestRaw = nil
-            latestMaterialized = nil
+            let now = CFAbsoluteTimeGetCurrent()
+            awaitingPostActionSince = now
+            minValidFrameTime = now
+            lastFrameConfirmedUnchanged = false
             lastCapturedCache = nil
-            minValidFrameTime = CFAbsoluteTimeGetCurrent()
         }
     }
 
@@ -344,7 +502,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         audioBufferSeconds: Int = 90
     ) {
         guard hasScreenRecordingPermission() else { return }
-        let key = excludedAppNames.sorted().joined(separator: ",")
+        let key = Self.excludedAppsCacheKey(privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames)
         let clampedAudioSecs = max(30, min(180, audioBufferSeconds))
         if captureSystemAudio {
             systemAudioBuffer.configure(seconds: clampedAudioSecs)
@@ -408,14 +566,21 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             latestRaw = nil
             latestMaterialized = nil
             lastCapturedCache = nil
+            ocrSnapshotCache.removeAll(keepingCapacity: false)
             latestRawHash = 0
             isBufferStarting = false
+            isStreamSuspended = false
+            awaitingPostActionSince = nil
+            lastFrameConfirmedUnchanged = false
+            pendingDirtyNormalizedTopLeft = nil
+            pendingDirtyRequiresFullOCR = false
             isActingHighFPS = false
             settleHighFPSCount = 0
             currentStreamHighFPS = false
             currentStreamCapturesAudio = false
             return s
         }
+        notifyFrameWaiters()
         if let s = streamToStop {
             Task.detached(priority: .utility) {
                 try? await s.stopCapture()
@@ -442,6 +607,24 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             return liveStream != nil && desired != currentStreamHighFPS
         }
         if shouldUpdate {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                await self?.applyStreamFrameRateIfNeeded()
+            }
+        }
+    }
+
+    /// Awaitable variant of `setActingHighFPS(_:)` allowing callers to apply the 2 FPS -> 12 FPS boost eagerly
+    /// before performing an action instead of waiting for a 500 ms idle frame interval.
+    public func setActingHighFPS(_ active: Bool, awaitApply: Bool) async {
+        let shouldUpdate: Bool = lock.withLock {
+            isActingHighFPS = active
+            let desired = isActingHighFPS || settleHighFPSCount > 0
+            return liveStream != nil && desired != currentStreamHighFPS
+        }
+        guard shouldUpdate else { return }
+        if awaitApply {
+            await applyStreamFrameRateIfNeeded()
+        } else {
             Task.detached(priority: .userInitiated) { [weak self] in
                 await self?.applyStreamFrameRateIfNeeded()
             }
@@ -475,10 +658,10 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     }
 
     private static func makeLiveStreamConfiguration(bounds: CGRect, highFPS: Bool, captureAudio: Bool = false) -> SCStreamConfiguration {
-        let scale = min(1.0, CGFloat(1280) / max(bounds.width, 1))
+        let sz = aspectPreservingPixelSize(logicalSize: bounds.size, pointPixelScale: 1.0, maxWidth: 1280, maxLongEdge: 1280)
         let config = SCStreamConfiguration()
-        config.width = max(320, Int((bounds.width * scale).rounded()))
-        config.height = max(200, Int((bounds.height * scale).rounded()))
+        config.width = sz.width
+        config.height = sz.height
         config.minimumFrameInterval = highFPS ? CMTime(value: 1, timescale: 12) : CMTime(value: 1, timescale: 2)
         config.queueDepth = 3
         config.showsCursor = true
@@ -494,7 +677,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         return config
     }
 
-    private func applyStreamFrameRateIfNeeded() async {
+    public func applyStreamFrameRateIfNeeded() async {
         let snap: (stream: SCStream?, bounds: CGRect, desiredHighFPS: Bool, currentHighFPS: Bool, capAudio: Bool) = lock.withLock {
             (liveStream, liveDisplayBounds, isActingHighFPS || settleHighFPSCount > 0, currentStreamHighFPS, currentStreamCapturesAudio)
         }
@@ -544,32 +727,33 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                         userExcludedApps: excluded
                     ))
 
-                var winFrame: CGRect? = nil
-                var cursorPt: CGPoint? = nil
-                var monitorChanged = false
-
                 if note.name == NSWorkspace.didActivateApplicationNotification {
-                    let frontPID = eventApp?.processIdentifier ?? (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
-                    let wf = AccessibilityEngine.shared.focusedWindowHint(for: frontPID)?.frame
-                    let cp = InputInjector.shared.currentMouseLocation()
-                    winFrame = wf
-                    cursorPt = cp
-                    if !prevBounds.isEmpty {
-                        if let wf, wf.width > 0, wf.height > 0 {
-                            monitorChanged = !prevBounds.contains(CGPoint(x: wf.midX, y: wf.midY))
-                        } else {
-                            monitorChanged = !prevBounds.contains(cp)
+                    var activeDisplayCount: UInt32 = 0
+                    let isMultiMonitor = (CGGetActiveDisplayList(0, nil, &activeDisplayCount) == .success) && activeDisplayCount > 1
+                    if isMultiMonitor {
+                        let frontPID = eventApp?.processIdentifier ?? (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+                        Task.detached(priority: .utility) {
+                            let wf = AccessibilityEngine.shared.focusedWindowHint(for: frontPID)?.frame
+                            let cp = InputInjector.shared.currentMouseLocation()
+                            var monitorChanged = false
+                            if !prevBounds.isEmpty {
+                                if let wf, wf.width > 0, wf.height > 0 {
+                                    monitorChanged = !prevBounds.contains(CGPoint(x: wf.midX, y: wf.midY))
+                                } else {
+                                    monitorChanged = !prevBounds.contains(cp)
+                                }
+                            }
+                            guard isSensitiveApp || monitorChanged else { return }
+                            await self.refreshLiveFilter(preferredWindowFrame: wf, cursorGlobalPoint: cp)
                         }
+                        return
                     }
                 }
 
-                // B10: Skip expensive SCShareableContent refresh on ordinary same-monitor app switches.
-                guard isSensitiveApp || monitorChanged else { return }
-
-                let capturedWinFrame = winFrame
-                let capturedCursorPt = cursorPt
+                // B10: Skip expensive SCShareableContent refresh on ordinary single-monitor app switches.
+                guard isSensitiveApp else { return }
                 Task.detached(priority: .utility) {
-                    await self.refreshLiveFilter(preferredWindowFrame: capturedWinFrame, cursorGlobalPoint: capturedCursorPt)
+                    await self.refreshLiveFilter()
                 }
             }
             created.append(obs)
@@ -727,8 +911,8 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 }
             }
             let output = LiveRingStreamOutput(
-                onFrame: { [weak self] pixelBox in
-                    self?.handleLiveStreamFrame(pixelBox)
+                onEvent: { [weak self] event in
+                    self?.handleLiveStreamEvent(event)
                 },
                 onAudio: audioHandler,
                 onStopped: { [weak self] in
@@ -739,10 +923,19 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                         self.liveOutput = nil
                         self.latestRaw = nil
                         self.latestMaterialized = nil
+                        self.lastCapturedCache = nil
+                        self.ocrSnapshotCache.removeAll(keepingCapacity: false)
+                        self.latestRawHash = 0
                         self.isBufferStarting = false
+                        self.isStreamSuspended = false
+                        self.awaitingPostActionSince = nil
+                        self.lastFrameConfirmedUnchanged = false
+                        self.pendingDirtyNormalizedTopLeft = nil
+                        self.pendingDirtyRequiresFullOCR = false
                         self.currentStreamHighFPS = false
                         self.currentStreamCapturesAudio = false
                     }
+                    self.notifyFrameWaiters()
                 }
             )
             let stream = SCStream(filter: filter, configuration: config, delegate: output)
@@ -759,6 +952,11 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 currentStreamHighFPS = highFPS
                 currentStreamCapturesAudio = capAudio
                 isBufferStarting = false
+                isStreamSuspended = false
+                awaitingPostActionSince = nil
+                lastFrameConfirmedUnchanged = false
+                pendingDirtyNormalizedTopLeft = nil
+                pendingDirtyRequiresFullOCR = false
                 let desiredNow = isActingHighFPS || settleHighFPSCount > 0
                 return desiredNow != highFPS
             }
@@ -907,33 +1105,323 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             liveDisplayBounds = display.frame
             latestRaw = nil
             latestMaterialized = nil
+            pendingDirtyNormalizedTopLeft = nil
+            pendingDirtyRequiresFullOCR = false
+            awaitingPostActionSince = nil
+            lastFrameConfirmedUnchanged = false
             if display.frame != prevBounds {
                 latestRawHash = 0
                 currentStreamHighFPS = highFPS
             }
         }
+        notifyFrameWaiters()
     }
 
-    /// Zero-copy ring-buffer ingestion: computes a ~15 µs strided luma dHash directly on `CVPixelBuffer`
-    /// with ZERO `CGImage`, ZERO `CGContext`, ZERO Vision OCR, and ZERO JPEG work on idle frames!
-    private func handleLiveStreamFrame(_ pixelBox: PixelBufferBox) {
-        let hash = Self.computeDHash(pixelBuffer: pixelBox.buffer)
-        let capturedAt = CFAbsoluteTimeGetCurrent()
+    private func notifyFrameWaiters() {
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            guard !frameWaiters.isEmpty else { return [] }
+            let all = Array(frameWaiters.values)
+            frameWaiters.removeAll(keepingCapacity: true)
+            return all
+        }
+        for cont in waiters {
+            cont.resume()
+        }
+    }
 
+    private func resumeFrameWaiter(id: UUID) {
+        let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+            frameWaiters.removeValue(forKey: id)
+        }
+        cont?.resume()
+    }
+
+    private struct WaiterTimeoutState: Sendable {
+        var finished: Bool = false
+        var task: Task<Void, Never>? = nil
+    }
+
+    private func waitForNextStreamEvent(afterSeq: UInt64, afterIdleSeq: UInt64, timeoutNs: UInt64) async {
+        guard timeoutNs > 0, !Task.isCancelled else { return }
+        let waiterID = UUID()
+        let timeoutBox = OSAllocatedUnfairLock(initialState: WaiterTimeoutState())
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let armed: Bool = lock.withLock {
+                    if Task.isCancelled
+                        || liveStream == nil
+                        || isStreamSuspended
+                        || rawFrameSeq != afterSeq
+                        || idleEventSeq != afterIdleSeq {
+                        return false
+                    }
+                    frameWaiters[waiterID] = cont
+                    return true
+                }
+                if !armed {
+                    cont.resume()
+                    return
+                }
+                let t = Task.detached(priority: .userInitiated) { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNs)
+                    guard !Task.isCancelled else { return }
+                    self?.resumeFrameWaiter(id: waiterID)
+                }
+                let shouldCancelImmediately = timeoutBox.withLock { slot -> Bool in
+                    if slot.finished || Task.isCancelled { return true }
+                    slot.task = t
+                    return false
+                }
+                if shouldCancelImmediately {
+                    t.cancel()
+                }
+            }
+            timeoutBox.withLock { slot in
+                slot.finished = true
+                slot.task?.cancel()
+                slot.task = nil
+            }
+        } onCancel: {
+            timeoutBox.withLock { slot in
+                slot.finished = true
+                slot.task?.cancel()
+                slot.task = nil
+            }
+            self.resumeFrameWaiter(id: waiterID)
+        }
+    }
+
+    private func recordOCRSnapshot(
+        frameID: UUID,
+        cgImage: CGImage,
+        logicalBounds: CGRect,
+        observations: [VNRecognizedTextObservation]?,
+        dHash: UInt64
+    ) {
         lock.withLock {
-            latestRawHash = hash
-            rawFrameSeq &+= 1
-            let seq = rawFrameSeq
-            guard capturedAt >= minValidFrameTime else { return }
-            latestRaw = RawBufferedFrame(
-                pixelBuffer: pixelBox.buffer,
-                logicalBounds: liveDisplayBounds,
-                dHash: hash,
-                capturedAt: capturedAt,
-                excludedAppsKey: liveExcludedKey,
-                rawFrameSeq: seq
+            ocrSnapshotCache.removeAll { $0.frameID == frameID }
+            ocrSnapshotCache.append(CachedOCRSnapshot(
+                frameID: frameID,
+                cgImage: cgImage,
+                logicalBounds: logicalBounds,
+                observations: observations,
+                dHash: dHash
+            ))
+            if ocrSnapshotCache.count > 2 {
+                ocrSnapshotCache.removeFirst(ocrSnapshotCache.count - 2)
+            }
+        }
+    }
+
+    private func updateOCRSnapshotObservations(frameID: UUID, observations: [VNRecognizedTextObservation]) {
+        lock.withLock {
+            if let idx = ocrSnapshotCache.lastIndex(where: { $0.frameID == frameID }) {
+                ocrSnapshotCache[idx].observations = observations
+            }
+        }
+    }
+
+    /// Zero-copy ring-buffer ingestion: handles `.complete` (with dirty-rect union tracking and ~15 µs strided
+    /// BGRA dHash), `.idle` (refreshes timestamps and confirms no-op actions without overwriting `latestRaw`),
+    /// and `.suspended`/`.stopped`/`.blank` (clears cached buffers), waking any event-driven settle waiters.
+    private func handleLiveStreamEvent(_ event: LiveStreamEvent) {
+        let now = CFAbsoluteTimeGetCurrent()
+        switch event {
+        case .complete(let pixelBuffer, let dirtyNormalizedTopLeft):
+            let hash = Self.computeDHash(pixelBuffer: pixelBuffer)
+            lock.withLock {
+                isStreamSuspended = false
+                lastFrameConfirmedUnchanged = false
+                latestRawHash = hash
+                rawFrameSeq &+= 1
+                let seq = rawFrameSeq
+                if let since = awaitingPostActionSince, now >= since {
+                    awaitingPostActionSince = nil
+                }
+                guard now >= minValidFrameTime else { return }
+                if latestMaterialized != nil {
+                    if let dirty = dirtyNormalizedTopLeft {
+                        if let existing = pendingDirtyNormalizedTopLeft {
+                            pendingDirtyNormalizedTopLeft = existing.union(dirty)
+                        } else {
+                            pendingDirtyNormalizedTopLeft = dirty
+                        }
+                    } else {
+                        pendingDirtyRequiresFullOCR = true
+                    }
+                }
+                latestRaw = RawBufferedFrame(
+                    pixelBuffer: pixelBuffer,
+                    logicalBounds: liveDisplayBounds,
+                    dHash: hash,
+                    capturedAt: now,
+                    excludedAppsKey: liveExcludedKey,
+                    rawFrameSeq: seq
+                )
+            }
+            notifyFrameWaiters()
+
+        case .idle:
+            lock.withLock {
+                isStreamSuspended = false
+                lastFrameConfirmedUnchanged = true
+                idleEventSeq &+= 1
+                if var raw = latestRaw {
+                    raw.capturedAt = now
+                    latestRaw = raw
+                    if var mat = latestMaterialized, mat.rawFrameSeq == raw.rawFrameSeq {
+                        mat.capturedAt = now
+                        latestMaterialized = mat
+                    }
+                }
+                if let since = awaitingPostActionSince, now >= since {
+                    awaitingPostActionSince = nil
+                }
+            }
+            notifyFrameWaiters()
+
+        case .inactive(let status):
+            lock.withLock {
+                isStreamSuspended = true
+                lastFrameConfirmedUnchanged = false
+                latestRaw = nil
+                latestMaterialized = nil
+                lastCapturedCache = nil
+                latestRawHash = 0
+                pendingDirtyNormalizedTopLeft = nil
+                pendingDirtyRequiresFullOCR = false
+                if status == .stopped {
+                    liveStream = nil
+                    liveOutput = nil
+                    isBufferStarting = false
+                    currentStreamHighFPS = false
+                    currentStreamCapturesAudio = false
+                }
+            }
+            notifyFrameWaiters()
+        }
+    }
+
+    private static func redactImageUsingObservations(
+        _ image: CGImage,
+        observations: [VNRecognizedTextObservation]
+    ) -> (image: CGImage, redactedCount: Int) {
+        guard !observations.isEmpty else { return (image, 0) }
+        let imgW = CGFloat(image.width)
+        let imgH = CGFloat(image.height)
+        let padX: CGFloat = 6
+        let padY: CGFloat = 4
+        func lineRect(for bb: CGRect) -> CGRect {
+            CGRect(
+                x: max(0, bb.origin.x * imgW - padX),
+                y: max(0, bb.origin.y * imgH - padY),
+                width: min(imgW, bb.width * imgW + padX * 2),
+                height: min(imgH, bb.height * imgH + padY * 2)
             )
         }
+        let lines: [(obs: VNRecognizedTextObservation, text: String)] = observations.compactMap { obs in
+            guard let str = obs.topCandidates(1).first?.string else { return nil }
+            return (obs, str)
+        }
+        var boxesToMask: [CGRect] = []
+        var maskedIndices: Set<Int> = []
+        for (idx, line) in lines.enumerated() {
+            let bb = line.obs.boundingBox
+            let upper = line.text.uppercased()
+            let isPEMFooter = upper.contains("-----END") && upper.contains("PRIVATE KEY-----")
+            if PrivacyRedactor.containsSecret(line.text) {
+                let isPEMHeader = upper.contains("BEGIN") && upper.contains("PRIVATE KEY")
+                if isPEMHeader {
+                    let dropHeight = min(bb.origin.y * imgH, max(160, bb.height * imgH * 14))
+                    boxesToMask.append(CGRect(
+                        x: max(0, bb.origin.x * imgW - padX),
+                        y: max(0, bb.origin.y * imgH - dropHeight),
+                        width: min(imgW, max(bb.width * imgW * 1.4, 380) + padX * 2),
+                        height: dropHeight + bb.height * imgH + padY * 2
+                    ))
+                } else {
+                    boxesToMask.append(lineRect(for: bb))
+                }
+                maskedIndices.insert(idx)
+            } else if isPEMFooter {
+                let topEdge = bb.maxY * imgH
+                let riseHeight = min(max(0, imgH - topEdge), max(160, bb.height * imgH * 14))
+                let rectY = max(0, bb.origin.y * imgH - padY)
+                boxesToMask.append(CGRect(
+                    x: max(0, bb.origin.x * imgW - padX),
+                    y: rectY,
+                    width: min(imgW, max(bb.width * imgW * 1.4, 380) + padX * 2),
+                    height: min(max(0, imgH - rectY), riseHeight + bb.height * imgH + padY * 2)
+                ))
+                maskedIndices.insert(idx)
+            }
+        }
+        // Adjacent vertically-consecutive line scan (matches `PrivacyRedactor` wrapped-secret protection).
+        let sortedIndices = lines.indices.sorted { a, b in
+            let ba = lines[a].obs.boundingBox
+            let bb = lines[b].obs.boundingBox
+            if abs(ba.midY - bb.midY) > 0.002 { return ba.midY > bb.midY }
+            return ba.minX < bb.minX
+        }
+        if sortedIndices.count >= 2 {
+            for pos in 0..<(sortedIndices.count - 1) {
+                let i = sortedIndices[pos]
+                let j = sortedIndices[pos + 1]
+                if maskedIndices.contains(i) && maskedIndices.contains(j) { continue }
+                let bi = lines[i].obs.boundingBox
+                let bj = lines[j].obs.boundingBox
+                let avgH = max(0.004, (bi.height + bj.height) * 0.5)
+                let verticalGap = bi.midY - bj.midY
+                guard verticalGap >= 0, verticalGap <= avgH * 2.2 else { continue }
+                if PrivacyRedactor.containsSecret(lines[i].text + lines[j].text) {
+                    if maskedIndices.insert(i).inserted { boxesToMask.append(lineRect(for: bi)) }
+                    if maskedIndices.insert(j).inserted { boxesToMask.append(lineRect(for: bj)) }
+                }
+            }
+        }
+        guard !boxesToMask.isEmpty else { return (image, 0) }
+        return (PrivacyRedactor.applyBlockedRects(boxesToMask, to: image), boxesToMask.count)
+    }
+
+    /// Runs `.fast` Vision OCR restricted to a vertically-padded (~2 line heights, full-width) ROI when
+    /// the accumulated dirty area is `< 25%`, merges with prior observations, and redacts the full image.
+    /// Returns `nil` whenever the dirty region is too large or Vision fails (caller runs full-frame OCR).
+    private static func redactWithDirtyROI(
+        rawCG: CGImage,
+        previousObservations: [VNRecognizedTextObservation],
+        dirtyTopLeft: CGRect
+    ) -> (image: CGImage, redactedCount: Int, observations: [VNRecognizedTextObservation])? {
+        guard dirtyTopLeft.width * dirtyTopLeft.height < 0.25 else { return nil }
+        let heights = previousObservations.map { $0.boundingBox.height }.filter { $0 > 0.003 }.sorted()
+        let medianLineH: CGFloat = heights.isEmpty ? 0.024 : heights[heights.count / 2]
+        let clampedLineH = min(max(medianLineH, 0.015), 0.04)
+        let padY = clampedLineH * 2.2
+
+        // Convert top-left normalized dirty rect to Vision bottom-left normalized coordinates,
+        // padding vertically by ~2 line heights and sweeping full line width so trailing-char edits
+        // never clip a split secret.
+        let visionMinY = max(0.0, (1.0 - dirtyTopLeft.maxY) - padY)
+        let visionMaxY = min(1.0, (1.0 - dirtyTopLeft.minY) + padY)
+        let visionH = visionMaxY - visionMinY
+        guard visionH > 0.005, visionH < 0.25 else { return nil }
+        let roi = CGRect(x: 0.0, y: visionMinY, width: 1.0, height: visionH)
+
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .fast
+        req.usesLanguageCorrection = false
+        req.regionOfInterest = roi
+
+        let handler = VNImageRequestHandler(cgImage: rawCG, options: [:])
+        do {
+            try handler.perform([req])
+        } catch {
+            return nil
+        }
+        let fresh = (req.results as? [VNRecognizedTextObservation]) ?? []
+        var merged = previousObservations.filter { !roi.intersects($0.boundingBox) }
+        merged.append(contentsOf: fresh)
+        let redacted = redactImageUsingObservations(rawCG, observations: merged)
+        return (redacted.image, redacted.redactedCount, merged)
     }
 
     // MARK: - Capture Context (Lazy Zero-Copy Ring-Buffer Fast-Path + 1:1 Retina Crop + Cold Fallback)
@@ -958,7 +1446,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     ) async throws -> CapturedFrame {
         let clock = ContinuousClock()
         let start = clock.now
-        let excludedKey = excludedAppNames.sorted().joined(separator: ",")
+        let excludedKey = Self.excludedAppsCacheKey(privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames)
         let targetMonitorPoint: CGPoint? = {
             if let wf = preferredWindowFrame, wf.width > 0, wf.height > 0 {
                 return CGPoint(x: wf.midX, y: wf.midY)
@@ -966,178 +1454,347 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             return cursorGlobalPoint
         }()
 
-        // Fast-Path: Lazy on-demand materialization from zero-copy CVPixelBuffer ring buffer (reusing cached
-        // materialized CGImage/JPEG/OCR observations strictly when `rawFrameSeq` matches and the frame is fresh).
-        if !preferActiveWindow, retinaCropCenter == nil {
-            let snapshot: (raw: RawBufferedFrame?, mat: MaterializedFrame?, minTime: CFAbsoluteTime) = lock.withLock {
-                (latestRaw, latestMaterialized, minValidFrameTime)
+        // Fast-Path: Lazy on-demand materialization from zero-copy CVPixelBuffer ring buffer using stream-health
+        // validity (instead of wall-clock TTL), dirty-rect padded ROI OCR when < 25% changed, optional in-memory
+        // active-window crop (which naturally includes overlapping popovers/menus!), and a cached `(maxWidth, jpegData)` slot.
+        if retinaCropCenter == nil {
+            let snapshot: (
+                streamHealthy: Bool,
+                liveBounds: CGRect,
+                raw: RawBufferedFrame?,
+                mat: MaterializedFrame?,
+                dirtyTopLeft: CGRect?,
+                dirtyRequiresFull: Bool
+            ) = lock.withLock {
+                let healthy = (liveStream != nil) && !isStreamSuspended && !isRetargetingDisplay && (awaitingPostActionSince == nil)
+                return (healthy, liveDisplayBounds, latestRaw, latestMaterialized, pendingDirtyNormalizedTopLeft, pendingDirtyRequiresFullOCR)
             }
-            if let raw = snapshot.raw,
-               raw.capturedAt >= snapshot.minTime,
+            if snapshot.streamHealthy,
+               let raw = snapshot.raw,
                raw.excludedAppsKey == excludedKey,
                !raw.logicalBounds.isEmpty,
-               (CFAbsoluteTimeGetCurrent() - raw.capturedAt) < 1.6,
+               raw.logicalBounds == snapshot.liveBounds,
                (targetMonitorPoint == nil || raw.logicalBounds.contains(targetMonitorPoint!)) {
 
-                let matReusable: MaterializedFrame? = {
-                    guard let m = snapshot.mat,
-                          m.capturedAt >= snapshot.minTime,
-                          (CFAbsoluteTimeGetCurrent() - m.capturedAt) < 1.6,
-                          m.privacyEnabled == privacyShieldEnabled,
-                          m.excludedAppsKey == excludedKey,
-                          m.logicalBounds == raw.logicalBounds,
-                          m.rawFrameSeq == raw.rawFrameSeq else {
+                let activeWindowCropRect: CGRect? = {
+                    guard preferActiveWindow else { return nil }
+                    guard let wf = preferredWindowFrame,
+                          wf.width >= 200, wf.height >= 140,
+                          raw.logicalBounds.insetBy(dx: -2, dy: -2).contains(wf) else {
                         return nil
                     }
-                    return m
+                    let clipped = wf.intersection(raw.logicalBounds)
+                    return (!clipped.isNull && clipped.width >= 200 && clipped.height >= 140) ? clipped : nil
                 }()
 
-                let baseImage: CGImage?
-                let baseRedactedCount: Int
-                let baseEncodedSize: CGSize
-                let baseDHash: UInt64
-                var cachedJPEG: Data? = nil
-                var observations: [VNRecognizedTextObservation]? = nil
-                let wasCacheHit: Bool
-
-                if let m = matReusable {
-                    baseImage = m.cgImage
-                    baseRedactedCount = m.redactedCount
-                    baseEncodedSize = m.encodedSize
-                    baseDHash = m.dHash
-                    if abs(m.jpegQuality - jpegQuality) < 0.01 {
-                        cachedJPEG = m.jpegData
-                    }
-                    observations = m.ocrObservations
-                    wasCacheHit = true
-                } else {
-                    var cgOut: CGImage?
-                    if VTCreateCGImageFromCVPixelBuffer(raw.pixelBuffer, options: nil, imageOut: &cgOut) == noErr,
-                       let rawCG = cgOut {
-                        if privacyShieldEnabled {
-                            let res = PrivacyRedactor.redactImageWithObservations(rawCG)
-                            baseImage = res.image
-                            baseRedactedCount = res.redactedCount
-                            observations = res.observations
-                        } else {
-                            baseImage = rawCG
-                            baseRedactedCount = 0
-                            observations = nil
+                if !preferActiveWindow || activeWindowCropRect != nil {
+                    let matReusable: MaterializedFrame? = {
+                        guard let m = snapshot.mat,
+                              m.privacyEnabled == privacyShieldEnabled,
+                              m.excludedAppsKey == excludedKey,
+                              m.logicalBounds == raw.logicalBounds,
+                              m.rawFrameSeq == raw.rawFrameSeq else {
+                            return nil
                         }
-                        baseEncodedSize = CGSize(width: rawCG.width, height: rawCG.height)
-                        baseDHash = raw.dHash
-                        wasCacheHit = false
+                        return m
+                    }()
+
+                    let baseImage: CGImage?
+                    let baseRedactedCount: Int
+                    let baseEncodedSize: CGSize
+                    let baseDHash: UInt64
+                    var cachedJPEG: Data? = matReusable.flatMap { abs($0.jpegQuality - jpegQuality) < 0.01 ? $0.jpegData : nil }
+                    var cachedScaledJPEG: (maxWidth: Int, quality: CGFloat, data: Data)? = matReusable?.scaledJPEG
+                    var observations: [VNRecognizedTextObservation]? = nil
+                    let wasCacheHit: Bool
+
+                    if let m = matReusable {
+                        baseImage = m.cgImage
+                        baseRedactedCount = m.redactedCount
+                        baseEncodedSize = m.encodedSize
+                        baseDHash = m.dHash
+                        observations = m.ocrObservations
+                        wasCacheHit = true
                     } else {
-                        baseImage = nil
-                        baseRedactedCount = 0
-                        baseEncodedSize = .zero
-                        baseDHash = raw.dHash
-                        wasCacheHit = false
-                    }
-                }
-
-                if let baseCG = baseImage {
-                    // Keep the cached ring-buffer image at native 1280px (so OCR & crisp 1280px turns stay sharp),
-                    // while downscaling on demand when a routine turn requests a smaller `maxWidth` (e.g. 1024px).
-                    let needsDownscale = maxWidth >= 320 && Int(baseEncodedSize.width) > maxWidth
-                    let encodeBaseCG = needsDownscale ? Self.downscaleImage(baseCG, maxWidth: maxWidth) : baseCG
-                    let targetEncodedSize = needsDownscale
-                        ? CGSize(width: encodeBaseCG.width, height: encodeBaseCG.height)
-                        : baseEncodedSize
-
-                    let extraBoxes: [CGRect] = privacyShieldEnabled && !secureFieldGlobalRects.isEmpty
-                        ? Self.mapGlobalRectsToBottomLeftImagePixels(
-                            secureFieldGlobalRects,
-                            logicalBounds: raw.logicalBounds,
-                            encodedSize: targetEncodedSize
-                        )
-                        : []
-
-                    var retryMarkerInImage: CGPoint? = nil
-                    if let retryPt = retryClickGlobalPoint,
-                       raw.logicalBounds.contains(retryPt),
-                       raw.logicalBounds.width > 0,
-                       raw.logicalBounds.height > 0 {
-                        let rx = (retryPt.x - raw.logicalBounds.origin.x) * (targetEncodedSize.width / raw.logicalBounds.width)
-                        let ry = (retryPt.y - raw.logicalBounds.origin.y) * (targetEncodedSize.height / raw.logicalBounds.height)
-                        retryMarkerInImage = CGPoint(x: rx, y: ry)
-                    }
-
-                    let mappedBadges = Self.mapSoMBadgesToImageTopLeft(
-                        somBadges,
-                        logicalBounds: raw.logicalBounds,
-                        encodedSize: targetEncodedSize
-                    )
-                    let hasOverlays = !extraBoxes.isEmpty || retryMarkerInImage != nil || !mappedBadges.isEmpty
-                    let finalRedacted = baseRedactedCount + extraBoxes.count
-                    let finalJPEG: Data?
-
-                    if hasOverlays {
-                        // Single-pass merged CGContext for privacy masks, Set-of-Mark badges, and retry crosshair
-                        let overlaid = Self.renderOverlays(
-                            on: encodeBaseCG,
-                            blockedRects: extraBoxes,
-                            retryCrosshairTopLeft: retryMarkerInImage,
-                            somBadgesTopLeft: mappedBadges
-                        )
-                        finalJPEG = Self.encodeJPEG(overlaid, quality: jpegQuality)
-                    } else if needsDownscale {
-                        finalJPEG = Self.encodeJPEG(encodeBaseCG, quality: jpegQuality)
-                    } else if let hitJPEG = cachedJPEG {
-                        finalJPEG = hitJPEG
-                    } else {
-                        let freshJPEG = Self.encodeJPEG(baseCG, quality: jpegQuality)
-                        cachedJPEG = freshJPEG
-                        finalJPEG = freshJPEG
+                        var cgOut: CGImage?
+                        if VTCreateCGImageFromCVPixelBuffer(raw.pixelBuffer, options: nil, imageOut: &cgOut) == noErr,
+                           let rawCG = cgOut {
+                            if privacyShieldEnabled {
+                                if let prevMat = snapshot.mat,
+                                   prevMat.privacyEnabled == true,
+                                   prevMat.excludedAppsKey == excludedKey,
+                                   prevMat.logicalBounds == raw.logicalBounds,
+                                   let prevObs = prevMat.ocrObservations,
+                                   !snapshot.dirtyRequiresFull,
+                                   let dirty = snapshot.dirtyTopLeft,
+                                   let roiRes = Self.redactWithDirtyROI(rawCG: rawCG, previousObservations: prevObs, dirtyTopLeft: dirty) {
+                                    baseImage = roiRes.image
+                                    baseRedactedCount = roiRes.redactedCount
+                                    observations = roiRes.observations
+                                } else {
+                                    let res = PrivacyRedactor.redactImageWithObservations(rawCG)
+                                    baseImage = res.image
+                                    baseRedactedCount = res.redactedCount
+                                    observations = res.observations
+                                }
+                            } else {
+                                baseImage = rawCG
+                                baseRedactedCount = 0
+                                observations = nil
+                            }
+                            baseEncodedSize = CGSize(width: rawCG.width, height: rawCG.height)
+                            baseDHash = raw.dHash
+                            wasCacheHit = false
+                        } else {
+                            baseImage = nil
+                            baseRedactedCount = 0
+                            baseEncodedSize = .zero
+                            baseDHash = raw.dHash
+                            wasCacheHit = false
+                        }
                     }
 
-                    if let finalJPEG {
-                        if !wasCacheHit || (!hasOverlays && !needsDownscale && matReusable?.jpegData == nil) {
-                            let mat = MaterializedFrame(
-                                cgImage: baseCG,
-                                jpegData: cachedJPEG,
-                                jpegQuality: jpegQuality,
-                                ocrObservations: observations,
-                                logicalBounds: raw.logicalBounds,
-                                encodedSize: baseEncodedSize,
-                                dHash: baseDHash,
-                                redactedCount: baseRedactedCount,
-                                capturedAt: raw.capturedAt,
-                                privacyEnabled: privacyShieldEnabled,
-                                excludedAppsKey: raw.excludedAppsKey,
-                                rawFrameSeq: raw.rawFrameSeq
-                            )
-                            lock.withLock {
-                                if mat.capturedAt >= minValidFrameTime {
-                                    latestMaterialized = mat
+                    if let baseCG = baseImage {
+                        let frameID = UUID()
+                        if let cropLogical = activeWindowCropRect {
+                            // Persist the full-display materialized image so subsequent OCR / full-screen calls reuse it.
+                            if !wasCacheHit {
+                                let mat = MaterializedFrame(
+                                    cgImage: baseCG,
+                                    jpegData: nil,
+                                    jpegQuality: jpegQuality,
+                                    scaledJPEG: nil,
+                                    ocrObservations: observations,
+                                    logicalBounds: raw.logicalBounds,
+                                    encodedSize: baseEncodedSize,
+                                    dHash: baseDHash,
+                                    redactedCount: baseRedactedCount,
+                                    capturedAt: raw.capturedAt,
+                                    privacyEnabled: privacyShieldEnabled,
+                                    excludedAppsKey: raw.excludedAppsKey,
+                                    rawFrameSeq: raw.rawFrameSeq
+                                )
+                                lock.withLock {
+                                    if rawFrameSeq == raw.rawFrameSeq && awaitingPostActionSince == nil && liveExcludedKey == raw.excludedAppsKey && !isStreamSuspended {
+                                        latestMaterialized = mat
+                                        pendingDirtyNormalizedTopLeft = nil
+                                        pendingDirtyRequiresFullOCR = false
+                                    }
                                 }
                             }
-                        }
+                            let sx = CGFloat(baseCG.width) / raw.logicalBounds.width
+                            let sy = CGFloat(baseCG.height) / raw.logicalBounds.height
+                            let cropX = max(0, min(baseCG.width - 1, Int(((cropLogical.minX - raw.logicalBounds.minX) * sx).rounded(.down))))
+                            let cropY = max(0, min(baseCG.height - 1, Int(((cropLogical.minY - raw.logicalBounds.minY) * sy).rounded(.down))))
+                            let cropW = max(1, min(baseCG.width - cropX, Int((cropLogical.width * sx).rounded())))
+                            let cropH = max(1, min(baseCG.height - cropY, Int((cropLogical.height * sy).rounded())))
+                            let pixelCrop = CGRect(x: cropX, y: cropY, width: cropW, height: cropH)
+                            if let croppedCG = baseCG.cropping(to: pixelCrop) {
+                                let exactBounds = CGRect(
+                                    x: raw.logicalBounds.minX + CGFloat(cropX) / sx,
+                                    y: raw.logicalBounds.minY + CGFloat(cropY) / sy,
+                                    width: CGFloat(cropW) / sx,
+                                    height: CGFloat(cropH) / sy
+                                )
+                                let needsDownscale = maxWidth >= 320 && croppedCG.width > maxWidth
+                                let encodeBaseCG = needsDownscale ? Self.downscaleImage(croppedCG, maxWidth: maxWidth) : croppedCG
+                                let targetEncodedSize = CGSize(width: encodeBaseCG.width, height: encodeBaseCG.height)
+                                let extraBoxes: [CGRect] = privacyShieldEnabled && !secureFieldGlobalRects.isEmpty
+                                    ? Self.mapGlobalRectsToBottomLeftImagePixels(
+                                        secureFieldGlobalRects,
+                                        logicalBounds: exactBounds,
+                                        encodedSize: targetEncodedSize
+                                    )
+                                    : []
+                                var retryMarkerInImage: CGPoint? = nil
+                                if let retryPt = retryClickGlobalPoint, exactBounds.contains(retryPt), exactBounds.width > 0, exactBounds.height > 0 {
+                                    retryMarkerInImage = CGPoint(
+                                        x: (retryPt.x - exactBounds.origin.x) * (targetEncodedSize.width / exactBounds.width),
+                                        y: (retryPt.y - exactBounds.origin.y) * (targetEncodedSize.height / exactBounds.height)
+                                    )
+                                }
+                                let mappedBadges = Self.mapSoMBadgesToImageTopLeft(somBadges, logicalBounds: exactBounds, encodedSize: targetEncodedSize)
+                                let hasOverlays = !extraBoxes.isEmpty || retryMarkerInImage != nil || !mappedBadges.isEmpty
+                                let finalImage = hasOverlays
+                                    ? Self.renderOverlays(on: encodeBaseCG, blockedRects: extraBoxes, retryCrosshairTopLeft: retryMarkerInImage, somBadgesTopLeft: mappedBadges)
+                                    : encodeBaseCG
+                                if let finalJPEG = Self.encodeJPEG(finalImage, quality: jpegQuality) {
+                                    let cropDHash = Self.computeDHash(croppedCG)
+                                    recordOCRSnapshot(frameID: frameID, cgImage: croppedCG, logicalBounds: exactBounds, observations: nil, dHash: cropDHash)
+                                    var cursorInImage: CGPoint? = nil
+                                    if let cursor = cursorGlobalPoint, exactBounds.contains(cursor), exactBounds.width > 0, exactBounds.height > 0 {
+                                        cursorInImage = CGPoint(
+                                            x: (cursor.x - exactBounds.origin.x) * (targetEncodedSize.width / exactBounds.width),
+                                            y: (cursor.y - exactBounds.origin.y) * (targetEncodedSize.height / exactBounds.height)
+                                        )
+                                    }
+                                    lock.withLock { lastHash = cropDHash }
+                                    let elapsed = start.duration(to: clock.now)
+                                    let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
+                                    return CapturedFrame(
+                                        jpegData: finalJPEG,
+                                        logicalBounds: exactBounds,
+                                        encodedSize: targetEncodedSize,
+                                        dHash: cropDHash,
+                                        captureMs: ms,
+                                        isWindowCrop: true,
+                                        redactedCount: baseRedactedCount + extraBoxes.count,
+                                        cursorInImage: cursorInImage,
+                                        retryMarkerInImage: retryMarkerInImage,
+                                        id: frameID
+                                    )
+                                }
+                            }
+                        } else {
+                            // Keep the cached ring-buffer image at native 1280px (so OCR & crisp 1280px turns stay sharp),
+                            // while caching the most recent downscaled `(maxWidth, jpegData)` slot (e.g. 1280 -> 1024).
+                            let needsDownscale = maxWidth >= 320 && Int(baseEncodedSize.width) > maxWidth
+                            let scaledSlotHit: Data? = {
+                                guard needsDownscale, let slot = cachedScaledJPEG,
+                                      slot.maxWidth == maxWidth,
+                                      abs(slot.quality - jpegQuality) < 0.01 else {
+                                    return nil
+                                }
+                                return slot.data
+                            }()
 
-                        var cursorInImage: CGPoint? = nil
-                        if let cursor = cursorGlobalPoint,
-                           raw.logicalBounds.contains(cursor),
-                           raw.logicalBounds.width > 0,
-                           raw.logicalBounds.height > 0 {
-                            let ix = (cursor.x - raw.logicalBounds.origin.x) * (targetEncodedSize.width / raw.logicalBounds.width)
-                            let iy = (cursor.y - raw.logicalBounds.origin.y) * (targetEncodedSize.height / raw.logicalBounds.height)
-                            cursorInImage = CGPoint(x: ix, y: iy)
-                        }
+                            let targetEncodedSize: CGSize
+                            if needsDownscale {
+                                let sz = Self.aspectPreservingPixelSize(
+                                    logicalSize: baseEncodedSize,
+                                    pointPixelScale: 1.0,
+                                    maxWidth: CGFloat(maxWidth),
+                                    maxLongEdge: CGFloat(max(maxWidth, Int(baseEncodedSize.height)))
+                                )
+                                targetEncodedSize = CGSize(width: sz.width, height: sz.height)
+                            } else {
+                                targetEncodedSize = baseEncodedSize
+                            }
 
-                        lock.withLock { lastHash = baseDHash }
-                        let elapsed = start.duration(to: clock.now)
-                        let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
-                        return CapturedFrame(
-                            jpegData: finalJPEG,
-                            logicalBounds: raw.logicalBounds,
-                            encodedSize: targetEncodedSize,
-                            dHash: baseDHash,
-                            captureMs: ms,
-                            isWindowCrop: false,
-                            redactedCount: finalRedacted,
-                            cursorInImage: cursorInImage,
-                            retryMarkerInImage: retryMarkerInImage
-                        )
+                            let extraBoxes: [CGRect] = privacyShieldEnabled && !secureFieldGlobalRects.isEmpty
+                                ? Self.mapGlobalRectsToBottomLeftImagePixels(
+                                    secureFieldGlobalRects,
+                                    logicalBounds: raw.logicalBounds,
+                                    encodedSize: targetEncodedSize
+                                )
+                                : []
+
+                            var retryMarkerInImage: CGPoint? = nil
+                            if let retryPt = retryClickGlobalPoint,
+                               raw.logicalBounds.contains(retryPt),
+                               raw.logicalBounds.width > 0,
+                               raw.logicalBounds.height > 0 {
+                                let rx = (retryPt.x - raw.logicalBounds.origin.x) * (targetEncodedSize.width / raw.logicalBounds.width)
+                                let ry = (retryPt.y - raw.logicalBounds.origin.y) * (targetEncodedSize.height / raw.logicalBounds.height)
+                                retryMarkerInImage = CGPoint(x: rx, y: ry)
+                            }
+
+                            let mappedBadges = Self.mapSoMBadgesToImageTopLeft(
+                                somBadges,
+                                logicalBounds: raw.logicalBounds,
+                                encodedSize: targetEncodedSize
+                            )
+                            let hasOverlays = !extraBoxes.isEmpty || retryMarkerInImage != nil || !mappedBadges.isEmpty
+                            let finalRedacted = baseRedactedCount + extraBoxes.count
+                            let finalJPEG: Data?
+                            var actualEncodedSize = targetEncodedSize
+                            var didUpdateEncodedCache = false
+
+                            if hasOverlays {
+                                let encodeBaseCG = needsDownscale ? Self.downscaleImage(baseCG, maxWidth: maxWidth) : baseCG
+                                actualEncodedSize = CGSize(width: encodeBaseCG.width, height: encodeBaseCG.height)
+                                let overlaid = Self.renderOverlays(
+                                    on: encodeBaseCG,
+                                    blockedRects: extraBoxes,
+                                    retryCrosshairTopLeft: retryMarkerInImage,
+                                    somBadgesTopLeft: mappedBadges
+                                )
+                                finalJPEG = Self.encodeJPEG(overlaid, quality: jpegQuality)
+                            } else if needsDownscale {
+                                if let hitScaled = scaledSlotHit {
+                                    finalJPEG = hitScaled
+                                } else {
+                                    let encodeBaseCG = Self.downscaleImage(baseCG, maxWidth: maxWidth)
+                                    actualEncodedSize = CGSize(width: encodeBaseCG.width, height: encodeBaseCG.height)
+                                    if let freshScaled = Self.encodeJPEG(encodeBaseCG, quality: jpegQuality) {
+                                        cachedScaledJPEG = (maxWidth: maxWidth, quality: jpegQuality, data: freshScaled)
+                                        didUpdateEncodedCache = true
+                                        finalJPEG = freshScaled
+                                    } else {
+                                        finalJPEG = nil
+                                    }
+                                }
+                            } else if let hitJPEG = cachedJPEG {
+                                finalJPEG = hitJPEG
+                            } else if let freshJPEG = Self.encodeJPEG(baseCG, quality: jpegQuality) {
+                                cachedJPEG = freshJPEG
+                                didUpdateEncodedCache = true
+                                finalJPEG = freshJPEG
+                            } else {
+                                finalJPEG = nil
+                            }
+
+                            if let finalJPEG {
+                                if !wasCacheHit || didUpdateEncodedCache {
+                                    let mat = MaterializedFrame(
+                                        cgImage: baseCG,
+                                        jpegData: cachedJPEG ?? matReusable?.jpegData,
+                                        jpegQuality: (cachedJPEG != nil) ? jpegQuality : (matReusable?.jpegQuality ?? jpegQuality),
+                                        scaledJPEG: cachedScaledJPEG,
+                                        ocrObservations: observations,
+                                        logicalBounds: raw.logicalBounds,
+                                        encodedSize: baseEncodedSize,
+                                        dHash: baseDHash,
+                                        redactedCount: baseRedactedCount,
+                                        capturedAt: raw.capturedAt,
+                                        privacyEnabled: privacyShieldEnabled,
+                                        excludedAppsKey: raw.excludedAppsKey,
+                                        rawFrameSeq: raw.rawFrameSeq
+                                    )
+                                    lock.withLock {
+                                        if rawFrameSeq == raw.rawFrameSeq && awaitingPostActionSince == nil && liveExcludedKey == raw.excludedAppsKey && !isStreamSuspended {
+                                            latestMaterialized = mat
+                                            pendingDirtyNormalizedTopLeft = nil
+                                            pendingDirtyRequiresFullOCR = false
+                                        }
+                                    }
+                                }
+
+                                recordOCRSnapshot(
+                                    frameID: frameID,
+                                    cgImage: baseCG,
+                                    logicalBounds: raw.logicalBounds,
+                                    observations: observations,
+                                    dHash: baseDHash
+                                )
+
+                                var cursorInImage: CGPoint? = nil
+                                if let cursor = cursorGlobalPoint,
+                                   raw.logicalBounds.contains(cursor),
+                                   raw.logicalBounds.width > 0,
+                                   raw.logicalBounds.height > 0 {
+                                    let ix = (cursor.x - raw.logicalBounds.origin.x) * (actualEncodedSize.width / raw.logicalBounds.width)
+                                    let iy = (cursor.y - raw.logicalBounds.origin.y) * (actualEncodedSize.height / raw.logicalBounds.height)
+                                    cursorInImage = CGPoint(x: ix, y: iy)
+                                }
+
+                                lock.withLock { lastHash = baseDHash }
+                                let elapsed = start.duration(to: clock.now)
+                                let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
+                                return CapturedFrame(
+                                    jpegData: finalJPEG,
+                                    logicalBounds: raw.logicalBounds,
+                                    encodedSize: actualEncodedSize,
+                                    dHash: baseDHash,
+                                    captureMs: ms,
+                                    isWindowCrop: false,
+                                    redactedCount: finalRedacted,
+                                    cursorInImage: cursorInImage,
+                                    retryMarkerInImage: retryMarkerInImage,
+                                    id: frameID
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1209,10 +1866,44 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 let appName = targetWin.owningApplication?.applicationName ?? ""
                 let bundleID = targetWin.owningApplication?.bundleIdentifier ?? ""
                 if !(privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames)) {
-                    selectedFilter = SCContentFilter(desktopIndependentWindow: targetWin)
-                    logicalBounds = targetWin.frame
-                    isWindowCrop = true
-                    isSingleWindowCapture = true
+                    let expandedFrame = targetWin.frame.insetBy(dx: -40, dy: -40)
+                    let higherLayerWindows = content.windows.filter { win in
+                        win.owningApplication?.processID == pid
+                            && win.isOnScreen
+                            && win.windowLayer > targetWin.windowLayer
+                            && win.frame.width >= 16
+                            && win.frame.height >= 16
+                            && win.frame.intersects(expandedFrame)
+                    }
+                    if !higherLayerWindows.isEmpty,
+                       let disp = content.displays.first(where: { $0.frame.insetBy(dx: -2, dy: -2).contains(targetWin.frame) })
+                        ?? content.displays.first(where: { $0.frame.contains(CGPoint(x: targetWin.frame.midX, y: targetWin.frame.midY)) }) {
+                        // Prefer display-cropped `sourceRect` when higher-layer popovers/sheets/menus overlap the window
+                        // so those overlays are visible while blocked privacy apps remain excluded.
+                        var unionFrame = targetWin.frame
+                        for win in higherLayerWindows {
+                            unionFrame = unionFrame.union(win.frame)
+                        }
+                        let clipped = unionFrame.intersection(disp.frame)
+                        if !clipped.isNull, clipped.width >= 100, clipped.height >= 80 {
+                            selectedFilter = SCContentFilter(display: disp, excludingApplications: blockedApps, exceptingWindows: [])
+                            logicalBounds = clipped
+                            sourceRectInDisplay = CGRect(
+                                x: clipped.origin.x - disp.frame.origin.x,
+                                y: clipped.origin.y - disp.frame.origin.y,
+                                width: clipped.width,
+                                height: clipped.height
+                            )
+                            isWindowCrop = true
+                            isSingleWindowCapture = false
+                        }
+                    }
+                    if selectedFilter == nil {
+                        selectedFilter = SCContentFilter(desktopIndependentWindow: targetWin)
+                        logicalBounds = targetWin.frame
+                        isWindowCrop = true
+                        isSingleWindowCapture = true
+                    }
                 }
             }
         }
@@ -1236,14 +1927,26 @@ public final class ScreenVisionEngine: @unchecked Sendable {
 
         let config = SCStreamConfiguration()
         if let srcRect = sourceRectInDisplay {
-            // Crisp 1:1 pixel density on local Retina crop
+            // True 2x Retina pixel density for `sourceRect` crops, aspect-preserving (capped at 1280px long edge)
+            // so `scalesToFit = true` never introduces letterbox/pillarbox padding that shifts `toLogicalPoint`.
+            let pixelScale = CGFloat(filter.pointPixelScale)
+            let sz = Self.aspectPreservingPixelSize(
+                logicalSize: srcRect.size,
+                pointPixelScale: pixelScale,
+                maxLongEdge: 1280
+            )
             config.sourceRect = srcRect
-            config.width = max(320, Int(srcRect.width.rounded()))
-            config.height = max(240, Int(srcRect.height.rounded()))
+            config.width = sz.width
+            config.height = sz.height
         } else {
-            let scale = min(1.0, CGFloat(maxWidth) / max(logicalBounds.width, 1))
-            config.width = max(320, Int((logicalBounds.width * scale).rounded()))
-            config.height = max(200, Int((logicalBounds.height * scale).rounded()))
+            let sz = Self.aspectPreservingPixelSize(
+                logicalSize: logicalBounds.size,
+                pointPixelScale: 1.0,
+                maxWidth: CGFloat(maxWidth),
+                maxLongEdge: CGFloat(max(maxWidth, 1280))
+            )
+            config.width = sz.width
+            config.height = sz.height
         }
         if isSingleWindowCapture {
             if #available(macOS 14.2, *) {
@@ -1305,6 +2008,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             throw VisionError.encodeFailed
         }
 
+        let frameID = UUID()
         lock.withLock {
             lastHash = hash
             lastCapturedCache = CachedCaptureImage(
@@ -1316,6 +2020,13 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 ocrObservations: coldObservations
             )
         }
+        recordOCRSnapshot(
+            frameID: frameID,
+            cgImage: baseRedactedImage,
+            logicalBounds: logicalBounds,
+            observations: coldObservations,
+            dHash: hash
+        )
 
         var cursorInImage: CGPoint? = nil
         if let cursor = cursorGlobalPoint, logicalBounds.contains(cursor), logicalBounds.width > 0, logicalBounds.height > 0 {
@@ -1336,7 +2047,8 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             isWindowCrop: isWindowCrop,
             redactedCount: redactedCount,
             cursorInImage: cursorInImage,
-            retryMarkerInImage: retryMarkerInImage
+            retryMarkerInImage: retryMarkerInImage,
+            id: frameID
         )
     }
 
@@ -1385,6 +2097,13 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                c.encodedSize.width >= frame.encodedSize.width {
                 return (c.cgImage, c.redactedCount)
             }
+            if let snap = ocrSnapshotCache.last(where: {
+                $0.frameID == frame.id
+                    && $0.logicalBounds == frame.logicalBounds
+                    && CGFloat($0.cgImage.width) >= frame.encodedSize.width
+            }) {
+                return (snap.cgImage, frame.redactedCount)
+            }
             return nil
         }
         guard let cached else { return nil }
@@ -1410,7 +2129,8 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             isWindowCrop: frame.isWindowCrop,
             redactedCount: max(frame.redactedCount, cached.baseRedactedCount + extraBoxes.count),
             cursorInImage: frame.cursorInImage,
-            retryMarkerInImage: retryMarker
+            retryMarkerInImage: retryMarker,
+            id: frame.id
         )
     }
 
@@ -1433,10 +2153,11 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             }
             return cursorGlobalPoint
         }()
-        let initial: (hasRing: Bool, bounds: CGRect, rawHash: UInt64, seq: UInt64) = lock.withLock {
-            (liveStream != nil, liveDisplayBounds, latestRawHash, rawFrameSeq)
+        let initial: (hasRing: Bool, suspended: Bool, bounds: CGRect, rawHash: UInt64, seq: UInt64, idleSeq: UInt64) = lock.withLock {
+            (liveStream != nil, isStreamSuspended, liveDisplayBounds, latestRawHash, rawFrameSeq, idleEventSeq)
         }
         let ringMatchesDisplay = initial.hasRing
+            && !initial.suspended
             && !initial.bounds.isEmpty
             && (targetPoint == nil || initial.bounds.contains(targetPoint!))
 
@@ -1444,53 +2165,71 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             beginSettleHighFPS()
             defer { endSettleHighFPS() }
 
-            let effectivePollMs = min(pollIntervalMs, 50)
+            let startTime = CFAbsoluteTimeGetCurrent()
+            let maxWaitSec = Double(maxWaitMs) / 1000.0
+            let idleSettleSec = Double(idleSettleMs) / 1000.0
+            let noChangeCapSec = 0.65
+            let deadline = startTime + maxWaitSec
             let baselineHash = (preActionHash != nil && preActionHash != 0) ? preActionHash! : initial.rawHash
             var lastSeq = initial.seq
-            var elapsed: UInt64 = 0
-            var idleMs: UInt64 = 0
+            var lastIdleSeq = initial.idleSeq
+            var lastChangeAt = startTime
             let alreadyChanged = baselineHash != 0 && initial.rawHash != 0 && (initial.rawHash ^ baselineHash).nonzeroBitCount > 2
             var sawChange = alreadyChanged
             var stableHash: UInt64 = alreadyChanged ? initial.rawHash : baselineHash
-            var consecutiveStableFrames = 0
             var continuousMotionFrames = 0
 
-            while elapsed < maxWaitMs && !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: effectivePollMs * 1_000_000)
-                elapsed += effectivePollMs
-                let snap: (hash: UInt64, seq: UInt64) = lock.withLock { (latestRawHash, rawFrameSeq) }
-                // Only advance stability counter when an ACTUAL new compositor frame arrived
-                guard snap.seq != lastSeq else {
-                    idleMs += effectivePollMs
-                    if sawChange && idleMs >= idleSettleMs { return }
-                    if !sawChange && elapsed >= 650 { return }
-                    continue
+            while !Task.isCancelled {
+                let now = CFAbsoluteTimeGetCurrent()
+                if now >= deadline { return }
+                let waitUntil = sawChange
+                    ? min(deadline, lastChangeAt + idleSettleSec)
+                    : min(deadline, startTime + noChangeCapSec)
+                if now >= waitUntil { return }
+                let waitNs = UInt64(max(1_000_000, ((waitUntil - now) * 1_000_000_000.0).rounded()))
+                await waitForNextStreamEvent(afterSeq: lastSeq, afterIdleSeq: lastIdleSeq, timeoutNs: waitNs)
+                if Task.isCancelled { return }
+
+                let snap: (hasRing: Bool, suspended: Bool, hash: UInt64, seq: UInt64, idleSeq: UInt64, hasDirty: Bool) = lock.withLock {
+                    (liveStream != nil, isStreamSuspended, latestRawHash, rawFrameSeq, idleEventSeq, pendingDirtyNormalizedTopLeft != nil)
                 }
-                idleMs = 0
-                lastSeq = snap.seq
-                if !sawChange {
-                    if baselineHash != 0 && (snap.hash ^ baselineHash).nonzeroBitCount > 2 {
-                        sawChange = true
-                        stableHash = snap.hash
-                        consecutiveStableFrames = 0
-                        continuousMotionFrames = 0
-                    } else if elapsed >= 650 {
-                        return
-                    }
-                } else {
-                    if (snap.hash ^ stableHash).nonzeroBitCount <= 2 {
-                        consecutiveStableFrames += 1
-                        if consecutiveStableFrames >= 1 {
+                guard snap.hasRing && !snap.suspended else { return }
+
+                let afterNow = CFAbsoluteTimeGetCurrent()
+                if snap.seq != lastSeq {
+                    lastSeq = snap.seq
+                    lastIdleSeq = snap.idleSeq
+                    if !sawChange {
+                        let hashChanged = baselineHash != 0 && (snap.hash ^ baselineHash).nonzeroBitCount > 2
+                        let dirtyChanged = snap.hasDirty && baselineHash != 0 && snap.hash != baselineHash
+                        if hashChanged || dirtyChanged {
+                            sawChange = true
+                            stableHash = snap.hash
+                            lastChangeAt = afterNow
+                            continuousMotionFrames = 0
+                        } else if afterNow >= startTime + noChangeCapSec {
                             return
                         }
                     } else {
-                        stableHash = snap.hash
-                        consecutiveStableFrames = 0
-                        continuousMotionFrames += 1
-                        // Cap cleanly when live video / animations mutate every compositor frame
-                        if continuousMotionFrames >= 4 {
+                        if (snap.hash ^ stableHash).nonzeroBitCount <= 2 {
                             return
+                        } else {
+                            stableHash = snap.hash
+                            lastChangeAt = afterNow
+                            continuousMotionFrames += 1
+                            // Cap cleanly when live video / animations mutate every compositor frame
+                            if continuousMotionFrames >= 4 {
+                                return
+                            }
                         }
+                    }
+                } else if snap.idleSeq != lastIdleSeq {
+                    lastIdleSeq = snap.idleSeq
+                    // Compositor explicitly confirmed no pixel changes via `SCFrameStatus.idle`.
+                    if sawChange { return }
+                    let minNoOpWait = min(Double(initialDelayMs) / 1000.0, 0.18)
+                    if afterNow - startTime >= minNoOpWait {
+                        return
                     }
                 }
             }
@@ -1585,12 +2324,13 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         }
     }
 
-    /// Returns global top-left logical OCR text-line boxes for `frame` by reusing cached Vision observations
-    /// (~0.2 ms when Privacy Shield already ran OCR on that exact frame, or one fast ANE pass otherwise).
-    /// Returns `[]` if the cached image no longer matches `frame` (never snaps against a mismatched live frame).
-    public func textLineRects(for frame: CapturedFrame, privacyShieldEnabled: Bool = true) -> [OCRHit] {
-        guard frame.logicalBounds.width > 0, frame.logicalBounds.height > 0 else { return [] }
-        let matched: (cgImage: CGImage, observations: [VNRecognizedTextObservation]?)? = lock.withLock {
+    private func lookupCachedImageAndObservations(
+        for frame: CapturedFrame
+    ) -> (cgImage: CGImage, observations: [VNRecognizedTextObservation]?)? {
+        lock.withLock {
+            if let snap = ocrSnapshotCache.last(where: { $0.frameID == frame.id && $0.logicalBounds == frame.logicalBounds }) {
+                return (snap.cgImage, snap.observations)
+            }
             if let m = latestMaterialized,
                m.dHash == frame.dHash,
                m.logicalBounds == frame.logicalBounds {
@@ -1603,23 +2343,30 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             }
             return nil
         }
-        guard let matched else { return [] }
+    }
+
+    /// Returns global top-left logical OCR text-line boxes for `frame` by reusing cached Vision observations
+    /// (~0.2 ms when Privacy Shield already ran OCR on that exact frame, or one fast ANE pass otherwise).
+    /// Checks the frame-ID-keyed 2-entry `ocrSnapshotCache` first so it still succeeds right after
+    /// `invalidateBufferedFrame()` invalidates the live ring buffer!
+    public func textLineRects(for frame: CapturedFrame, privacyShieldEnabled: Bool = true) -> [OCRHit] {
+        guard frame.logicalBounds.width > 0, frame.logicalBounds.height > 0 else { return [] }
+        guard let matched = lookupCachedImageAndObservations(for: frame) else { return [] }
 
         let observations: [VNRecognizedTextObservation]
         if let cachedObs = matched.observations {
             observations = cachedObs
         } else {
-            var fresh: [VNRecognizedTextObservation] = []
-            let req = VNRecognizeTextRequest { request, _ in
-                if let results = request.results as? [VNRecognizedTextObservation] {
-                    fresh = results
-                }
-            }
+            let req = VNRecognizeTextRequest()
             req.recognitionLevel = .fast
             req.usesLanguageCorrection = false
             let handler = VNImageRequestHandler(cgImage: matched.cgImage, options: [:])
             try? handler.perform([req])
+            let fresh = (req.results as? [VNRecognizedTextObservation]) ?? []
             observations = fresh
+            if !fresh.isEmpty {
+                updateOCRSnapshotObservations(frameID: frame.id, observations: fresh)
+            }
         }
         guard !observations.isEmpty else { return [] }
 
@@ -1643,11 +2390,161 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         return hits
     }
 
+    /// Exact substring OCR lookup for annotations on `frame` using cached observations (`PrivacyRedactor.searchObservations`)
+    /// with an `.accurate` Vision fallback on miss (scoped to a local crop around `nearLogicalPoint` when provided).
+    /// Returns the global top-left logical bounding rect if within `maxDistance`.
+    public func findSubstringRect(
+        _ query: String,
+        in frame: CapturedFrame,
+        nearLogicalPoint: CGPoint?,
+        maxDistance: CGFloat = 160,
+        privacyShieldEnabled: Bool = true,
+        excludedAppNames: Set<String> = []
+    ) -> CGRect? {
+        _ = excludedAppNames
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, frame.logicalBounds.width > 0, frame.logicalBounds.height > 0 else { return nil }
+        guard let matched = lookupCachedImageAndObservations(for: frame) else { return nil }
+
+        func acceptIfNear(_ hit: OCRHit?) -> CGRect? {
+            guard let hit else { return nil }
+            if let near = nearLogicalPoint, maxDistance > 0 {
+                guard hypot(hit.center.x - near.x, hit.center.y - near.y) <= maxDistance else { return nil }
+            }
+            return hit.frame
+        }
+
+        if let cachedObs = matched.observations {
+            let hit = PrivacyRedactor.searchObservations(
+                cachedObs,
+                query: q,
+                logicalBounds: frame.logicalBounds,
+                privacyShieldEnabled: privacyShieldEnabled,
+                nearPoint: nearLogicalPoint
+            )
+            if let rect = acceptIfNear(hit) { return rect }
+        } else {
+            let fastReq = VNRecognizeTextRequest()
+            fastReq.recognitionLevel = .fast
+            fastReq.usesLanguageCorrection = false
+            let handler = VNImageRequestHandler(cgImage: matched.cgImage, options: [:])
+            if (try? handler.perform([fastReq])) != nil {
+                let fresh = (fastReq.results as? [VNRecognizedTextObservation]) ?? []
+                if !fresh.isEmpty {
+                    updateOCRSnapshotObservations(frameID: frame.id, observations: fresh)
+                    let hit = PrivacyRedactor.searchObservations(
+                        fresh,
+                        query: q,
+                        logicalBounds: frame.logicalBounds,
+                        privacyShieldEnabled: privacyShieldEnabled,
+                        nearPoint: nearLogicalPoint
+                    )
+                    if let rect = acceptIfNear(hit) { return rect }
+                }
+            }
+        }
+
+        // Accurate fallback on miss: crop around `nearLogicalPoint` when available for speed and local disambiguation.
+        if let near = nearLogicalPoint, frame.logicalBounds.contains(near) {
+            let radius = max(maxDistance + 80, 260)
+            let roiLogical = CGRect(x: near.x - radius, y: near.y - radius, width: radius * 2, height: radius * 2)
+                .intersection(frame.logicalBounds)
+            if !roiLogical.isNull, roiLogical.width >= 32, roiLogical.height >= 24 {
+                let sx = CGFloat(matched.cgImage.width) / frame.logicalBounds.width
+                let sy = CGFloat(matched.cgImage.height) / frame.logicalBounds.height
+                let px = max(0, min(matched.cgImage.width - 1, Int(((roiLogical.minX - frame.logicalBounds.minX) * sx).rounded(.down))))
+                let py = max(0, min(matched.cgImage.height - 1, Int(((roiLogical.minY - frame.logicalBounds.minY) * sy).rounded(.down))))
+                let pw = max(1, min(matched.cgImage.width - px, Int((roiLogical.width * sx).rounded())))
+                let ph = max(1, min(matched.cgImage.height - py, Int((roiLogical.height * sy).rounded())))
+                if let cropped = matched.cgImage.cropping(to: CGRect(x: px, y: py, width: pw, height: ph)) {
+                    let exactBounds = CGRect(
+                        x: frame.logicalBounds.minX + CGFloat(px) / sx,
+                        y: frame.logicalBounds.minY + CGFloat(py) / sy,
+                        width: CGFloat(pw) / sx,
+                        height: CGFloat(ph) / sy
+                    )
+                    let accHit = try? PrivacyRedactor.findNonSecretText(
+                        q,
+                        in: cropped,
+                        logicalBounds: exactBounds,
+                        privacyShieldEnabled: privacyShieldEnabled,
+                        nearPoint: near,
+                        recognitionLevel: .accurate
+                    )
+                    if let rect = acceptIfNear(accHit) { return rect }
+                }
+            }
+        }
+
+        let fullAccHit = try? PrivacyRedactor.findNonSecretText(
+            q,
+            in: matched.cgImage,
+            logicalBounds: frame.logicalBounds,
+            privacyShieldEnabled: privacyShieldEnabled,
+            nearPoint: nearLogicalPoint,
+            recognitionLevel: .accurate
+        )
+        return acceptIfNear(fullAccHit)
+    }
+
+    /// Detects the tightest UI rectangle/card/image near `nearLogicalPoint` in `frame` using `VNDetectRectanglesRequest`
+    /// (for snapping annotations onto non-text shapes). Returns global top-left logical rect.
+    public func detectRectangleRect(
+        nearLogicalPoint: CGPoint,
+        in frame: CapturedFrame,
+        maxDistance: CGFloat = 180
+    ) -> CGRect? {
+        let bounds = frame.logicalBounds
+        guard bounds.width > 0, bounds.height > 0, bounds.contains(nearLogicalPoint) else { return nil }
+        guard let matched = lookupCachedImageAndObservations(for: frame) else { return nil }
+
+        let req = VNDetectRectanglesRequest()
+        req.maximumObservations = 12
+        req.minimumConfidence = 0.5
+        req.minimumSize = 0.03
+        req.minimumAspectRatio = 0.15
+        req.quadratureTolerance = 25.0
+
+        let handler = VNImageRequestHandler(cgImage: matched.cgImage, options: [:])
+        guard (try? handler.perform([req])) != nil,
+              let results = req.results as? [VNRectangleObservation],
+              !results.isEmpty else {
+            return nil
+        }
+
+        let frameArea = bounds.width * bounds.height
+        var containing: [CGRect] = []
+        var nearby: [(rect: CGRect, dist: CGFloat)] = []
+        for obs in results {
+            let bb = obs.boundingBox
+            let rect = CGRect(
+                x: bounds.origin.x + bb.origin.x * bounds.width,
+                y: bounds.origin.y + (1.0 - bb.origin.y - bb.height) * bounds.height,
+                width: bb.width * bounds.width,
+                height: bb.height * bounds.height
+            )
+            guard rect.width >= 16, rect.height >= 16 else { continue }
+            guard rect.width * rect.height <= frameArea * 0.90 else { continue }
+            if rect.contains(nearLogicalPoint) {
+                containing.append(rect)
+            } else if maxDistance > 0 {
+                let d = hypot(rect.midX - nearLogicalPoint.x, rect.midY - nearLogicalPoint.y)
+                if d <= maxDistance {
+                    nearby.append((rect, d))
+                }
+            }
+        }
+        if let tightest = containing.min(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+            return tightest
+        }
+        return nearby.min(by: { $0.dist < $1.dist })?.rect
+    }
+
     private static func downscaleImage(_ image: CGImage, maxWidth: Int) -> CGImage {
         guard maxWidth >= 320, image.width > maxWidth else { return image }
         let scale = CGFloat(maxWidth) / CGFloat(image.width)
-        let newW = max(320, Int((CGFloat(image.width) * scale).rounded()))
-        let newH = max(200, Int((CGFloat(image.height) * scale).rounded()))
+        let newW = max(2, Int((CGFloat(image.width) * scale).rounded()))
+        let newH = max(2, Int((CGFloat(image.height) * scale).rounded()))
         let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
         let fallbackCS = CGColorSpaceCreateDeviceRGB()
         let ctx = CGContext(
@@ -1886,27 +2783,34 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         nearPoint cursor: CGPoint? = nil,
         windowFrame: CGRect? = nil,
         privacyShieldEnabled: Bool = true,
-        excludedAppNames: Set<String> = []
+        excludedAppNames: Set<String> = [],
+        allowAccurateFallback: Bool = true
     ) async throws -> OCRHit? {
-        let excludedKey = excludedAppNames.sorted().joined(separator: ",")
+        let excludedKey = Self.excludedAppsCacheKey(privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames)
         let targetMonitorPoint: CGPoint? = {
             if let wf = windowFrame, wf.width > 0, wf.height > 0 {
                 return CGPoint(x: wf.midX, y: wf.midY)
             }
             return cursor
         }()
-        let snap: (raw: RawBufferedFrame?, mat: MaterializedFrame?, minTime: CFAbsoluteTime, rawSeq: UInt64) = lock.withLock {
-            (latestRaw, latestMaterialized, minValidFrameTime, rawFrameSeq)
+        let snap: (
+            streamHealthy: Bool,
+            liveBounds: CGRect,
+            raw: RawBufferedFrame?,
+            mat: MaterializedFrame?,
+            rawSeq: UInt64
+        ) = lock.withLock {
+            let healthy = (liveStream != nil) && !isStreamSuspended && !isRetargetingDisplay && (awaitingPostActionSince == nil)
+            return (healthy, liveDisplayBounds, latestRaw, latestMaterialized, rawFrameSeq)
         }
-        let now = CFAbsoluteTimeGetCurrent()
         var triedFastRing = false
 
-        if let m = snap.mat,
-           m.capturedAt >= snap.minTime,
+        if snap.streamHealthy,
+           let m = snap.mat,
            m.rawFrameSeq == snap.rawSeq,
            m.privacyEnabled == privacyShieldEnabled,
            m.excludedAppsKey == excludedKey,
-           (now - m.capturedAt) < 0.8,
+           m.logicalBounds == snap.liveBounds,
            (targetMonitorPoint == nil || m.logicalBounds.contains(targetMonitorPoint!)) {
             triedFastRing = true
             if let cachedObs = m.ocrObservations {
@@ -1929,11 +2833,11 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             ) {
                 return hit
             }
-        } else if let raw = snap.raw,
-                  raw.capturedAt >= snap.minTime,
+        } else if snap.streamHealthy,
+                  let raw = snap.raw,
                   raw.excludedAppsKey == excludedKey,
                   !raw.logicalBounds.isEmpty,
-                  (now - raw.capturedAt) < 0.8,
+                  raw.logicalBounds == snap.liveBounds,
                   (targetMonitorPoint == nil || raw.logicalBounds.contains(targetMonitorPoint!)) {
             var cgOut: CGImage?
             if VTCreateCGImageFromCVPixelBuffer(raw.pixelBuffer, options: nil, imageOut: &cgOut) == noErr,
@@ -1950,6 +2854,10 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                     return hit
                 }
             }
+        }
+
+        if triedFastRing && !allowAccurateFallback {
+            return nil
         }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -1986,6 +2894,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 return fastHit
             }
         }
+        guard allowAccurateFallback else { return nil }
         return try PrivacyRedactor.findNonSecretText(
             query,
             in: cgImage,
@@ -2040,23 +2949,15 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         return data as Data
     }
 
-    /// ~15 µs strided BGRA luma 9×8 dHash directly on a locked `CVPixelBuffer` (zero heap allocation, zero `CGContext`).
-    public static func computeDHash(pixelBuffer: CVPixelBuffer) -> UInt64 {
-        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else {
-            return 0
-        }
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        guard width >= 9, height >= 8 else { return 0 }
-        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
-            return 0
-        }
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let baseAddr = CVPixelBufferGetBaseAddress(pixelBuffer) else { return 0 }
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        guard bytesPerRow >= width * 4 else { return 0 }
-        let bytes = baseAddr.assumingMemoryBound(to: UInt8.self)
-
+    /// Shared top-down 32BGRA strided 9×8 luma dHash kernel (2×2 sub-samples per cell, `(29*B + 150*G + 77*R) >> 8`,
+    /// bit set when `prevLuma > currLuma` -> bright-left to dark-right yields `UInt64.max`, reversed yields `0`).
+    private static func computeDHash(
+        bgraBytes bytes: UnsafePointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) -> UInt64 {
+        guard width >= 9, height >= 8, bytesPerRow >= width * 4 else { return 0 }
         let gw = 9
         let gh = 8
         var hash: UInt64 = 0
@@ -2094,35 +2995,82 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         return hash
     }
 
-    public static func computeDHash(_ image: CGImage) -> UInt64 {
-        let w = 9, h = 8
-        var pixels = [UInt8](repeating: 0, count: w * h)
-        let colorSpace = CGColorSpaceCreateDeviceGray()
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else {
+    /// ~15 µs strided BGRA luma 9×8 dHash directly on a locked `CVPixelBuffer` (zero heap allocation, zero `CGContext`).
+    public static func computeDHash(pixelBuffer: CVPixelBuffer) -> UInt64 {
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else {
             return 0
         }
-        ctx.interpolationQuality = .low
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-
-        var hash: UInt64 = 0
-        var bit: UInt64 = 1
-        for y in 0..<h {
-            for x in 0..<(w - 1) {
-                if pixels[y * w + x] > pixels[y * w + x + 1] {
-                    hash |= bit
-                }
-                bit <<= 1
-            }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width >= 9, height >= 8 else { return 0 }
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
+            return 0
         }
-        return hash
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let baseAddr = CVPixelBufferGetBaseAddress(pixelBuffer) else { return 0 }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard bytesPerRow >= width * 4 else { return 0 }
+        return computeDHash(
+            bgraBytes: baseAddr.assumingMemoryBound(to: UInt8.self),
+            width: width,
+            height: height,
+            bytesPerRow: bytesPerRow
+        )
+    }
+
+    /// Unified 9×8 dHash for `CGImage` sharing the exact same strided BGRA luma kernel as `computeDHash(pixelBuffer:)`
+    /// (preserving `image.colorSpace` when RGB so identical pixels yield bit-for-bit identical hashes, and cleanly
+    /// honoring `CGImage.cropping(to:)` sub-image offsets).
+    public static func computeDHash(_ image: CGImage) -> UInt64 {
+        let srcW = image.width
+        let srcH = image.height
+        guard srcW >= 9, srcH >= 8 else { return 0 }
+
+        let targetW: Int
+        let targetH: Int
+        let maxPixels = 4_194_304
+        if srcW * srcH <= maxPixels {
+            targetW = srcW
+            targetH = srcH
+        } else {
+            let scale = sqrt(Double(maxPixels) / Double(srcW * srcH))
+            targetW = max(9, Int((Double(srcW) * scale).rounded()))
+            targetH = max(8, Int((Double(srcH) * scale).rounded()))
+        }
+
+        let bytesPerRow = targetW * 4
+        var bgra = [UInt8](repeating: 0, count: bytesPerRow * targetH)
+        let fallbackCS = CGColorSpaceCreateDeviceRGB()
+        let preferredCS: CGColorSpace = {
+            if let cs = image.colorSpace, cs.model == .rgb { return cs }
+            return fallbackCS
+        }()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+
+        return bgra.withUnsafeMutableBufferPointer { buf -> UInt64 in
+            guard let base = buf.baseAddress else { return 0 }
+            let ctx = CGContext(
+                data: base,
+                width: targetW,
+                height: targetH,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: preferredCS,
+                bitmapInfo: bitmapInfo
+            ) ?? CGContext(
+                data: base,
+                width: targetW,
+                height: targetH,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: fallbackCS,
+                bitmapInfo: bitmapInfo
+            )
+            guard let ctx else { return 0 }
+            ctx.interpolationQuality = (targetW == srcW && targetH == srcH) ? .none : .low
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            return computeDHash(bgraBytes: UnsafePointer(base), width: targetW, height: targetH, bytesPerRow: bytesPerRow)
+        }
     }
 
     /// C4: Fast local 160×160 ROI dHash directly on a `CVPixelBuffer` around a top-left pixel center (zero allocation).

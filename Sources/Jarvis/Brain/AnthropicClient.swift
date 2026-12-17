@@ -8,6 +8,9 @@ import Foundation
 public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
     public static let shared = AnthropicClient()
 
+    /// Standard Anthropic ephemeral message-breakpoint prompt cache TTL (5 minutes).
+    public nonisolated static let messageCacheTTLSeconds: TimeInterval = 300
+
     private static let endpointURL = URL(string: "https://api.anthropic.com/v1/messages")!
     private let session: URLSession = LLMNetworking.makeHardenedSession(requestTimeout: 30, resourceTimeout: 60)
 

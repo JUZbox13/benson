@@ -52,6 +52,14 @@ public enum STTProviderMode: String, CaseIterable, Identifiable, Codable, Sendab
     }
 }
 
+/// Tri-state outcome for post-VAD STT refinement so callers distinguish genuine silence / filtered
+/// Whisper hallucinations from backend unavailability, missing keys, non-2xx responses, or errors.
+public enum TranscriptionOutcome: Sendable, Equatable {
+    case text(String, latencyMs: Int)
+    case emptySilence(latencyMs: Int)
+    case unavailable
+}
+
 /// Hardened, zero-RAM hybrid cloud transcription client for OpenAI (`gpt-4o-mini-transcribe`):
 /// - Local Apple Speech + VAD handles wake-word detection and endpointing; ONLY the short 2–6s command
 ///   clip is uploaded for ultra-accurate proper-noun transcription (e.g. names, brands, accents).
@@ -69,20 +77,20 @@ public final class CloudSTTClient: @unchecked Sendable {
         LLMNetworking.prewarm(url: url, session: session)
     }
 
-    /// Transcribe a 16 kHz mono 16-bit PCM speech clip via Groq or OpenAI. Returns `nil` on error/timeout
-    /// so the caller seamlessly falls back to the local transcript.
-    public func transcribe(
+    /// Transcribe a 16 kHz mono 16-bit PCM speech clip via Groq or OpenAI, distinguishing
+    /// `.emptySilence` (model ran and returned empty text or a filtered hallucination) from `.unavailable`.
+    public func transcribeOutcome(
         pcm16k: [Int16],
         mode: STTProviderMode,
         apiKey: String,
         wakeWord: String = "benson",
         contextPrompt: String? = nil
-    ) async -> (text: String, latencyMs: Int)? {
+    ) async -> TranscriptionOutcome {
         guard let url = mode.endpointURL,
               let model = mode.modelID,
               !apiKey.isEmpty,
               pcm16k.count >= 3_200 else { // at least 200 ms of audio
-            return nil
+            return .unavailable
         }
 
         let clock = ContinuousClock()
@@ -113,17 +121,36 @@ public final class CloudSTTClient: @unchecked Sendable {
         do {
             let (data, response) = try await session.data(for: req)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200..<300).contains(status),
-                  let text = Self.parseTranscriptionResponse(data),
-                  !text.isEmpty else {
-                return nil
+            guard (200..<300).contains(status) else {
+                return .unavailable
             }
             let elapsed = start.duration(to: clock.now)
             let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
-            return (text, ms)
+            return Self.parseTranscriptionOutcome(data, latencyMs: ms)
         } catch {
-            return nil
+            return .unavailable
         }
+    }
+
+    /// Transcribe a 16 kHz mono 16-bit PCM speech clip via Groq or OpenAI. Returns `nil` on error/timeout
+    /// or empty silence so legacy callers keep their existing optional contract.
+    public func transcribe(
+        pcm16k: [Int16],
+        mode: STTProviderMode,
+        apiKey: String,
+        wakeWord: String = "benson",
+        contextPrompt: String? = nil
+    ) async -> (text: String, latencyMs: Int)? {
+        if case .text(let text, let latencyMs) = await transcribeOutcome(
+            pcm16k: pcm16k,
+            mode: mode,
+            apiKey: apiKey,
+            wakeWord: wakeWord,
+            contextPrompt: contextPrompt
+        ) {
+            return (text, latencyMs)
+        }
+        return nil
     }
 
     // MARK: - Pure Helpers (Tested)
@@ -134,7 +161,8 @@ public final class CloudSTTClient: @unchecked Sendable {
         wakeWord: String,
         memorySnippet: String?,
         frontmostApp: String?,
-        extraTerms: [String] = []
+        extraTerms: [String] = [],
+        windowTitle: String? = nil
     ) -> String {
         let cleanWake = wakeWord.trimmingCharacters(in: .whitespacesAndNewlines)
         var parts: [String] = ["Voice command for \(cleanWake.isEmpty ? "Benson" : cleanWake), a macOS assistant."]
@@ -147,7 +175,9 @@ public final class CloudSTTClient: @unchecked Sendable {
             wakeWord: cleanWake,
             memorySnippet: memorySnippet,
             frontmostApp: frontmostApp,
-            maxTerms: 28
+            maxTerms: 28,
+            windowTitle: windowTitle,
+            extraTerms: extraTerms
         ) + extraTerms
         for raw in candidates {
             let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -265,17 +295,28 @@ public final class CloudSTTClient: @unchecked Sendable {
         return body
     }
 
-    public static func parseTranscriptionResponse(_ data: Data) -> String? {
+    /// Parses a 2xx transcription JSON body into `.text`, `.emptySilence` (empty text or classic
+    /// Whisper silence hallucination like `"Thank you."`), or `.unavailable` (malformed JSON / missing `"text"`).
+    public static func parseTranscriptionOutcome(_ data: Data, latencyMs: Int = 0) -> TranscriptionOutcome {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let raw = obj["text"] as? String else {
-            return nil
+            return .unavailable
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         // Filter classic Whisper silence hallucinations ("Thank you.", "Thanks for watching.", ".")
         let low = trimmed.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
         let hallucinations: Set<String> = ["", "you", "thank you", "thanks for watching", "bye", "mbc"]
-        if hallucinations.contains(low) { return nil }
-        return trimmed
+        if hallucinations.contains(low) {
+            return .emptySilence(latencyMs: latencyMs)
+        }
+        return .text(trimmed, latencyMs: latencyMs)
+    }
+
+    public static func parseTranscriptionResponse(_ data: Data) -> String? {
+        if case .text(let trimmed, _) = parseTranscriptionOutcome(data, latencyMs: 0) {
+            return trimmed
+        }
+        return nil
     }
 
     /// Cleanly strip wake word & leading/trailing punctuation from a refined (OpenAI / Parakeet) transcript.

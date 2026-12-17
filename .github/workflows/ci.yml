@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    # GitHub Actions `macos-latest` runners are Apple Silicon (arm64).
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Print Swift version
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test
+
+      - name: MCP initialize smoke test
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          RESP="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | .build/debug/Jarvis --mcp)"
+          echo "$RESP"
+          printf '%s' "$RESP" | grep -q '"protocolVersion"'

@@ -39,6 +39,7 @@ public final class HUDOverlayController {
     private var measuredReplyCardSize: CGSize = .zero
     private var lastSampledReplyRect: CGRect?
     private var isReplyHovered: Bool = false
+    private var replyDodgeDepth: Int = 0
     private var primaryScreenHeight: CGFloat = 0
     private var observer: NSObjectProtocol?
     private var appSwitchObserver: NSObjectProtocol?
@@ -63,6 +64,7 @@ public final class HUDOverlayController {
             replyPanel = nil
             measuredReplyCardSize = .zero
             lastSampledReplyRect = nil
+            replyDodgeDepth = 0
             if isReplyHovered {
                 isReplyHovered = false
                 onReplyHoverChanged?(false)
@@ -259,6 +261,31 @@ public final class HUDOverlayController {
         syncReplyPanelFromCurrentState(appState: appState)
     }
 
+    /// Parses inline-only Markdown (bold, italic, inline code, strikethrough) while stripping every `.link` attribute
+    /// so untrusted screen/web content can never inject clickable links into the reply card.
+    public nonisolated static func safeMarkdownAttributedString(from text: String) -> AttributedString {
+        guard var attr = try? AttributedString(
+            markdown: text,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace
+            )
+        ) else {
+            return AttributedString(text)
+        }
+        let linkRanges = attr.runs.compactMap { $0.link != nil ? $0.range : nil }
+        for range in linkRanges {
+            attr[range].link = nil
+        }
+        return attr
+    }
+
+    internal nonisolated static func plainTextForMeasurement(_ text: String) -> String {
+        guard text.contains("*") || text.contains("_") || text.contains("`") || text.contains("[") || text.contains("~") else {
+            return text
+        }
+        return String(safeMarkdownAttributedString(from: text).characters)
+    }
+
     /// Synchronously determines whether a reply card body will exceed `maxBodyHeight` at `maxCardWidth`,
     /// avoiding async `GeometryReader`/`PreferenceKey` loops that can lock short cards at the max height.
     public static func shouldScrollReplyBody(
@@ -266,12 +293,13 @@ public final class HUDOverlayController {
         maxCardWidth: CGFloat = 350,
         maxBodyHeight: CGFloat = 280
     ) -> Bool {
-        guard !text.isEmpty else { return false }
-        let isCompactSingleLine = text.count <= 44 && !text.contains("\n")
+        let measuredText = plainTextForMeasurement(text)
+        guard !measuredText.isEmpty else { return false }
+        let isCompactSingleLine = measuredText.count <= 44 && !measuredText.contains("\n")
         if isCompactSingleLine { return false }
 
-        let lines = text.components(separatedBy: "\n")
-        let hasStructuredHeader = text.contains("\n") && lines.count >= 2 && !(lines.first?.isEmpty ?? true)
+        let lines = measuredText.components(separatedBy: "\n")
+        let hasStructuredHeader = measuredText.contains("\n") && lines.count >= 2 && !(lines.first?.isEmpty ?? true)
         let innerWidth = max(1, maxCardWidth - 32)
         let constraint = CGSize(width: innerWidth, height: .greatestFiniteMagnitude)
         let style = NSMutableParagraphStyle()
@@ -293,10 +321,59 @@ public final class HUDOverlayController {
             return (headerHeight + 4 + bodyHeight) > maxBodyHeight
         } else {
             let font = NSFont.systemFont(ofSize: 13.8, weight: .medium)
-            let attr = NSAttributedString(string: text, attributes: [.font: font, .paragraphStyle: style])
+            let attr = NSAttributedString(string: measuredText, attributes: [.font: font, .paragraphStyle: style])
             let height = ceil(attr.boundingRect(with: constraint, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height)
             return height > maxBodyHeight
         }
+    }
+
+    private var visibleReplyCGFrame: CGRect? {
+        guard let panel = replyPanel, panel.isVisible else { return nil }
+        let primaryH = primaryScreenHeight > 0
+            ? primaryScreenHeight
+            : (NSScreen.screens.first?.frame.height ?? 0)
+        guard primaryH > 0 else { return nil }
+        let f = panel.frame
+        let pad = Self.replyShadowPad
+        return CGRect(
+            x: f.origin.x + pad,
+            y: primaryH - f.origin.y - f.height + pad,
+            width: max(1, f.width - pad * 2),
+            height: max(1, f.height - pad * 2)
+        )
+    }
+
+    /// True if a global macOS top-left point lands on (or within `padding` of) the visible reply panel.
+    public func overlapsReplyPanel(_ pt: CGPoint, padding: CGFloat = 24) -> Bool {
+        guard let rect = visibleReplyCGFrame else { return false }
+        return rect.insetBy(dx: -padding, dy: -padding).contains(pt)
+    }
+
+    /// Instantly makes the reply panel click-through while executing `body` if `point` overlaps it,
+    /// restoring interactivity in `defer` when a reply is still visible.
+    public func withTemporaryDodge<T>(
+        for point: CGPoint,
+        padding: CGFloat = 24,
+        _ body: @MainActor () async -> T
+    ) async -> T {
+        guard overlapsReplyPanel(point, padding: padding),
+              let panel = replyPanel, panel.isVisible else {
+            return await body()
+        }
+        replyDodgeDepth += 1
+        panel.ignoresMouseEvents = true
+        defer {
+            replyDodgeDepth = max(0, replyDodgeDepth - 1)
+            if replyDodgeDepth == 0,
+               let currentPanel = self.replyPanel,
+               currentPanel.isVisible,
+               let state = self.boundAppState,
+               state.pendingConfirmation == nil,
+               !(state.replyText?.isEmpty ?? true) {
+                currentPanel.ignoresMouseEvents = false
+            }
+        }
+        return await body()
     }
 
     /// Converts a screen-local top-left center coordinate into an AppKit global bottom-left `NSRect`
@@ -399,7 +476,7 @@ public final class HUDOverlayController {
         cardSize: CGSize
     ) -> CGPoint {
         let expanded = entry.cgFrame.insetBy(dx: -80, dy: -80)
-        let localDrawings = drawings.filter { expanded.contains(CGPoint(x: $0.x, y: $0.y)) }
+        let localDrawings = drawings.filter { expanded.intersects(HUDCanvasView.globalBoundingRect(for: $0)) }
         var union: CGRect?
         if let first = localDrawings.first {
             var u = HUDCanvasView.drawingRectLocal(for: first, in: entry.cgFrame)
@@ -520,7 +597,7 @@ public final class HUDOverlayController {
 
         let panel = ensureReplyPanel(appState: appState)
         panel.sharingType = appState.stealthOnScreenShare ? .none : .readOnly
-        panel.ignoresMouseEvents = false
+        panel.ignoresMouseEvents = (replyDodgeDepth > 0)
         if panel.frame != targetFrame {
             panel.setFrame(targetFrame, display: true)
         }
@@ -567,7 +644,7 @@ public final class HUDOverlayController {
         }
         if !drawings.isEmpty {
             let expanded = cgFrame.insetBy(dx: -80, dy: -80)
-            if drawings.contains(where: { expanded.contains(CGPoint(x: $0.x, y: $0.y)) }) {
+            if drawings.contains(where: { expanded.intersects(HUDCanvasView.globalBoundingRect(for: $0)) }) {
                 return true
             }
         }
@@ -814,11 +891,31 @@ public struct HUDCanvasView: View {
     }
 
     public var body: some View {
+        let localDrawings = drawingsForThisScreen
+        let chipPositions = Self.resolvedCalloutChipLayouts(
+            for: localDrawings,
+            in: cgScreenFrame,
+            notchHeight: notchHeight
+        )
         ZStack(alignment: .top) {
             // Layer 1: Natural Apple-Pencil-style hand-drawn vector annotations scoped to this monitor
-            ForEach(drawingsForThisScreen) { item in
-                AnimatedDrawingItemView(item: item, cgScreenFrame: cgScreenFrame)
+            ZStack(alignment: .topLeading) {
+                ForEach(Array(localDrawings.enumerated()), id: \.element.id) { index, item in
+                    AnimatedDrawingItemView(
+                        item: item,
+                        cgScreenFrame: cgScreenFrame,
+                        notchHeight: notchHeight,
+                        staggerIndex: index,
+                        resolvedChipPosition: chipPositions[item.id]
+                    )
+                    .transition(.opacity)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .animation(
+                NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .easeOut(duration: 0.28),
+                value: localDrawings.map(\.id)
+            )
 
             // Layer 1.5: C10 Interactive "Guide Me" pulsing step ring + arrow + badge
             HUDGuideStepLayerView(guideController: GuideModeController.shared, cgScreenFrame: cgScreenFrame)
@@ -842,6 +939,175 @@ public struct HUDCanvasView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .ignoresSafeArea()
+    }
+
+    /// Full global macOS top-left bounding rect (including `endX`/`endY` and padded circles) for cross-monitor checks.
+    public nonisolated static func globalBoundingRect(for item: HUDDrawing) -> CGRect {
+        switch item.kind {
+        case .box, .highlight:
+            return CGRect(x: item.x, y: item.y, width: max(28, item.width), height: max(20, item.height))
+        case .underline:
+            let rawMinX = item.endX.map { min(item.x, $0) } ?? item.x
+            let rawW = item.endX.map { abs($0 - item.x) } ?? item.width
+            let bottomY = item.endY.map { max(item.y, $0) } ?? (item.y + max(0, item.height))
+            return CGRect(x: rawMinX, y: item.y, width: max(24, rawW), height: max(12, bottomY - item.y + 8))
+        case .circle:
+            let w = max(32, item.width) * 1.25 + 10
+            let h = max(32, item.height) * 1.25 + 10
+            return CGRect(x: item.x - w * 0.5, y: item.y - h * 0.5, width: w, height: h)
+        case .ripple:
+            let w = max(32, item.width)
+            let h = max(32, item.height)
+            return CGRect(x: item.x - w * 0.5, y: item.y - h * 0.5, width: w, height: h)
+        case .arrow, .line:
+            let ex = item.endX ?? (item.x + (item.kind == .arrow ? 70 : 90))
+            let ey = item.endY ?? (item.y + (item.kind == .arrow ? 45 : 0))
+            return CGRect(
+                x: min(item.x, ex),
+                y: min(item.y, ey),
+                width: max(12, abs(ex - item.x)),
+                height: max(12, abs(ey - item.y))
+            )
+        case .label:
+            return CGRect(x: item.x - 100, y: item.y - 20, width: 200, height: 40)
+        }
+    }
+
+    internal nonisolated static func clampChipX(_ rawX: CGFloat, screenWidth: CGFloat) -> CGFloat {
+        let margin = min(110, screenWidth * 0.5)
+        return min(max(rawX, margin), max(margin, screenWidth - margin))
+    }
+
+    /// Computes screen-local centers for callout chips, flipping chips below their target when near the notch/status pill
+    /// and greedily nudging vertically so stacked chips do not overlap.
+    public nonisolated static func resolvedCalloutChipLayouts(
+        for items: [HUDDrawing],
+        in cgScreenFrame: CGRect,
+        notchHeight: CGFloat
+    ) -> [UUID: CGPoint] {
+        struct Candidate {
+            let id: UUID
+            let order: Int
+            let x: CGFloat
+            let halfW: CGFloat
+            let preferredY: CGFloat
+            let minY: CGFloat
+            let maxY: CGFloat
+        }
+        let sw = max(1, cgScreenFrame.width)
+        let sh = max(1, cgScreenFrame.height)
+        let globalMinY = max(notchHeight, 26) + 20
+        let globalMaxY = max(globalMinY, sh - 24)
+        let centerPillTopSafe = max(notchHeight, 26) + 96
+        let edgeTopSafe = max(notchHeight, 26) + 32
+
+        var candidates: [Candidate] = []
+        for (idx, item) in items.enumerated() {
+            guard item.kind != .line, let label = item.label, !label.isEmpty else { continue }
+            let sx: CGFloat = CGFloat(item.x) - cgScreenFrame.minX
+            let sy: CGFloat = CGFloat(item.y) - cgScreenFrame.minY
+            let itemW: CGFloat = CGFloat(item.width)
+            let itemH: CGFloat = CGFloat(item.height)
+            let halfW: CGFloat = min(130, max(52, CGFloat(label.count) * 4.1 + 22))
+            let chipX: CGFloat
+            let rawPreferredY: CGFloat
+
+            switch item.kind {
+            case .circle, .ripple:
+                let baseW: CGFloat = max(32, itemW)
+                let baseH: CGFloat = max(32, itemH)
+                let w: CGFloat = min(item.kind == .circle ? (baseW * 1.25 + 10) : baseW, max(32, sw - 24))
+                let h: CGFloat = min(item.kind == .circle ? (baseH * 1.25 + 10) : baseH, max(32, sh - 48))
+                let cx: CGFloat = min(max(sx, w / 2 + 12), max(w / 2 + 12, sw - w / 2 - 12))
+                let cy: CGFloat = min(max(sy, h / 2 + 28), max(h / 2 + 28, sh - h / 2 - 12))
+                chipX = clampChipX(cx, screenWidth: sw)
+                let topSafe = abs(chipX - sw * 0.5) < 220 ? centerPillTopSafe : edgeTopSafe
+                let shapeTop = cy - h * 0.5
+                let shapeBottom = cy + h * 0.5
+                rawPreferredY = (shapeTop - 36 >= topSafe) ? (shapeTop - 22) : (shapeBottom + 22)
+
+            case .box, .highlight:
+                let minW: CGFloat = item.kind == .box ? 28 : 36
+                let minH: CGFloat = item.kind == .box ? 22 : 20
+                let w: CGFloat = min(max(minW, itemW), max(minW, sw - 24))
+                let h: CGFloat = min(max(minH, itemH), max(minH, sh - 48))
+                let leftX: CGFloat = min(max(sx, 12), max(12, sw - w - 12))
+                let topY: CGFloat = min(max(sy, 28), max(28, sh - h - 12))
+                chipX = clampChipX(leftX + w * 0.5, screenWidth: sw)
+                let topSafe = abs(chipX - sw * 0.5) < 220 ? centerPillTopSafe : edgeTopSafe
+                rawPreferredY = (topY - 36 >= topSafe) ? (topY - 20) : (topY + h + 20)
+
+            case .underline:
+                let rawMinX: CGFloat = CGFloat(item.endX.map { min(item.x, $0) } ?? item.x)
+                let rawW: CGFloat = CGFloat(item.endX.map { abs($0 - item.x) } ?? item.width)
+                let w: CGFloat = min(max(24, rawW), max(24, sw - 24))
+                let h: CGFloat = min(max(0, itemH), max(0, sh - 48))
+                let leftX: CGFloat = min(max(rawMinX - cgScreenFrame.minX, 12), max(12, sw - w - 12))
+                let baseY: CGFloat = item.endY.map { max(sy, CGFloat($0) - cgScreenFrame.minY) + 3 } ?? (sy + h + 3)
+                let lineY: CGFloat = min(max(baseY, 32), max(32, sh - 14))
+                chipX = clampChipX(leftX + w * 0.5, screenWidth: sw)
+                let topSafe = abs(chipX - sw * 0.5) < 220 ? centerPillTopSafe : edgeTopSafe
+                rawPreferredY = (lineY + 20 <= globalMaxY) ? (lineY + 20) : max(topSafe, lineY - 22)
+
+            case .arrow:
+                let clampedSX = min(max(sx, 14), max(14, sw - 14))
+                let clampedSY = min(max(sy, 28), max(28, sh - 14))
+                chipX = clampChipX(clampedSX, screenWidth: sw)
+                let topSafe = abs(chipX - sw * 0.5) < 220 ? centerPillTopSafe : edgeTopSafe
+                rawPreferredY = (clampedSY - 36 >= topSafe) ? (clampedSY - 22) : (clampedSY + 22)
+
+            case .label:
+                chipX = clampChipX(sx, screenWidth: sw)
+                rawPreferredY = min(max(sy, globalMinY), globalMaxY)
+
+            case .line:
+                continue
+            }
+
+            let clampedY = min(max(rawPreferredY, globalMinY), globalMaxY)
+            candidates.append(Candidate(
+                id: item.id,
+                order: idx,
+                x: chipX,
+                halfW: halfW,
+                preferredY: clampedY,
+                minY: globalMinY,
+                maxY: globalMaxY
+            ))
+        }
+
+        let sorted = candidates.sorted {
+            if abs($0.preferredY - $1.preferredY) > 0.5 { return $0.preferredY < $1.preferredY }
+            return $0.order < $1.order
+        }
+
+        let minSepY: CGFloat = 34
+        var placed: [(x: CGFloat, halfW: CGFloat, y: CGFloat)] = []
+        var result: [UUID: CGPoint] = [:]
+        for cand in sorted {
+            var y = cand.preferredY
+            for _ in 0..<8 {
+                if let hit = placed.first(where: { abs($0.x - cand.x) < ($0.halfW + cand.halfW) && abs($0.y - y) < minSepY }) {
+                    let down = hit.y + minSepY
+                    if down <= cand.maxY {
+                        y = down
+                    } else {
+                        let up = hit.y - minSepY
+                        if up >= cand.minY {
+                            y = up
+                        } else {
+                            y = cand.maxY
+                        }
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+            placed.append((x: cand.x, halfW: cand.halfW, y: y))
+            result[cand.id] = CGPoint(x: cand.x, y: y)
+        }
+        return result
     }
 
     public nonisolated static func drawingRectLocal(for item: HUDDrawing, in cgScreenFrame: CGRect) -> CGRect {
@@ -872,6 +1138,15 @@ public struct HUDCanvasView: View {
             expandsUpwardForLabel = (item.kind == .arrow)
         case .label:
             rect = CGRect(x: sx - 80, y: sy - 18, width: 160, height: 36)
+            expandsUpwardForLabel = false
+        case .underline:
+            let rawMinX: CGFloat = CGFloat(item.endX.map { min(item.x, $0) } ?? item.x)
+            let rawW: CGFloat = CGFloat(item.endX.map { abs($0 - item.x) } ?? item.width)
+            let w: CGFloat = min(max(24, rawW), max(24, cgScreenFrame.width - 24))
+            let h: CGFloat = min(max(8, CGFloat(item.height)), max(8, cgScreenFrame.height - 48))
+            let leftX: CGFloat = min(max(rawMinX - cgScreenFrame.minX, 12), max(12, cgScreenFrame.width - w - 12))
+            let topY: CGFloat = min(max(sy, 28), max(28, cgScreenFrame.height - h - 12))
+            rect = CGRect(x: leftX, y: topY, width: w, height: h)
             expandsUpwardForLabel = false
         }
         // Reserve vertical room for the black callout chip rendered above `.circle`/`.ripple`/`.box`/`.arrow`.
@@ -945,7 +1220,7 @@ public struct HUDCanvasView: View {
     private var drawingsForThisScreen: [HUDDrawing] {
         let expanded = cgScreenFrame.insetBy(dx: -80, dy: -80)
         return appState.drawings.filter { item in
-            expanded.contains(CGPoint(x: item.x, y: item.y))
+            expanded.intersects(Self.globalBoundingRect(for: item))
         }
     }
 }
@@ -976,6 +1251,12 @@ private struct HUDReplyPanelView: View {
                     fullText: reply,
                     useLightSurface: appState.replyUseLightSurface,
                     isStreaming: appState.isReplyStreaming,
+                    actionLabel: appState.replyActionLabel,
+                    onAction: appState.replyAction != nil ? {
+                        let act = appState.replyAction
+                        appState.dismissReply()
+                        act?()
+                    } : nil,
                     onDismiss: { appState.dismissReply() },
                     onHoverChanged: onHoverChanged
                 )
@@ -998,6 +1279,24 @@ private struct HUDReplyPanelView: View {
     }
 }
 
+private struct StreamingPulseDot: View {
+    let color: Color
+    @State private var pulse = false
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(width: 5.5, height: 5.5)
+            .opacity(pulse ? 0.28 : 0.90)
+            .onAppear {
+                guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+                withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            }
+    }
+}
+
 /// Adaptive Skydive rounded reply card with smooth ~200 chars/sec typewriter reveal:
 /// - Light backgrounds: pure-black card with crisp white text & sky-blue header
 /// - Dark backgrounds / dark mode apps: crisp inverted white card with jet-black text & deep-blue header
@@ -1007,6 +1306,8 @@ private struct TypewriterReplyCardView: View {
     let fullText: String
     let useLightSurface: Bool
     var isStreaming: Bool = false
+    var actionLabel: String? = nil
+    var onAction: (@MainActor @Sendable () -> Void)? = nil
     var onDismiss: (@MainActor @Sendable () -> Void)? = nil
     var onHoverChanged: (@MainActor @Sendable (Bool) -> Void)? = nil
 
@@ -1015,15 +1316,6 @@ private struct TypewriterReplyCardView: View {
     @State private var isHovered: Bool = false
     @State private var didCopy: Bool = false
     @State private var copyResetTask: Task<Void, Never>?
-
-    private var visibleText: String {
-        guard !isStreaming, revealedCount < fullText.count else { return fullText }
-        return String(fullText.prefix(max(1, revealedCount)))
-    }
-
-    private var isCompactSingleLine: Bool {
-        fullText.count <= 44 && !fullText.contains("\n")
-    }
 
     private var headerColor: Color {
         useLightSurface
@@ -1049,70 +1341,230 @@ private struct TypewriterReplyCardView: View {
             : Color.white.opacity(0.08)
     }
 
+    private static func prefixAttributed(_ attr: AttributedString, count: Int) -> AttributedString {
+        let chars = attr.characters
+        guard !chars.isEmpty, count > 0 else { return AttributedString() }
+        guard count < chars.count else { return attr }
+        let end = chars.index(chars.startIndex, offsetBy: count)
+        return AttributedString(attr[chars.startIndex..<end])
+    }
+
     @ViewBuilder
-    private func replyTextContent(_ text: String, hasStructuredHeader: Bool) -> some View {
-        let lines = text.components(separatedBy: "\n")
+    private func replyTextContent(
+        hasStructuredHeader: Bool,
+        headerPlain: String,
+        bodyPlain: String,
+        headerAttr: AttributedString,
+        bodyAttr: AttributedString,
+        fullAttr: AttributedString,
+        revealLimit: Int?
+    ) -> some View {
         if hasStructuredHeader {
             VStack(alignment: .leading, spacing: 4) {
-                Text(lines.first ?? "")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(headerColor)
+                if isStreaming {
+                    let shownHeader = revealLimit.map { String(headerPlain.prefix($0)) } ?? headerPlain
+                    let shownBody: String = {
+                        guard let limit = revealLimit else { return bodyPlain }
+                        let rem = limit - headerPlain.count - 1
+                        return rem > 0 ? String(bodyPlain.prefix(rem)) : ""
+                    }()
+                    Text(shownHeader)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(headerColor)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(1)
+                    Text(shownBody)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .lineSpacing(2.5)
+                        .foregroundStyle(bodyColor)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    let shownHeader = revealLimit.map { Self.prefixAttributed(headerAttr, count: $0) } ?? headerAttr
+                    let shownBody: AttributedString = {
+                        guard let limit = revealLimit else { return bodyAttr }
+                        let rem = limit - headerAttr.characters.count - 1
+                        return rem > 0 ? Self.prefixAttributed(bodyAttr, count: rem) : AttributedString()
+                    }()
+                    Text(shownHeader)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(headerColor)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(1)
+                    Text(shownBody)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .lineSpacing(2.5)
+                        .foregroundStyle(bodyColor)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } else {
+            if isStreaming {
+                let shown = revealLimit.map { String(fullText.prefix($0)) } ?? fullText
+                Text(shown)
+                    .font(.system(size: 13.8, weight: .medium))
+                    .lineSpacing(2.5)
+                    .foregroundStyle(bodyColor)
                     .multilineTextAlignment(.leading)
-                    .lineLimit(1)
-                Text(lines.dropFirst().joined(separator: "\n"))
-                    .font(.system(size: 13.5, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                let shown = revealLimit.map { Self.prefixAttributed(fullAttr, count: $0) } ?? fullAttr
+                Text(shown)
+                    .font(.system(size: 13.8, weight: .medium))
                     .lineSpacing(2.5)
                     .foregroundStyle(bodyColor)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        } else {
-            Text(text)
-                .font(.system(size: 13.8, weight: .medium))
-                .lineSpacing(2.5)
-                .foregroundStyle(bodyColor)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     @ViewBuilder
-    private func measuredTypewriterBlock(hasStructuredHeader: Bool) -> some View {
-        // Measure tightly against `fullText` (hugging short replies snugly instead of stretching to 350pt)
-        // while revealing `visibleText` smoothly with zero horizontal jitter or word-wrap jumps.
-        replyTextContent(fullText, hasStructuredHeader: hasStructuredHeader)
+    private func measuredTypewriterBlock(
+        hasStructuredHeader: Bool,
+        headerPlain: String,
+        bodyPlain: String,
+        headerAttr: AttributedString,
+        bodyAttr: AttributedString,
+        fullAttr: AttributedString,
+        totalDisplayChars: Int
+    ) -> some View {
+        let activeLimit: Int? = (!isStreaming && revealedCount < totalDisplayChars) ? max(1, revealedCount) : nil
+        // Measure tightly against the full text (hugging short replies snugly instead of stretching to 350pt)
+        // while revealing smoothly with zero horizontal jitter or word-wrap jumps.
+        replyTextContent(
+            hasStructuredHeader: hasStructuredHeader,
+            headerPlain: headerPlain,
+            bodyPlain: bodyPlain,
+            headerAttr: headerAttr,
+            bodyAttr: bodyAttr,
+            fullAttr: fullAttr,
+            revealLimit: nil
+        )
+        .fixedSize(horizontal: false, vertical: true)
+        .hidden()
+        .overlay(alignment: .topLeading) {
+            replyTextContent(
+                hasStructuredHeader: hasStructuredHeader,
+                headerPlain: headerPlain,
+                bodyPlain: bodyPlain,
+                headerAttr: headerAttr,
+                bodyAttr: bodyAttr,
+                fullAttr: fullAttr,
+                revealLimit: activeLimit
+            )
             .fixedSize(horizontal: false, vertical: true)
-            .hidden()
-            .overlay(alignment: .topLeading) {
-                replyTextContent(visibleText, hasStructuredHeader: hasStructuredHeader)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+        }
     }
 
     var body: some View {
         let fullLines = fullText.components(separatedBy: "\n")
         let hasStructuredHeader = fullText.contains("\n") && fullLines.count >= 2 && !(fullLines.first?.isEmpty ?? true)
-        let cornerRadius: CGFloat = isCompactSingleLine ? 20 : 18
+        let headerPlain = hasStructuredHeader ? (fullLines.first ?? "") : ""
+        let bodyPlain = hasStructuredHeader ? fullLines.dropFirst().joined(separator: "\n") : fullText
+        let headerAttr = (!isStreaming && hasStructuredHeader)
+            ? HUDOverlayController.safeMarkdownAttributedString(from: headerPlain)
+            : AttributedString()
+        let bodyAttr = (!isStreaming && hasStructuredHeader)
+            ? HUDOverlayController.safeMarkdownAttributedString(from: bodyPlain)
+            : AttributedString()
+        let fullAttr = (!isStreaming && !hasStructuredHeader)
+            ? HUDOverlayController.safeMarkdownAttributedString(from: fullText)
+            : AttributedString()
+        let totalDisplayChars: Int = {
+            if isStreaming { return fullText.count }
+            if hasStructuredHeader { return headerAttr.characters.count + 1 + bodyAttr.characters.count }
+            return fullAttr.characters.count
+        }()
+        let plainForCompact = isStreaming ? fullText : HUDOverlayController.plainTextForMeasurement(fullText)
+        let hasAction = (actionLabel?.isEmpty == false) && onAction != nil
+        let isCompactSingleLine = plainForCompact.count <= 44 && !plainForCompact.contains("\n")
+        let cornerRadius: CGFloat = (isCompactSingleLine && !hasAction) ? 20 : 18
         let needsScroll = HUDOverlayController.shouldScrollReplyBody(
             text: fullText,
             maxCardWidth: 350,
             maxBodyHeight: Self.maxBodyHeight
         )
 
-        Group {
+        VStack(alignment: .leading, spacing: 8) {
             if needsScroll {
-                ScrollView(.vertical, showsIndicators: true) {
-                    measuredTypewriterBlock(hasStructuredHeader: hasStructuredHeader)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            measuredTypewriterBlock(
+                                hasStructuredHeader: hasStructuredHeader,
+                                headerPlain: headerPlain,
+                                bodyPlain: bodyPlain,
+                                headerAttr: headerAttr,
+                                bodyAttr: bodyAttr,
+                                fullAttr: fullAttr,
+                                totalDisplayChars: totalDisplayChars
+                            )
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Color.clear
+                                .frame(height: 1)
+                                .id("reply-bottom-anchor")
+                        }
+                        .padding(.bottom, 12)
+                    }
+                    .frame(height: Self.maxBodyHeight)
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black, location: 0.0),
+                                .init(color: .black, location: 0.90),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .onChange(of: fullText.count) { _, _ in
+                        guard isStreaming && !isHovered else { return }
+                        proxy.scrollTo("reply-bottom-anchor", anchor: .bottom)
+                    }
                 }
-                .frame(height: Self.maxBodyHeight)
             } else {
-                measuredTypewriterBlock(hasStructuredHeader: hasStructuredHeader)
+                HStack(alignment: .bottom, spacing: 6) {
+                    measuredTypewriterBlock(
+                        hasStructuredHeader: hasStructuredHeader,
+                        headerPlain: headerPlain,
+                        bodyPlain: bodyPlain,
+                        headerAttr: headerAttr,
+                        bodyAttr: bodyAttr,
+                        fullAttr: fullAttr,
+                        totalDisplayChars: totalDisplayChars
+                    )
                     .fixedSize(horizontal: false, vertical: true)
+                    if isStreaming {
+                        StreamingPulseDot(color: headerColor)
+                            .padding(.bottom, 4)
+                    }
+                }
+            }
+
+            if (isStreaming && needsScroll) || hasAction {
+                HStack(spacing: 8) {
+                    if let actionLabel, !actionLabel.isEmpty, let onAction {
+                        Button(action: onAction) {
+                            Text(actionLabel)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(useLightSurface ? Color.white : Color(red: 0.06, green: 0.07, blue: 0.09))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3.5)
+                                .background(headerColor, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if isStreaming && needsScroll {
+                        StreamingPulseDot(color: headerColor)
+                    }
+                }
             }
         }
-        .padding(.horizontal, isCompactSingleLine ? 14 : 16)
-        .padding(.vertical, isCompactSingleLine ? 8.5 : 12)
+        .padding(.horizontal, (isCompactSingleLine && !hasAction) ? 14 : 16)
+        .padding(.vertical, (isCompactSingleLine && !hasAction) ? 8.5 : 12)
         .background(
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(cardFill)
@@ -1171,6 +1623,7 @@ private struct TypewriterReplyCardView: View {
             }
         }
         .shadow(color: Color.black.opacity(useLightSurface ? 0.42 : 0.32), radius: 14, y: 6)
+        .animation(.easeInOut(duration: 0.2), value: useLightSurface)
         .frame(maxWidth: 350)
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.14)) {
@@ -1183,7 +1636,7 @@ private struct TypewriterReplyCardView: View {
             copyResetTask = nil
         }
         .task(id: fullText) {
-            let total = fullText.count
+            let total = isStreaming ? fullText.count : HUDOverlayController.plainTextForMeasurement(fullText).count
             guard total > 0 else {
                 revealedCount = 0
                 lastFullText = ""
@@ -1221,6 +1674,8 @@ private struct LockstepJarvisCursorView: View {
 
     @State private var pulseScale: CGFloat = 0.25
     @State private var pulseOpacity: Double = 0.0
+    @State private var pressScale: CGFloat = 1.0
+    @State private var pressResetTask: Task<Void, Never>?
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -1255,6 +1710,7 @@ private struct LockstepJarvisCursorView: View {
                     .stroke(Color.white, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
             }
             .frame(width: 21, height: 26)
+            .scaleEffect(pressScale, anchor: .topLeading)
             .shadow(color: Color.black.opacity(0.42), radius: 5, y: 2)
         }
         .frame(width: 1, height: 1, alignment: .topLeading)
@@ -1264,6 +1720,10 @@ private struct LockstepJarvisCursorView: View {
         .onAppear {
             if clickTick > 0 { fireClickRipple() }
         }
+        .onDisappear {
+            pressResetTask?.cancel()
+            pressResetTask = nil
+        }
     }
 
     private func fireClickRipple() {
@@ -1272,6 +1732,18 @@ private struct LockstepJarvisCursorView: View {
         withAnimation(.easeOut(duration: 0.34)) {
             pulseScale = 1.40
             pulseOpacity = 0.0
+        }
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        pressResetTask?.cancel()
+        withAnimation(.easeOut(duration: 0.045)) {
+            pressScale = 0.90
+        }
+        pressResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.09)) {
+                pressScale = 1.0
+            }
         }
     }
 }
@@ -1298,115 +1770,198 @@ private struct SkydiveCursorArrowShape: Shape {
 private struct AnimatedDrawingItemView: View {
     let item: HUDDrawing
     let cgScreenFrame: CGRect
+    let notchHeight: CGFloat
+    let staggerIndex: Int
+    let resolvedChipPosition: CGPoint?
 
     @State private var drawProgress: CGFloat = 0.0
     @State private var labelOpacity: Double = 0.0
 
+    private static func isDarkStroke(_ colorHex: String?) -> Bool {
+        guard let hex = colorHex?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        if hex == "black" { return true }
+        let cleaned = hex.replacingOccurrences(of: "#", with: "")
+        guard cleaned.count == 6, let rgb = UInt64(cleaned, radix: 16) else { return false }
+        let r = Double((rgb >> 16) & 0xFF) / 255.0
+        let g = Double((rgb >> 8) & 0xFF) / 255.0
+        let b = Double(rgb & 0xFF) / 255.0
+        return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 0.35
+    }
+
+    private func strokedPen<S: Shape>(_ shape: S, color: Color, darkStroke: Bool) -> some View {
+        let haloColor = darkStroke ? Color.white.opacity(0.62) : Color.black.opacity(0.42)
+        return ZStack {
+            shape
+                .trim(from: 0, to: drawProgress)
+                .stroke(haloColor, style: StrokeStyle(lineWidth: 4.8, lineCap: .round, lineJoin: .round))
+                .blur(radius: 1.0)
+            shape
+                .trim(from: 0, to: drawProgress)
+                .stroke(color, style: StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round))
+        }
+    }
+
+    private func fallbackChipPosition(x: CGFloat, shapeTop: CGFloat, shapeBottom: CGFloat) -> CGPoint {
+        let sw = max(1, cgScreenFrame.width)
+        let sh = max(1, cgScreenFrame.height)
+        let chipX = HUDCanvasView.clampChipX(x, screenWidth: sw)
+        let topSafe = abs(chipX - sw * 0.5) < 220 ? (max(notchHeight, 26) + 96) : (max(notchHeight, 26) + 32)
+        let rawY = (shapeTop - 36 >= topSafe) ? (shapeTop - 22) : (shapeBottom + 22)
+        let minY = max(notchHeight, 26) + 20
+        let maxY = max(minY, sh - 24)
+        return CGPoint(x: chipX, y: min(max(rawY, minY), maxY))
+    }
+
     var body: some View {
-        let sx = item.x - cgScreenFrame.minX
-        let sy = item.y - cgScreenFrame.minY
+        let sw: CGFloat = max(1, cgScreenFrame.width)
+        let sh: CGFloat = max(1, cgScreenFrame.height)
+        let sx: CGFloat = CGFloat(item.x) - cgScreenFrame.minX
+        let sy: CGFloat = CGFloat(item.y) - cgScreenFrame.minY
+        let itemW: CGFloat = CGFloat(item.width)
+        let itemH: CGFloat = CGFloat(item.height)
         let strokeColor = Self.parseColor(item.colorHex) ?? Self.defaultColor(for: item.kind)
+        let darkStroke = Self.isDarkStroke(item.colorHex)
         let seed = item.id.hashValue
 
-        Group {
+        ZStack(alignment: .topLeading) {
             switch item.kind {
             case .circle, .ripple:
-                let w = min(max(32, item.width), cgScreenFrame.width - 24)
-                let h = min(max(32, item.height), cgScreenFrame.height - 48)
-                let cx = min(max(sx, w / 2 + 12), max(w / 2 + 12, cgScreenFrame.width - w / 2 - 12))
-                let cy = min(max(sy, h / 2 + 28), max(h / 2 + 28, cgScreenFrame.height - h / 2 - 12))
-                let chipX = min(max(cx, 110), max(110, cgScreenFrame.width - 110))
-                HandDrawnCircleShape(seed: seed)
-                    .trim(from: 0, to: drawProgress)
-                    .stroke(strokeColor, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+                let baseW: CGFloat = max(32, itemW)
+                let baseH: CGFloat = max(32, itemH)
+                let paddedW: CGFloat = (item.kind == .circle) ? (baseW * 1.25 + 10) : baseW
+                let paddedH: CGFloat = (item.kind == .circle) ? (baseH * 1.25 + 10) : baseH
+                let w: CGFloat = min(paddedW, max(32, sw - 24))
+                let h: CGFloat = min(paddedH, max(32, sh - 48))
+                let cx: CGFloat = min(max(sx, w / 2 + 12), max(w / 2 + 12, sw - w / 2 - 12))
+                let cy: CGFloat = min(max(sy, h / 2 + 28), max(h / 2 + 28, sh - h / 2 - 12))
+                strokedPen(HandDrawnCircleShape(seed: seed), color: strokeColor, darkStroke: darkStroke)
                     .frame(width: w, height: h)
-                    .shadow(color: Color.black.opacity(0.28), radius: 2, y: 1)
                     .position(x: cx, y: cy)
-                    .overlay {
-                        if let label = item.label, !label.isEmpty {
-                            skydiveCalloutChip(label, accent: strokeColor)
-                                .opacity(labelOpacity)
-                                .position(x: chipX, y: max(30, cy - h / 2 - 22))
-                        }
-                    }
+                if let label = item.label, !label.isEmpty {
+                    let pos = resolvedChipPosition ?? fallbackChipPosition(x: cx, shapeTop: cy - h / 2, shapeBottom: cy + h / 2)
+                    skydiveCalloutChip(label, accent: strokeColor)
+                        .opacity(labelOpacity)
+                        .position(pos)
+                }
 
             case .box:
-                let w = min(max(28, item.width), cgScreenFrame.width - 24)
-                let h = min(max(22, item.height), cgScreenFrame.height - 48)
+                let w: CGFloat = min(max(28, itemW), max(28, sw - 24))
+                let h: CGFloat = min(max(22, itemH), max(22, sh - 48))
                 // (x, y) is TOP-LEFT corner (universal CGRect/bbox convention); convert to center & clamp inside screen bounds
-                let leftX = min(max(sx, 12), max(12, cgScreenFrame.width - w - 12))
-                let topY = min(max(sy, 28), max(28, cgScreenFrame.height - h - 12))
-                let cx = leftX + w / 2
-                let cy = topY + h / 2
-                let chipX = min(max(cx, 110), max(110, cgScreenFrame.width - 110))
+                let leftX: CGFloat = min(max(sx, 12), max(12, sw - w - 12))
+                let topY: CGFloat = min(max(sy, 28), max(28, sh - h - 12))
+                let cx: CGFloat = leftX + w / 2
+                let cy: CGFloat = topY + h / 2
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(strokeColor.opacity(0.06 * Double(drawProgress)))
                         .frame(width: w, height: h)
-                    HandDrawnBoxShape(seed: seed)
-                        .trim(from: 0, to: drawProgress)
-                        .stroke(strokeColor, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+                    strokedPen(HandDrawnBoxShape(seed: seed), color: strokeColor, darkStroke: darkStroke)
                         .frame(width: w, height: h)
-                        .shadow(color: Color.black.opacity(0.28), radius: 2, y: 1)
                 }
                 .position(x: cx, y: cy)
-                .overlay {
-                    if let label = item.label, !label.isEmpty {
-                        skydiveCalloutChip(label, accent: strokeColor)
-                            .opacity(labelOpacity)
-                            .position(x: chipX, y: max(30, topY - 20))
-                    }
+                if let label = item.label, !label.isEmpty {
+                    let pos = resolvedChipPosition ?? fallbackChipPosition(x: cx, shapeTop: topY, shapeBottom: topY + h)
+                    skydiveCalloutChip(label, accent: strokeColor)
+                        .opacity(labelOpacity)
+                        .position(pos)
                 }
 
             case .highlight:
-                let w = min(max(36, item.width), cgScreenFrame.width - 24)
-                let h = min(max(20, item.height), cgScreenFrame.height - 48)
-                let leftX = min(max(sx, 12), max(12, cgScreenFrame.width - w - 12))
-                let topY = min(max(sy, 28), max(28, cgScreenFrame.height - h - 12))
+                let w: CGFloat = min(max(36, itemW), max(36, sw - 24))
+                let h: CGFloat = min(max(20, itemH), max(20, sh - 48))
+                let leftX: CGFloat = min(max(sx, 12), max(12, sw - w - 12))
+                let topY: CGFloat = min(max(sy, 28), max(28, sh - h - 12))
                 Capsule()
                     .fill(strokeColor.opacity(0.26))
-                    .overlay(Capsule().strokeBorder(strokeColor.opacity(0.48), lineWidth: 1.0))
+                    .overlay(Capsule().strokeBorder(strokeColor.opacity(0.55), lineWidth: 1.2))
                     .frame(width: max(8, w * drawProgress), height: h)
                     .position(x: leftX + (w * drawProgress) / 2, y: topY + h / 2)
+                if let label = item.label, !label.isEmpty {
+                    let pos = resolvedChipPosition ?? fallbackChipPosition(x: leftX + w / 2, shapeTop: topY, shapeBottom: topY + h)
+                    skydiveCalloutChip(label, accent: strokeColor)
+                        .opacity(labelOpacity)
+                        .position(pos)
+                }
+
+            case .underline:
+                let rawMinX: CGFloat = CGFloat(item.endX.map { min(item.x, $0) } ?? item.x)
+                let rawW: CGFloat = CGFloat(item.endX.map { abs($0 - item.x) } ?? item.width)
+                let w: CGFloat = min(max(24, rawW), max(24, sw - 24))
+                let h: CGFloat = min(max(0, itemH), max(0, sh - 48))
+                let leftX: CGFloat = min(max(rawMinX - cgScreenFrame.minX, 12), max(12, sw - w - 12))
+                let baseY: CGFloat = item.endY.map { max(sy, CGFloat($0) - cgScreenFrame.minY) + 3 } ?? (sy + h + 3)
+                let lineY: CGFloat = min(max(baseY, 32), max(32, sh - 14))
+                let startPt = CGPoint(x: leftX, y: lineY)
+                let endPt = CGPoint(x: leftX + w, y: lineY)
+                strokedPen(HandDrawnLineShape(start: startPt, end: endPt, seed: seed), color: strokeColor, darkStroke: darkStroke)
+                if let label = item.label, !label.isEmpty {
+                    let pos = resolvedChipPosition ?? fallbackChipPosition(x: leftX + w / 2, shapeTop: lineY - 4, shapeBottom: lineY + 4)
+                    skydiveCalloutChip(label, accent: strokeColor)
+                        .opacity(labelOpacity)
+                        .position(pos)
+                }
 
             case .arrow:
-                let ex = (item.endX ?? (item.x + 70)) - cgScreenFrame.minX
-                let ey = (item.endY ?? (item.y + 45)) - cgScreenFrame.minY
-                HandDrawnArrowShape(start: CGPoint(x: sx, y: sy), end: CGPoint(x: ex, y: ey), seed: seed)
-                    .trim(from: 0, to: drawProgress)
-                    .stroke(strokeColor, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
-                    .shadow(color: Color.black.opacity(0.28), radius: 2, y: 1)
-                    .overlay {
-                        if let label = item.label, !label.isEmpty {
-                            skydiveCalloutChip(label, accent: strokeColor)
-                                .opacity(labelOpacity)
-                                .position(x: sx, y: max(30, sy - 22))
-                        }
-                    }
+                let rawEX: CGFloat = CGFloat(item.endX ?? (item.x + 70)) - cgScreenFrame.minX
+                let rawEY: CGFloat = CGFloat(item.endY ?? (item.y + 45)) - cgScreenFrame.minY
+                let clampedSX: CGFloat = min(max(sx, 14), max(14, sw - 14))
+                let clampedSY: CGFloat = min(max(sy, 28), max(28, sh - 14))
+                let clampedEX: CGFloat = min(max(rawEX, 14), max(14, sw - 14))
+                let clampedEY: CGFloat = min(max(rawEY, 28), max(28, sh - 14))
+                strokedPen(
+                    HandDrawnArrowShape(
+                        start: CGPoint(x: clampedSX, y: clampedSY),
+                        end: CGPoint(x: clampedEX, y: clampedEY),
+                        seed: seed
+                    ),
+                    color: strokeColor,
+                    darkStroke: darkStroke
+                )
+                if let label = item.label, !label.isEmpty {
+                    let pos = resolvedChipPosition ?? fallbackChipPosition(x: clampedSX, shapeTop: clampedSY, shapeBottom: clampedSY)
+                    skydiveCalloutChip(label, accent: strokeColor)
+                        .opacity(labelOpacity)
+                        .position(pos)
+                }
 
             case .line:
                 let ex = (item.endX ?? (item.x + 90)) - cgScreenFrame.minX
                 let ey = (item.endY ?? item.y) - cgScreenFrame.minY
-                HandDrawnLineShape(start: CGPoint(x: sx, y: sy), end: CGPoint(x: ex, y: ey), seed: seed)
-                    .trim(from: 0, to: drawProgress)
-                    .stroke(strokeColor, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
-                    .shadow(color: Color.black.opacity(0.28), radius: 2, y: 1)
+                strokedPen(
+                    HandDrawnLineShape(start: CGPoint(x: sx, y: sy), end: CGPoint(x: ex, y: ey), seed: seed),
+                    color: strokeColor,
+                    darkStroke: darkStroke
+                )
 
             case .label:
                 if let label = item.label, !label.isEmpty {
+                    let minY = max(notchHeight, 26) + 20
+                    let maxY = max(minY, sh - 24)
+                    let fallback = CGPoint(
+                        x: HUDCanvasView.clampChipX(sx, screenWidth: sw),
+                        y: min(max(sy, minY), maxY)
+                    )
                     skydiveCalloutChip(label, accent: strokeColor)
                         .opacity(labelOpacity)
                         .scaleEffect(0.92 + 0.08 * labelOpacity)
-                        .position(x: sx, y: sy)
+                        .position(resolvedChipPosition ?? fallback)
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
-            withAnimation(.easeOut(duration: 0.30)) {
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 drawProgress = 1.0
-            }
-            withAnimation(.easeOut(duration: 0.22).delay(0.08)) {
                 labelOpacity = 1.0
+            } else {
+                let delay = Double(min(staggerIndex, 12)) * 0.06
+                withAnimation(.easeOut(duration: 0.30).delay(delay)) {
+                    drawProgress = 1.0
+                }
+                withAnimation(.easeOut(duration: 0.22).delay(delay + 0.08)) {
+                    labelOpacity = 1.0
+                }
             }
         }
     }
@@ -1434,7 +1989,7 @@ private struct AnimatedDrawingItemView: View {
     private static func defaultColor(for kind: HUDDrawing.Kind) -> Color {
         switch kind {
         case .highlight: return Color(red: 1.0, green: 0.70, blue: 0.25)   // Amber #FFB340
-        case .arrow, .circle, .box: return Color(red: 0.39, green: 0.70, blue: 1.0) // Sky blue #63B3FF
+        case .arrow, .circle, .box, .underline: return Color(red: 0.39, green: 0.70, blue: 1.0) // Sky blue #63B3FF
         case .line, .label: return Color(red: 0.36, green: 0.88, blue: 0.54) // Mint green #5CE08A
         case .ripple: return Color(red: 0.39, green: 0.70, blue: 1.0)
         }

@@ -250,6 +250,9 @@ public final class ScreenRecorderEngine {
                 guard !Task.isCancelled else { return }
                 AppState.shared.screenRecordingCountdown = remaining
                 AppState.shared.liveStatusText = "Recording in \(remaining)…"
+                if remaining <= 3 {
+                    SoundCuePlayer.shared.play(.tick)
+                }
                 StatusPillController.shared.syncNow(appState: AppState.shared)
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
@@ -300,7 +303,14 @@ public final class ScreenRecorderEngine {
             SoundCuePlayer.shared.play(.done)
             if let savedURL {
                 AppState.shared.appendLog("Saved screen recording: \(savedURL.lastPathComponent)")
-                AppState.shared.showReply("Saved recording to Desktop", autoHideAfter: 3.5)
+                AppState.shared.showReply(
+                    "Saved recording to Desktop",
+                    autoHideAfter: 3.5,
+                    actionLabel: "Show",
+                    action: {
+                        NSWorkspace.shared.activateFileViewerSelecting([savedURL])
+                    }
+                )
             } else {
                 AppState.shared.showReply("Stopped screen recording.", autoHideAfter: 2.5)
             }

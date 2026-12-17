@@ -10,21 +10,52 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    # GitHub Actions `macos-latest` runners are Apple Silicon (arm64).
+    runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
+      - name: Build Benson.app (arm64, ad-hoc signed)
+        env:
+          BENSON_SIGN_IDENTITY: "-"
+          BENSON_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          export BENSON_VERSION="${GITHUB_REF_NAME#v}"
+          zsh ./scripts/build_app.sh
+
+      - name: Package release archive & checksums
+        run: |
+          set -euo pipefail
+          ARCHIVE="Benson-${GITHUB_REF_NAME}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/Benson.app "$ARCHIVE"
+          shasum -a 256 "$ARCHIVE" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          ARCHIVE="Benson-${GITHUB_REF_NAME}-macos-arm64.zip"
           NOTES=".github/releases/${GITHUB_REF_NAME}.md"
+          PRERELEASE=""
+          case "$GITHUB_REF_NAME" in
+            *-*) PRERELEASE="1" ;;
+          esac
           if [ -f "$NOTES" ]; then
             gh release create "$GITHUB_REF_NAME" \
+              "$ARCHIVE" \
+              SHA256SUMS.txt \
               --title "$GITHUB_REF_NAME" \
-              --notes-file "$NOTES"
+              --notes-file "$NOTES" \
+              ${PRERELEASE:+--prerelease}
           else
             gh release create "$GITHUB_REF_NAME" \
+              "$ARCHIVE" \
+              SHA256SUMS.txt \
               --title "$GITHUB_REF_NAME" \
-              --generate-notes
+              --generate-notes \
+              ${PRERELEASE:+--prerelease}
           fi

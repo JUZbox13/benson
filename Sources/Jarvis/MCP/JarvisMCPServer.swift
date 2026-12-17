@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// Zero-dependency native Swift MCP (Model Context Protocol, 2024-11-05) stdio server.
@@ -9,38 +10,125 @@ public enum JarvisMCPServer {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "benson-macos"
     public static let serverVersion = "0.5.0"
+    public static let maxStdioLineBytes = 4 * 1024 * 1024
 
-    /// Blocking stdio JSON-RPC 2.0 loop (called from `JarvisEntry.main()` when `--mcp` is passed).
+    /// Main-thread-safe stdio JSON-RPC 2.0 entry point (called from `JarvisEntry.main()` when `--mcp` is passed).
+    /// When invoked on the main thread, reads stdin on a dedicated background queue while pumping `RunLoop.main`
+    /// so any `@MainActor` work inside tool handlers can never deadlock.
+    public static func runStdio() {
+        runStdioBlocking()
+    }
+
+    /// Blocking stdio JSON-RPC 2.0 loop. Safe to call on either the main thread or a background thread.
     public static func runStdioBlocking() {
-        let stdinHandle = FileHandle.standardInput
-        let stdoutHandle = FileHandle.standardOutput
+        _ = signal(SIGPIPE, SIG_IGN)
+        if Thread.isMainThread {
+            runStdioPumpingMainRunLoop()
+        } else {
+            processStdio(input: FileHandle.standardInput, output: FileHandle.standardOutput)
+        }
+    }
+
+    private static func runStdioPumpingMainRunLoop() {
+        let done = AtomicFlagBox()
+        let keepAliveTimer = Timer(timeInterval: 3600, repeats: true) { _ in }
+        RunLoop.current.add(keepAliveTimer, forMode: .default)
+        defer { keepAliveTimer.invalidate() }
+        let queue = DispatchQueue(label: "com.kenveroworks.benson.mcp.stdio", qos: .userInitiated)
+        queue.async {
+            processStdio(input: FileHandle.standardInput, output: FileHandle.standardOutput)
+            done.setTrue()
+            DispatchQueue.main.async {
+                CFRunLoopStop(CFRunLoopGetCurrent())
+            }
+        }
+        while !done.isTrue() {
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
+        }
+    }
+
+    /// Reads newline-delimited JSON-RPC 2.0 requests from `input` with a strict `maxLineBytes` cap
+    /// (default 4 MB). Oversized lines are discarded without growing the buffer and return `-32600`.
+    internal static func processStdio(
+        input: FileHandle,
+        output: FileHandle,
+        maxLineBytes: Int = maxStdioLineBytes
+    ) {
+        let cap = max(1, maxLineBytes)
         var buffer = Data()
+        var discardingOversizedLine = false
+
+        func emitOversizedError() {
+            if var err = encodeJSONRPCError(
+                id: NSNull(),
+                code: -32600,
+                message: "Invalid Request: line exceeds \(cap) byte limit"
+            ) {
+                err.append(0x0A)
+                try? output.write(contentsOf: err)
+            }
+        }
 
         while true {
-            let chunk = stdinHandle.availableData
+            let chunk = input.availableData
             if chunk.isEmpty { break }
-            buffer.append(chunk)
 
-            while let newlineIdx = buffer.firstIndex(of: 0x0A) {
-                let lineData = Data(buffer[..<newlineIdx])
-                buffer.removeSubrange(...newlineIdx)
-                let trimmed = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty, let reqData = trimmed.data(using: .utf8) else { continue }
-
-                let responseBox = SyncResponseBox()
-                let sema = DispatchSemaphore(value: 0)
-                Task {
-                    let reply = await handleJSONRPCRequest(reqData)
-                    responseBox.set(reply)
-                    sema.signal()
-                }
-                sema.wait()
-
-                if var reply = responseBox.get() {
-                    reply.append(0x0A)
-                    stdoutHandle.write(reply)
+            var offset = chunk.startIndex
+            while offset < chunk.endIndex {
+                let remaining = chunk[offset...]
+                if let newlineIdx = remaining.firstIndex(of: 0x0A) {
+                    let segment = remaining[..<newlineIdx]
+                    offset = chunk.index(after: newlineIdx)
+                    if discardingOversizedLine {
+                        discardingOversizedLine = false
+                        continue
+                    }
+                    if buffer.count + segment.count > cap {
+                        buffer.removeAll(keepingCapacity: false)
+                        emitOversizedError()
+                        continue
+                    }
+                    buffer.append(contentsOf: segment)
+                    let lineData = buffer
+                    buffer.removeAll(keepingCapacity: buffer.count <= 65_536)
+                    dispatchStdioLine(lineData, to: output)
+                } else {
+                    offset = chunk.endIndex
+                    if discardingOversizedLine {
+                        continue
+                    }
+                    if buffer.count + remaining.count > cap {
+                        buffer.removeAll(keepingCapacity: false)
+                        discardingOversizedLine = true
+                        emitOversizedError()
+                        continue
+                    }
+                    buffer.append(contentsOf: remaining)
                 }
             }
+        }
+
+        if !discardingOversizedLine && !buffer.isEmpty {
+            dispatchStdioLine(buffer, to: output)
+        }
+    }
+
+    private static func dispatchStdioLine(_ lineData: Data, to output: FileHandle) {
+        let trimmed = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let reqData = trimmed.data(using: .utf8) else { return }
+
+        let responseBox = SyncResponseBox()
+        let sema = DispatchSemaphore(value: 0)
+        Task.detached {
+            let reply = await handleJSONRPCRequest(reqData)
+            responseBox.set(reply)
+            sema.signal()
+        }
+        sema.wait()
+
+        if var reply = responseBox.get() {
+            reply.append(0x0A)
+            try? output.write(contentsOf: reply)
         }
     }
 
@@ -144,7 +232,7 @@ public enum JarvisMCPServer {
             let frontName = frontApp?.localizedName ?? ""
             let frontBundle = frontApp?.bundleIdentifier ?? ""
             let frontBlocked = PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: frontBundle)
-                || (!prefs.excludedApps.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(
+                || (prefs.enabled && PrivacyAppPolicy.isPrivacyBlocked(
                     appName: frontName,
                     bundleID: frontBundle,
                     userExcludedApps: prefs.excludedApps
@@ -183,12 +271,17 @@ public enum JarvisMCPServer {
             let rightClick = (args["right_click"] as? Bool) ?? false
             let doubleClick = (args["double_click"] as? Bool) ?? false
             let front = NSWorkspace.shared.frontmostApplication
+            let frontPID = front?.processIdentifier ?? 0
             let frontName = front?.localizedName ?? ""
             let frontBundle = front?.bundleIdentifier ?? ""
 
             // 1. AX element ID press
             if let axID = (args["ax_id"] as? NSNumber)?.intValue {
-                let nodeTitle = AccessibilityEngine.shared.cachedNode(id: axID)?.title ?? ""
+                guard let cachedNode = AccessibilityEngine.shared.cachedNode(id: axID) else {
+                    return textContent("Blocked: unknown or stale ax_id \(axID)", isError: true)
+                }
+                let hit = AccessibilityEngine.shared.hitTestElement(at: cachedNode.center)
+                let nodeTitle = cachedNode.title
                 let step = ActionStep(
                     op: "ax_press", id: axID, x: nil, y: nil, end_x: nil, end_y: nil,
                     dx: nil, dy: nil, text: nil, key: nil, keys: nil, target: nil,
@@ -199,9 +292,28 @@ public enum JarvisMCPServer {
                     frontmostApp: frontName,
                     frontmostBundleID: frontBundle,
                     targetElementTitle: nodeTitle,
-                    excludedAppNames: prefs.excludedApps
+                    targetAppName: hit?.appName ?? "",
+                    targetBundleID: hit?.bundleID ?? "",
+                    excludedAppNames: prefs.excludedApps,
+                    webTainted: true,
+                    privacyShieldEnabled: prefs.enabled
                 ) {
                     return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
+                }
+                if let hit, !hit.title.isEmpty, hit.title.caseInsensitiveCompare(nodeTitle) != .orderedSame {
+                    if let hitRisk = SafetyGate.evaluateRisk(
+                        for: step,
+                        frontmostApp: frontName,
+                        frontmostBundleID: frontBundle,
+                        targetElementTitle: hit.title,
+                        targetAppName: hit.appName,
+                        targetBundleID: hit.bundleID,
+                        excludedAppNames: prefs.excludedApps,
+                        webTainted: true,
+                        privacyShieldEnabled: prefs.enabled
+                    ) {
+                        return textContent("Blocked by Benson SafetyGate: \(hitRisk.reason)", isError: true)
+                    }
                 }
                 let res = AccessibilityEngine.shared.press(id: axID, backgroundOnly: bg)
                 return textContent(res.detail, isError: !res.ok)
@@ -218,35 +330,73 @@ public enum JarvisMCPServer {
                     for: step,
                     frontmostApp: frontName,
                     frontmostBundleID: frontBundle,
-                    excludedAppNames: prefs.excludedApps
+                    excludedAppNames: prefs.excludedApps,
+                    webTainted: true,
+                    privacyShieldEnabled: prefs.enabled
                 ) {
                     return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
                 }
                 let cursor = InputInjector.shared.currentMouseLocation()
                 var hitPoint: CGPoint? = nil
+                var ocrHit: OCRHit? = nil
                 if let hit = try? await ScreenVisionEngine.shared.findTextOnScreen(
                     target,
                     nearPoint: cursor,
                     privacyShieldEnabled: prefs.enabled,
                     excludedAppNames: prefs.excludedApps
                 ) {
+                    ocrHit = hit
                     hitPoint = hit.center
-                } else if let jevKey = KeychainStore.load(.jev),
-                          let frame = try? await ScreenVisionEngine.shared.captureActiveContext(
-                              preferActiveWindow: false,
-                              cursorGlobalPoint: cursor,
-                              privacyShieldEnabled: prefs.enabled,
-                              excludedAppNames: prefs.excludedApps
-                          ),
-                          let box = await JevClient.shared.locateUIElementBox(targetDescription: target, jpegData: frame.jpegData, apiKey: jevKey) {
-                    let imgPt = CGPoint(
-                        x: box.normalizedCenter.x * frame.encodedSize.width,
-                        y: box.normalizedCenter.y * frame.encodedSize.height
-                    )
-                    hitPoint = frame.toLogicalPoint(imageX: Double(imgPt.x), imageY: Double(imgPt.y))
+                } else if let jevKey = KeychainStore.load(.jev) {
+                    let frontBlocked = PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: frontBundle)
+                        || (prefs.enabled && PrivacyAppPolicy.isPrivacyBlocked(
+                            appName: frontName,
+                            bundleID: frontBundle,
+                            userExcludedApps: prefs.excludedApps
+                        ))
+                    if frontBlocked {
+                        return textContent("Blocked by Benson SafetyGate: target app is protected by Privacy Shield", isError: true)
+                    }
+                    let windowHint = AccessibilityEngine.shared.focusedWindowHint(for: frontPID)
+                    let secureRects = AccessibilityEngine.shared.captureSecureFieldRects(excludedAppNames: prefs.excludedApps)
+                    if let frame = try? await ScreenVisionEngine.shared.captureActiveContext(
+                        preferActiveWindow: false,
+                        frontmostPID: frontPID,
+                        preferredWindowFrame: windowHint?.frame,
+                        preferredWindowTitle: windowHint?.title,
+                        cursorGlobalPoint: cursor,
+                        privacyShieldEnabled: prefs.enabled,
+                        excludedAppNames: prefs.excludedApps,
+                        secureFieldGlobalRects: secureRects
+                    ),
+                    let box = await JevClient.shared.locateUIElementBox(targetDescription: target, jpegData: frame.jpegData, apiKey: jevKey) {
+                        let imgPt = CGPoint(
+                            x: box.normalizedCenter.x * frame.encodedSize.width,
+                            y: box.normalizedCenter.y * frame.encodedSize.height
+                        )
+                        hitPoint = frame.toLogicalPoint(imageX: Double(imgPt.x), imageY: Double(imgPt.y))
+                    }
                 }
                 guard let pt = hitPoint else {
                     return textContent("Could not locate '\(target)' on screen", isError: true)
+                }
+                if let ocrHit, !ocrHit.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let ocrStep = ActionStep(
+                        op: "ocr_click", id: nil, x: nil, y: nil, end_x: nil, end_y: nil,
+                        dx: nil, dy: nil, text: nil, key: nil, keys: nil, target: ocrHit.text,
+                        url: nil, query: nil, script: nil, command: nil, ms: nil, label: target
+                    )
+                    if let ocrRisk = SafetyGate.evaluateRisk(
+                        for: ocrStep,
+                        frontmostApp: frontName,
+                        frontmostBundleID: frontBundle,
+                        targetElementTitle: ocrHit.text,
+                        excludedAppNames: prefs.excludedApps,
+                        webTainted: true,
+                        privacyShieldEnabled: prefs.enabled
+                    ) {
+                        return textContent("Blocked by Benson SafetyGate: \(ocrRisk.reason)", isError: true)
+                    }
                 }
                 return performSafeClick(at: pt, background: bg, clickCount: doubleClick ? 2 : 1, rightButton: rightClick, prefs: prefs)
             }
@@ -284,7 +434,8 @@ public enum JarvisMCPServer {
                 frontmostApp: front?.localizedName ?? "",
                 frontmostBundleID: front?.bundleIdentifier ?? "",
                 excludedAppNames: prefs.excludedApps,
-                webTainted: true
+                webTainted: true,
+                privacyShieldEnabled: prefs.enabled
             ) {
                 return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
@@ -305,7 +456,8 @@ public enum JarvisMCPServer {
                 frontmostApp: front?.localizedName ?? "",
                 frontmostBundleID: front?.bundleIdentifier ?? "",
                 excludedAppNames: prefs.excludedApps,
-                webTainted: true
+                webTainted: true,
+                privacyShieldEnabled: prefs.enabled
             ) {
                 return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
@@ -313,19 +465,19 @@ public enum JarvisMCPServer {
             return textContent(ok ? "Pressed \(keys.joined(separator: "+"))" : "Unknown key in \(keys)", isError: !ok)
 
         case "benson_scroll", "jarvis_scroll":
-            let dy = Int32((args["dy"] as? NSNumber)?.intValue ?? -6)
-            let dx = Int32((args["dx"] as? NSNumber)?.intValue ?? 0)
+            let (dx, dy) = scrollDeltas(from: args)
             let pt: CGPoint? = {
                 guard let x = (args["x"] as? NSNumber)?.doubleValue,
                       let y = (args["y"] as? NSNumber)?.doubleValue,
                       x.isFinite, y.isFinite else { return nil }
                 return CGPoint(x: x, y: y)
             }()
-            if let pt, let hit = AccessibilityEngine.shared.hitTestElement(at: pt),
-               (PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: hit.bundleID)
-                || (prefs.enabled && PrivacyAppPolicy.isPrivacyBlocked(appName: hit.appName, bundleID: hit.bundleID, userExcludedApps: prefs.excludedApps))) {
-                return textContent("Blocked scroll inside protected or Privacy Shield window", isError: true)
-            } else if pt == nil, let front = NSWorkspace.shared.frontmostApplication {
+            if let pt, let hit = AccessibilityEngine.shared.hitTestElement(at: pt) {
+                if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: hit.bundleID)
+                    || (prefs.enabled && PrivacyAppPolicy.isPrivacyBlocked(appName: hit.appName, bundleID: hit.bundleID, userExcludedApps: prefs.excludedApps)) {
+                    return textContent("Blocked scroll inside protected or Privacy Shield window", isError: true)
+                }
+            } else if let front = NSWorkspace.shared.frontmostApplication {
                 let bid = front.bundleIdentifier ?? ""
                 let name = front.localizedName ?? ""
                 if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bid)
@@ -345,7 +497,12 @@ public enum JarvisMCPServer {
                 dx: nil, dy: nil, text: nil, key: nil, keys: nil, target: app,
                 url: nil, query: nil, script: nil, command: nil, ms: nil, label: nil
             )
-            if let risk = SafetyGate.evaluateRisk(for: step, excludedAppNames: prefs.excludedApps, webTainted: true) {
+            if let risk = SafetyGate.evaluateRisk(
+                for: step,
+                excludedAppNames: prefs.excludedApps,
+                webTainted: true,
+                privacyShieldEnabled: prefs.enabled
+            ) {
                 return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
             let r = await SystemToolsEngine.shared.openApp(app, excludedAppNames: prefs.excludedApps)
@@ -355,26 +512,39 @@ public enum JarvisMCPServer {
             guard let url = args["url"] as? String, !url.isEmpty else {
                 return textContent("Missing `url`", isError: true)
             }
-            if PrivacyRedactor.containsSecret(url) {
+            if SafetyGate.containsSecretRawOrDecoded(url) {
+                return textContent("Blocked: URL contains a detected secret", isError: true)
+            }
+            guard let parsedURL = SafetyGate.tryNormalizeHTTPURL(url),
+                  WebSearchEngine.isSafePublicHTTPURL(parsedURL) else {
+                return textContent("Blocked: unsafe or non-public URL", isError: true)
+            }
+            let normalizedURL = parsedURL.absoluteString
+            if SafetyGate.containsSecretRawOrDecoded(normalizedURL) {
                 return textContent("Blocked: URL contains a detected secret", isError: true)
             }
             let step = ActionStep(
                 op: "open_url", id: nil, x: nil, y: nil, end_x: nil, end_y: nil,
                 dx: nil, dy: nil, text: nil, key: nil, keys: nil, target: nil,
-                url: url, query: nil, script: nil, command: nil, ms: nil, label: nil
+                url: normalizedURL, query: nil, script: nil, command: nil, ms: nil, label: nil
             )
-            if let risk = SafetyGate.evaluateRisk(for: step, excludedAppNames: prefs.excludedApps, webTainted: true) {
+            if let risk = SafetyGate.evaluateRisk(
+                for: step,
+                excludedAppNames: prefs.excludedApps,
+                webTainted: true,
+                privacyShieldEnabled: prefs.enabled
+            ) {
                 return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
             let bg = (args["background"] as? Bool) ?? prefs.defaultBackground
-            let r = await SystemToolsEngine.shared.openURL(url, allowTabReuse: true, activateBrowser: !bg)
+            let r = await SystemToolsEngine.shared.openURL(normalizedURL, allowTabReuse: true, activateBrowser: !bg)
             return textContent(r.output, isError: !r.ok)
 
         case "benson_web_search", "jarvis_web_search":
             guard let query = args["query"] as? String, !query.isEmpty else {
                 return textContent("Missing `query`", isError: true)
             }
-            if PrivacyRedactor.containsSecret(query) {
+            if SafetyGate.containsSecretRawOrDecoded(query) {
                 return textContent("Blocked: query contains a detected secret", isError: true)
             }
             let r = await WebSearchEngine.shared.search(query)
@@ -385,7 +555,7 @@ public enum JarvisMCPServer {
             guard let url = args["url"] as? String, !url.isEmpty else {
                 return textContent("Missing `url`", isError: true)
             }
-            if PrivacyRedactor.containsSecret(url) {
+            if SafetyGate.containsSecretRawOrDecoded(url) {
                 return textContent("Blocked: URL contains a detected secret", isError: true)
             }
             let r = await WebSearchEngine.shared.fetchURL(url)
@@ -395,6 +565,25 @@ public enum JarvisMCPServer {
         default:
             return textContent("Unknown tool: \(name)", isError: true)
         }
+    }
+
+    /// Safely converts an untrusted JSON numeric scroll delta into `Int32` clamped to `[-10_000, 10_000]`
+    /// without trapping on `Int64.max`, `Int64.min`, oversized floats, or non-finite values.
+    public static func clampedScrollDelta(_ raw: Any?, default defaultValue: Int32) -> Int32 {
+        guard let num = raw as? NSNumber else { return defaultValue }
+        if CFGetTypeID(num) == CFBooleanGetTypeID() { return defaultValue }
+        let d = num.doubleValue
+        guard d.isFinite else { return defaultValue }
+        if d >= 10_000 { return 10_000 }
+        if d <= -10_000 { return -10_000 }
+        return Int32(d.rounded(.towardZero))
+    }
+
+    internal static func scrollDeltas(from args: [String: Any]) -> (dx: Int32, dy: Int32) {
+        (
+            dx: clampedScrollDelta(args["dx"], default: 0),
+            dy: clampedScrollDelta(args["dy"], default: -6)
+        )
     }
 
     private static func performSafeClick(
@@ -419,7 +608,9 @@ public enum JarvisMCPServer {
             targetElementTitle: hit?.title ?? "",
             targetAppName: hit?.appName ?? "",
             targetBundleID: hit?.bundleID ?? "",
-            excludedAppNames: prefs.excludedApps
+            excludedAppNames: prefs.excludedApps,
+            webTainted: true,
+            privacyShieldEnabled: prefs.enabled
         ) {
             return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
         }
@@ -606,5 +797,18 @@ private final class SyncResponseBox: @unchecked Sendable {
 
     func get() -> Data? {
         lock.withLock { data }
+    }
+}
+
+private final class AtomicFlagBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func setTrue() {
+        lock.withLock { flag = true }
+    }
+
+    func isTrue() -> Bool {
+        lock.withLock { flag }
     }
 }

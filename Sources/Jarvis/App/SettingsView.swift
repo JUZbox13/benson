@@ -32,6 +32,7 @@ public struct SettingsView: View {
     @State private var ollamaStatusNote: String = ""
     @State private var isDetectingOllama: Bool = false
     @State private var memoryClearedNote: Bool = false
+    @State private var shortcutsClearedNote: Bool = false
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @State private var launchAtLoginNote: String = ""
 
@@ -45,14 +46,33 @@ public struct SettingsView: View {
         self.onQuit = onQuit
     }
 
+    private var isSetupNeeded: Bool {
+        JarvisAppDelegate.needsSetup(
+            providerChoice: appState.providerChoice,
+            hasAnthropicKey: appState.hasAnthropicKey,
+            hasOpenAIKey: appState.hasOpenAIKey,
+            hasCustomKey: appState.hasCustomKey,
+            customBaseURL: appState.customBaseURL,
+            customModelID: appState.customModelID,
+            hasAccessibility: appState.permissions.accessibility,
+            hasScreenRecording: appState.permissions.screenRecording
+        )
+    }
+
     public var body: some View {
+        let setupNeeded = isSetupNeeded
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 headerRow
                 sessionBar
                 apiCard
-                voiceAndPrivacyCard
-                permissionsAndTestCard
+                if setupNeeded {
+                    permissionsAndTestCard(prominentDemo: true)
+                    voiceAndPrivacyCard
+                } else {
+                    voiceAndPrivacyCard
+                    permissionsAndTestCard(prominentDemo: false)
+                }
                 advancedDisclosure
             }
             .padding(16)
@@ -68,6 +88,12 @@ public struct SettingsView: View {
             appState.isEarlybirdAvailable = EarlybirdLocalSTT.isAvailableOnDisk()
             appState.isSileroVADInstalled = SileroVADController.isModelCachedOnDisk()
             appState.isSmartTurnInstalled = SmartTurnController.isModelCachedOnDisk()
+            appState.isSpeakerModelInstalled = SpeakerVerifierController.isModelCachedOnDisk()
+            appState.isSpeakerEnrolled = SpeakerVerifierController.shared.isEnrolled
+            appState.speakerEnrollProgress = SpeakerVerifierController.shared.isEnrolled
+                ? SpeakerVerifierController.requiredEnrollmentPhrases
+                : SpeakerVerifierController.shared.pendingEnrollmentCount(deviceID: SpeakerVerifierController.currentDefaultInputDeviceUID())
+            appState.isEnhancerModelInstalled = SpeechEnhancerController.isModelCachedOnDisk()
             ParakeetLocalSTT.shared.refreshInstallState()
             appState.refreshMemoryUsage()
             launchAtLogin = (SMAppService.mainApp.status == .enabled)
@@ -199,52 +225,80 @@ public struct SettingsView: View {
     private var sessionBar: some View {
         let turns = max(1, appState.sessionTurnCount / 2)
         let hasHistory = appState.sessionTurnCount > 0
-        return HStack(spacing: 8) {
-            Image(systemName: hasHistory ? "bubble.left.and.bubble.right.fill" : "sparkles")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(hasHistory ? Color.accentColor : Color.secondary)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: hasHistory ? "bubble.left.and.bubble.right.fill" : "sparkles")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(hasHistory ? Color.accentColor : Color.secondary)
 
-            Text(hasHistory
-                 ? "Session active · \(turns) \(turns == 1 ? "turn" : "turns")"
-                 : "Fresh session ready")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(hasHistory ? Color.primary : Color.secondary)
-                .lineLimit(1)
+                Text(hasHistory
+                     ? "Session active · \(turns) \(turns == 1 ? "turn" : "turns")"
+                     : "Fresh session ready")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(hasHistory ? Color.primary : Color.secondary)
+                    .lineLimit(1)
 
-            Spacer()
+                Spacer()
 
-            if !appState.drawings.isEmpty {
-                Button {
-                    appState.clearDrawings()
-                } label: {
-                    Label("Clear Drawings", systemImage: "eraser")
-                        .font(.caption.weight(.medium))
+                if !appState.drawings.isEmpty {
+                    Button {
+                        appState.clearDrawings()
+                    } label: {
+                        Label("Clear Drawings", systemImage: "eraser")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Clear on-screen drawings")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Clear on-screen drawings")
+
+                if hasHistory {
+                    Button {
+                        JarvisOrchestrator.shared.clearSession(showConfirmation: true)
+                    } label: {
+                        Label("New Session", systemImage: "arrow.counterclockwise")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .help("Clear conversation context and start fresh (or say \"new session\")")
+                } else {
+                    Button {
+                        JarvisOrchestrator.shared.clearSession(showConfirmation: true)
+                    } label: {
+                        Label("New Session", systemImage: "arrow.counterclockwise")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Clear conversation context and start fresh (or say \"new session\")")
+                }
             }
 
-            if hasHistory {
-                Button {
-                    JarvisOrchestrator.shared.clearSession(showConfirmation: true)
-                } label: {
-                    Label("New Session", systemImage: "arrow.counterclockwise")
-                        .font(.caption.weight(.semibold))
+            if let watcher = appState.activeWatcherSummary, !watcher.isEmpty {
+                Divider()
+                HStack(spacing: 6) {
+                    Image(systemName: "eye.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text(watcher)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Button {
+                        LocalWatcherManager.shared.cancelAll()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16, height: 16)
+                            .background(Color.primary.opacity(0.08), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Cancel active screen watcher")
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .help("Clear conversation context and start fresh (or say \"new session\")")
-            } else {
-                Button {
-                    JarvisOrchestrator.shared.clearSession(showConfirmation: true)
-                } label: {
-                    Label("New Session", systemImage: "arrow.counterclockwise")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Clear conversation context and start fresh (or say \"new session\")")
             }
         }
         .padding(.horizontal, 12)
@@ -667,7 +721,7 @@ public struct SettingsView: View {
 
     // MARK: - Permissions & Quick Test
 
-    private var permissionsAndTestCard: some View {
+    private func permissionsAndTestCard(prominentDemo: Bool) -> some View {
         card("Permissions & Quick Command") {
             HStack(spacing: 6) {
                 permButton("Mic", ok: appState.permissions.microphone) {
@@ -731,18 +785,38 @@ public struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
-                Button {
-                    PopoverMetricsState.shared.onRequestCloseSettingsPopover?()
-                    appState.playOfflineDemoTour()
-                } label: {
-                    Label("Try Demo", systemImage: "play.circle")
-                        .font(.caption2.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .disabled(appState.phase != .sleeping || appState.pendingConfirmation != nil)
-                .help("Preview Benson's orb, hand-drawn overlay, and reply card offline (no API key or permissions needed)")
+                tryDemoButton(prominent: prominentDemo)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func tryDemoButton(prominent: Bool) -> some View {
+        let disabled = appState.phase != .sleeping || appState.pendingConfirmation != nil
+        if prominent {
+            Button {
+                PopoverMetricsState.shared.onRequestCloseSettingsPopover?()
+                appState.playOfflineDemoTour()
+            } label: {
+                Label("Try Demo", systemImage: "play.circle")
+                    .font(.caption2.weight(.medium))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            .disabled(disabled)
+            .help("Preview Benson's orb, hand-drawn overlay, and reply card offline (no API key or permissions needed)")
+        } else {
+            Button {
+                PopoverMetricsState.shared.onRequestCloseSettingsPopover?()
+                appState.playOfflineDemoTour()
+            } label: {
+                Label("Try Demo", systemImage: "play.circle")
+                    .font(.caption2.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(disabled)
+            .help("Preview Benson's orb, hand-drawn overlay, and reply card offline (no API key or permissions needed)")
         }
     }
 
@@ -989,6 +1063,45 @@ public struct SettingsView: View {
                     }
                 }
 
+                speakerVerifierRow
+                speechEnhancerRow
+
+                Toggle(isOn: $appState.useDeepEscalation) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Deep Model Escalation")
+                        Text("Escalate hard/stuck turns to Sonnet 5.5 / Sol (otherwise stays fast-only).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle(isOn: $appState.useOpenAIFastMode) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("OpenAI Fast Mode")
+                        Text("Uses service_tier: fast on OpenAI (~2x token cost).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle(isOn: $appState.useOpenAIWebSocket) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("OpenAI WebSocket Mode (Beta)")
+                        Text("Persistent connection with store: false (auto-falls back to REST).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle(isOn: $appState.useSpeculativeTriageOverlap) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Speculative Open-Mic Overlap")
+                        Text("Starts buffered LLM stream alongside open-mic triage (~120-170 ms faster).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
                         Text("Push-to-Talk")
@@ -1178,6 +1291,31 @@ public struct SettingsView: View {
                     .controlSize(.small)
                 }
 
+                // Opt-In Local Voice Shortcuts (`shortcuts.md`)
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Voice Shortcuts (shortcuts.md)")
+                            .font(.subheadline)
+                        Text(shortcutsClearedNote ? "Shortcuts cleared." : "Say \"when I say <phrase>, <action>\" · 0 I/O when empty")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Open") {
+                        JarvisShortcutStore.shared.openInDefaultEditor()
+                    }
+                    .controlSize(.small)
+                    Button("Clear", role: .destructive) {
+                        JarvisShortcutStore.shared.clear()
+                        shortcutsClearedNote = true
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 2_000_000_000)
+                            shortcutsClearedNote = false
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
                 Divider()
 
                 HStack {
@@ -1291,6 +1429,169 @@ public struct SettingsView: View {
             return "Smart Turn v3.2 installed · activates automatically when listening"
         }
         return "Not downloaded yet · click Download (~16 MB) to enable (using timers for now)"
+    }
+
+    private var speakerVerifierRow: some View {
+        let speakerSupported = SpeakerVerifierController.isSupportedOnThisOS
+        return HStack(spacing: 8) {
+            Toggle(isOn: $appState.useSpeakerVerification) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Voice ID (Speaker Verification, Beta)")
+                    Text(speakerVerifierSubtitle)
+                        .font(.caption2)
+                        .foregroundStyle(speakerStatusIsWarning ? Color.orange : Color.secondary)
+                }
+            }
+            .disabled(!speakerSupported)
+            if speakerSupported {
+                speakerVerifierActionControl
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var speakerVerifierActionControl: some View {
+        if !appState.isSpeakerModelInstalled {
+            if appState.isSpeakerDownloading {
+                ProgressView().controlSize(.mini)
+            } else {
+                Button("Download (~8 MB)") {
+                    downloadSpeakerModel()
+                }
+                .controlSize(.mini)
+            }
+        } else if !appState.isSpeakerEnrolled {
+            if appState.isSpeakerEnrollingPhrase {
+                ProgressView().controlSize(.mini)
+            } else {
+                Button("Record phrase (\(appState.speakerEnrollProgress)/\(SpeakerVerifierController.requiredEnrollmentPhrases))") {
+                    recordSpeakerEnrollmentPhrase()
+                }
+                .controlSize(.mini)
+            }
+        } else {
+            Button("Clear", role: .destructive) {
+                SpeakerVerifierController.shared.clearProfile()
+                appState.isSpeakerEnrolled = false
+                appState.speakerEnrollProgress = 0
+                appState.speakerStatusNote = ""
+            }
+            .controlSize(.mini)
+        }
+    }
+
+    private func downloadSpeakerModel() {
+        Task { @MainActor in
+            appState.isSpeakerDownloading = true
+            let ok = await SpeakerVerifierController.shared.downloadModelIfNeeded { msg in
+                appState.speakerStatusNote = msg
+            }
+            let verifier = SpeakerVerifierController.shared
+            appState.isSpeakerDownloading = verifier.isDownloading
+            appState.isSpeakerModelInstalled = verifier.isModelInstalled
+            appState.isSpeakerEnrolled = verifier.isEnrolled
+            if ok && verifier.statusNote.isEmpty {
+                appState.speakerStatusNote = ""
+            }
+        }
+    }
+
+    private func recordSpeakerEnrollmentPhrase() {
+        Task { @MainActor in
+            guard WakeAndSTTManager.shared.isRunning else {
+                appState.speakerStatusNote = "Enable wake listening and Microphone access to record."
+                return
+            }
+            let previousCount = appState.speakerEnrollProgress
+            appState.isSpeakerEnrollingPhrase = true
+            appState.speakerStatusNote = ""
+            let result = await WakeAndSTTManager.shared.captureSpeakerEnrollmentSample()
+            appState.isSpeakerEnrollingPhrase = false
+            appState.speakerEnrollProgress = result.enrolledCount
+            appState.isSpeakerEnrolled = SpeakerVerifierController.shared.isEnrolled || result.completed
+            if result.completed {
+                appState.speakerStatusNote = ""
+            } else if result.enrolledCount == previousCount {
+                appState.speakerStatusNote = "Could not capture phrase · speak clearly and try again."
+            }
+        }
+    }
+
+    private var speechEnhancerRow: some View {
+        let enhancerSupported = SystemAudioLoopback.isSupported
+        return HStack(spacing: 8) {
+            Toggle(isOn: $appState.useSpeechEnhancement) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Speaker Echo Cancellation (LocalVQE, Beta)")
+                    Text(speechEnhancerSubtitle)
+                        .font(.caption2)
+                        .foregroundStyle(enhancerStatusIsWarning ? Color.orange : Color.secondary)
+                }
+            }
+            .disabled(!enhancerSupported)
+            if enhancerSupported && !appState.isEnhancerModelInstalled {
+                if appState.isEnhancerDownloading {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Button("Download (~19 MB)") {
+                        downloadEnhancerModel()
+                    }
+                    .controlSize(.mini)
+                }
+            }
+        }
+    }
+
+    private func downloadEnhancerModel() {
+        Task { @MainActor in
+            appState.isEnhancerDownloading = true
+            let ok = await SpeechEnhancerController.shared.downloadModelIfNeeded { msg in
+                appState.enhancerStatusNote = msg
+            }
+            let enhancer = SpeechEnhancerController.shared
+            appState.isEnhancerDownloading = enhancer.isDownloading
+            appState.isEnhancerModelInstalled = enhancer.isModelInstalled
+            if ok && enhancer.statusNote.isEmpty {
+                appState.enhancerStatusNote = ""
+            }
+        }
+    }
+
+    private var speakerStatusIsWarning: Bool {
+        let note = appState.speakerStatusNote.lowercased()
+        return note.contains("failed") || note.contains("blocked") || note.contains("could not")
+            || note.contains("requires") || note.contains("enable wake listening")
+    }
+
+    private var speakerVerifierSubtitle: String {
+        if !SpeakerVerifierController.isSupportedOnThisOS {
+            return "Requires macOS 15+"
+        }
+        if !appState.speakerStatusNote.isEmpty {
+            return appState.speakerStatusNote
+        }
+        if appState.isSpeakerEnrollingPhrase {
+            return "Listening (~2.8s)… speak naturally in your normal voice."
+        }
+        if appState.isSpeakerEnrolled {
+            return "Enrolled · stores only a ~1 KB local fingerprint, zero audio saved."
+        }
+        return "Stores only a ~1 KB local fingerprint, zero audio saved."
+    }
+
+    private var enhancerStatusIsWarning: Bool {
+        let note = appState.enhancerStatusNote.lowercased()
+        return note.contains("failed") || note.contains("blocked") || note.contains("requires")
+    }
+
+    private var speechEnhancerSubtitle: String {
+        if !SystemAudioLoopback.isSupported {
+            return "Requires macOS 14.2+"
+        }
+        if !appState.enhancerStatusNote.isEmpty {
+            return appState.enhancerStatusNote
+        }
+        return "Cancels loud laptop-speaker media while active."
     }
 
     private func presetChip(_ title: String, url: String, model: String) -> some View {

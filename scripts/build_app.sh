@@ -9,7 +9,15 @@ CONTENTS_DIR="${APP_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 ENTITLEMENTS_PATH="${ROOT_DIR}/Resources/Jarvis.entitlements"
 
-echo "Building ${APP_NAME} (release, Apple Silicon)..."
+RAW_VERSION="${1:-${BENSON_VERSION:-}}"
+if [[ -z "${RAW_VERSION}" && "${GITHUB_REF_NAME:-}" == v[0-9]* ]]; then
+  RAW_VERSION="${GITHUB_REF_NAME#v}"
+fi
+BUNDLE_SHORT_VERSION="${RAW_VERSION#v}"
+BUNDLE_SHORT_VERSION="${BUNDLE_SHORT_VERSION:-0.3.0}"
+BUNDLE_VERSION="${2:-${BENSON_BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-3}}}"
+
+echo "Building ${APP_NAME} ${BUNDLE_SHORT_VERSION} (${BUNDLE_VERSION}) (release, Apple Silicon)..."
 cd "${ROOT_DIR}"
 BUILD_SCRATCH="${BENSON_BUILD_PATH:-${JARVIS_BUILD_PATH:-${ROOT_DIR}/.build}}"
 SWIFT_EXTRA_ARGS=()
@@ -61,7 +69,7 @@ for tier in pico nano clear; do
   fi
 done
 
-cat > "${CONTENTS_DIR}/Info.plist" << 'EOF'
+cat > "${CONTENTS_DIR}/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -81,9 +89,9 @@ cat > "${CONTENTS_DIR}/Info.plist" << 'EOF'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.5.0</string>
+  <string>${BUNDLE_SHORT_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>5</string>
+  <string>${BUNDLE_VERSION}</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -96,6 +104,8 @@ cat > "${CONTENTS_DIR}/Info.plist" << 'EOF'
   <string>Benson uses AppleScript to control macOS apps and reuse browser tabs quickly without clicking.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>Benson captures screen frames only when needed to see visual UIs and perform on-device OCR.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Benson optionally listens to laptop speaker output only to cancel media echo from your microphone.</string>
 </dict>
 </plist>
 EOF
@@ -113,21 +123,25 @@ if [[ -z "${SIGN_IDENTITY}" ]]; then
     SIGN_IDENTITY="-"
   fi
 fi
-echo "Signing with identity: ${SIGN_IDENTITY} (Hardened Runtime)"
 
-SIGN_ARGS=(--force --options runtime --sign "${SIGN_IDENTITY}")
+if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+  echo "Signing with identity: - (ad-hoc, no Hardened Runtime)"
+  SIGN_ARGS=(--force --sign "-")
+  HELPER_SIGN_ARGS=(--force --sign "-")
+else
+  echo "Signing with identity: ${SIGN_IDENTITY} (Hardened Runtime)"
+  SIGN_ARGS=(--force --options runtime --sign "${SIGN_IDENTITY}")
+  HELPER_SIGN_ARGS=(--force --options runtime --sign "${SIGN_IDENTITY}")
+  if [[ "${SIGN_IDENTITY}" == "Developer ID Application:"* ]]; then
+    SIGN_ARGS+=(--timestamp)
+    HELPER_SIGN_ARGS+=(--timestamp)
+  fi
+fi
 if [[ -f "${ENTITLEMENTS_PATH}" ]]; then
   SIGN_ARGS+=(--entitlements "${ENTITLEMENTS_PATH}")
 fi
-if [[ "${SIGN_IDENTITY}" == "Developer ID Application:"* ]]; then
-  SIGN_ARGS+=(--timestamp)
-fi
 
 # Sign nested helper binaries FIRST (required for Hardened Runtime & Gatekeeper verification)
-HELPER_SIGN_ARGS=(--force --options runtime --sign "${SIGN_IDENTITY}")
-if [[ "${SIGN_IDENTITY}" == "Developer ID Application:"* ]]; then
-  HELPER_SIGN_ARGS+=(--timestamp)
-fi
 for helper in "${HELPERS_DIR}"/darian-*(N); do
   codesign "${HELPER_SIGN_ARGS[@]}" "${helper}"
 done

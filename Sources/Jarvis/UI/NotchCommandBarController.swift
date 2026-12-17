@@ -38,6 +38,10 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
     private var commandHistory: [String] = []
     private var historyIndex: Int?
     private var draftBeforeHistory: String = ""
+    private var toggleToken: UInt64 = 0
+    private var isTargetVisible: Bool = false
+    private var presentTask: Task<Void, Never>?
+    private var hideTask: Task<Void, Never>?
     private static let maxHistoryCount = 30
 
     private override init() {
@@ -45,7 +49,7 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
     }
 
     public var isVisible: Bool {
-        panel?.isVisible ?? false
+        isTargetVisible && (panel?.isVisible ?? false)
     }
 
     /// C16b: Persist the last 30 commands across both voice and typed turns in memory for `↑`/`↓` recall.
@@ -164,6 +168,16 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
             self.panel = p
         }
 
+        toggleToken &+= 1
+        let token = toggleToken
+        hideTask?.cancel()
+        hideTask = nil
+        presentTask?.cancel()
+        presentTask = nil
+        isTargetVisible = true
+
+        let wasAlreadyVisible = p.isVisible
+        p.ignoresMouseEvents = false
         viewModel.notchHeight = notchTop
         viewModel.isSteeringMode = JarvisOrchestrator.shared.hasRunningTask
         viewModel.inputText = ""
@@ -171,9 +185,26 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
         draftBeforeHistory = ""
         viewModel.focusTrigger += 1
 
-        NSApp.activate(ignoringOtherApps: true)
-        p.makeKeyAndOrderFront(nil)
-        SoundCuePlayer.shared.play(.wake)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if reduceMotion || wasAlreadyVisible {
+            viewModel.isExpanded = true
+            NSApp.activate(ignoringOtherApps: true)
+            p.makeKeyAndOrderFront(nil)
+        } else {
+            var snap = Transaction(animation: nil)
+            snap.disablesAnimations = true
+            withTransaction(snap) {
+                viewModel.isExpanded = false
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            p.makeKeyAndOrderFront(nil)
+            presentTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 16_000_000)
+                guard !Task.isCancelled, let self, self.toggleToken == token, self.isTargetVisible else { return }
+                self.presentTask = nil
+                self.viewModel.isExpanded = true
+            }
+        }
     }
 
     private func restoreFocus(to app: NSRunningApplication?) {
@@ -183,13 +214,53 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
     }
 
     public func hide(restoreFocus: Bool = false) {
-        panel?.orderOut(nil)
+        let wasTargetVisible = isTargetVisible
+        if !wasTargetVisible && hideTask != nil {
+            if restoreFocus {
+                self.restoreFocus(to: previousApp)
+            }
+            return
+        }
+        isTargetVisible = false
+        toggleToken &+= 1
+        let token = toggleToken
+        presentTask?.cancel()
+        presentTask = nil
+        hideTask?.cancel()
+        hideTask = nil
+
+        guard let p = panel, p.isVisible else {
+            viewModel.isExpanded = false
+            if restoreFocus {
+                self.restoreFocus(to: previousApp)
+            }
+            return
+        }
+
         if restoreFocus {
             self.restoreFocus(to: previousApp)
+        }
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || !wasTargetVisible {
+            viewModel.isExpanded = false
+            p.ignoresMouseEvents = false
+            p.orderOut(nil)
+            return
+        }
+
+        p.ignoresMouseEvents = true
+        viewModel.isExpanded = false
+        hideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled, let self, self.toggleToken == token else { return }
+            self.hideTask = nil
+            p.orderOut(nil)
+            p.ignoresMouseEvents = false
         }
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        guard isTargetVisible else { return }
         hide(restoreFocus: false)
     }
 
@@ -230,6 +301,7 @@ private final class NotchBarViewModel: ObservableObject {
     @Published var notchHeight: CGFloat = 0
     @Published var focusTrigger: Int = 0
     @Published var isSteeringMode: Bool = false
+    @Published var isExpanded: Bool = false
 }
 
 private struct NotchCommandBarView: View {
@@ -331,6 +403,21 @@ private struct NotchCommandBarView: View {
             try? await Task.sleep(nanoseconds: 35_000_000)
             isFieldFocused = true
         }
+        .scaleEffect(
+            x: viewModel.isExpanded ? 1.0 : 0.90,
+            y: viewModel.isExpanded ? 1.0 : 0.72,
+            anchor: .top
+        )
+        .opacity(viewModel.isExpanded ? 1.0 : 0.0)
+        .offset(y: viewModel.isExpanded ? 0 : -10)
+        .animation(
+            NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                ? nil
+                : (viewModel.isExpanded
+                   ? .spring(response: 0.26, dampingFraction: 0.84)
+                   : .easeOut(duration: 0.14)),
+            value: viewModel.isExpanded
+        )
         .onExitCommand {
             onDismiss()
         }

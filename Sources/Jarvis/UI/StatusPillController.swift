@@ -19,6 +19,7 @@ private final class StatusPillPanel: NSPanel {
 @MainActor
 private final class StatusPillVisibilityState: ObservableObject {
     @Published var isVisible: Bool = false
+    @Published var isPresented: Bool = false
 }
 
 /// Skydive-inspired top-center floating status widget:
@@ -39,12 +40,14 @@ public final class StatusPillController {
     private var spaceObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
     private var hideDebounceTask: Task<Void, Never>?
+    private var presentTask: Task<Void, Never>?
+    private var visibilityToken: UInt64 = 0
     private var isTemporarilyDodged: Bool = false
     private let panelWidth: CGFloat = 368
 
     /// Fixed, transcription-free set of 1-word action labels permitted in the floating status pill during `.acting`.
     public nonisolated static let allowedActingLabels: Set<String> = [
-        "Opening", "Clicking", "Typing", "Scrolling", "Searching", "Reading", "Waiting", "Working"
+        "Opening", "Clicking", "Typing", "Scrolling", "Searching", "Reading", "Waiting", "Working", "Noted"
     ]
 
     /// Resolves the floating status pill title to a strict fixed-word vocabulary so spoken user transcripts
@@ -151,6 +154,43 @@ public final class StatusPillController {
         return rect.insetBy(dx: -padding, dy: -padding).contains(pt)
     }
 
+    private func computeConfirmationCardCGFrame(panelFrame: NSRect) -> CGRect? {
+        guard let primaryH = NSScreen.screens.first?.frame.height else { return nil }
+        let panelCG = CGRect(
+            x: panelFrame.origin.x,
+            y: primaryH - panelFrame.origin.y - panelFrame.height,
+            width: panelFrame.width,
+            height: panelFrame.height
+        )
+        let cardW: CGFloat = min(344, panelCG.width)
+        let topOffset: CGFloat = 42
+        let cardH: CGFloat = max(80, panelCG.height - topOffset)
+        return CGRect(
+            x: panelCG.midX - cardW * 0.5,
+            y: panelCG.minY + topOffset,
+            width: cardW,
+            height: cardH
+        )
+    }
+
+    private func syncConfirmationCardAccessibility(appState: AppState, panelFrame: NSRect?) {
+        if appState.pendingConfirmation != nil {
+            let rect = panelFrame.flatMap { computeConfirmationCardCGFrame(panelFrame: $0) }
+            AccessibilityEngine.setConfirmationCardVisible(true, cgFrame: rect)
+        } else {
+            AccessibilityEngine.setConfirmationCardVisible(false)
+        }
+    }
+
+    /// True if a global macOS top-left point lands on (or within `padding` of) an active confirmation card.
+    public func overlapsActiveConfirmation(_ pt: CGPoint, padding: CGFloat = 12) -> Bool {
+        guard AppState.shared.pendingConfirmation != nil else { return false }
+        if let panel, let rect = computeConfirmationCardCGFrame(panelFrame: panel.frame) {
+            return rect.insetBy(dx: -padding, dy: -padding).contains(pt)
+        }
+        return AccessibilityEngine.isPointInsideActiveConfirmationCard(pt, padding: padding)
+    }
+
     /// Briefly yields the floating Status Pill panel during a hit-test / click / drag targeting the top-center
     /// area (such as Brave/X/YouTube URL & Search bars or browser tab close buttons) so it NEVER blocks clicks or trips SafetyGate!
     public func withTemporaryDodge<T>(for point: CGPoint, _ body: @MainActor () async -> T) async -> T {
@@ -175,11 +215,16 @@ public final class StatusPillController {
     }
 
     public func hide() {
+        visibilityToken &+= 1
         hideDebounceTask?.cancel()
         hideDebounceTask = nil
+        presentTask?.cancel()
+        presentTask = nil
         isTemporarilyDodged = false
+        visibilityState.isPresented = false
         visibilityState.isVisible = false
         panel?.orderOut(nil)
+        AccessibilityEngine.setConfirmationCardVisible(false)
     }
 
     private func isActiveState(appState: AppState) -> Bool {
@@ -217,25 +262,60 @@ public final class StatusPillController {
     private func sync(appState: AppState) {
         let shouldShow = isActiveState(appState: appState)
         guard shouldShow else {
-            // Smooth 220 ms hide debounce prevents brief phase handoffs from blinking the status pill off mid-task!
-            hideDebounceTask?.cancel()
+            AccessibilityEngine.setConfirmationCardVisible(false)
+            presentTask?.cancel()
+            presentTask = nil
+            guard let panel, panel.isVisible else {
+                hideDebounceTask?.cancel()
+                hideDebounceTask = nil
+                if visibilityState.isPresented { visibilityState.isPresented = false }
+                if visibilityState.isVisible { visibilityState.isVisible = false }
+                return
+            }
+            // Don't reset an already-running hide fade when unrelated Combine publishers tick.
+            guard hideDebounceTask == nil else { return }
+            visibilityToken &+= 1
+            let token = visibilityToken
+            // Smooth 220 ms hide debounce prevents brief phase handoffs from blinking the status pill off mid-task,
+            // followed by a 160 ms fade-out before releasing the window.
             hideDebounceTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 220_000_000)
-                guard !Task.isCancelled, let self else { return }
-                if !self.isActiveState(appState: appState) {
-                    self.visibilityState.isVisible = false
-                    self.panel?.orderOut(nil)
+                guard !Task.isCancelled, let self, self.visibilityToken == token else { return }
+                guard !self.isActiveState(appState: appState) else {
+                    self.hideDebounceTask = nil
+                    return
                 }
+                let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                self.visibilityState.isPresented = false
+                if !reduceMotion {
+                    try? await Task.sleep(nanoseconds: 160_000_000)
+                    guard !Task.isCancelled, self.visibilityToken == token else { return }
+                    guard !self.isActiveState(appState: appState) else {
+                        self.hideDebounceTask = nil
+                        return
+                    }
+                }
+                self.hideDebounceTask = nil
+                self.visibilityState.isVisible = false
+                self.panel?.orderOut(nil)
+                AccessibilityEngine.setConfirmationCardVisible(false)
             }
             return
         }
 
+        visibilityToken &+= 1
+        let token = visibilityToken
         hideDebounceTask?.cancel()
         hideDebounceTask = nil
+        presentTask?.cancel()
+        presentTask = nil
 
         // Pin to primary display so activating an app on a secondary monitor never teleports/hides the status pill mid-task
         let screen = NSScreen.screens.first ?? NSScreen.main
-        guard let screen else { return }
+        guard let screen else {
+            syncConfirmationCardAccessibility(appState: appState, panelFrame: nil)
+            return
+        }
 
         let targetHeight = desiredPanelHeight(for: appState)
         let notchTop = max(screen.safeAreaInsets.top, 24)
@@ -251,9 +331,29 @@ public final class StatusPillController {
         if existing.frame != frame {
             existing.setFrame(frame, display: true)
         }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if !existing.isVisible && !isTemporarilyDodged {
-            existing.orderFrontRegardless()
+            if reduceMotion {
+                visibilityState.isPresented = true
+                existing.orderFrontRegardless()
+            } else {
+                var snap = Transaction(animation: nil)
+                snap.disablesAnimations = true
+                withTransaction(snap) {
+                    visibilityState.isPresented = false
+                }
+                existing.orderFrontRegardless()
+                presentTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 16_000_000)
+                    guard !Task.isCancelled, let self, self.visibilityToken == token, self.visibilityState.isVisible else { return }
+                    self.presentTask = nil
+                    self.visibilityState.isPresented = true
+                }
+            }
+        } else if !visibilityState.isPresented {
+            visibilityState.isPresented = true
         }
+        syncConfirmationCardAccessibility(appState: appState, panelFrame: existing.frame)
     }
 
     @discardableResult
@@ -332,45 +432,30 @@ private struct DarkGlassPillBackdrop: NSViewRepresentable {
     }
 }
 
-// MARK: - Skydive-Inspired Organic Orb + Narrating Dark Pill + Mini-PiP + Confirm + Undo
+/// Isolated ~20 Hz voice-reactive orb observing ONLY `VoiceMeterState.shared` so audio-level updates
+/// redraw strictly the orb while `phase == .listening` (never the outer pill or SettingsView).
+private struct VoiceReactiveOrbView: View {
+    let phase: JarvisPhase
+    let isRecording: Bool
+    let isActive: Bool
+    @ObservedObject private var voiceMeter = VoiceMeterState.shared
 
-private struct SkydiveStatusWidgetView: View {
-    @ObservedObject var appState: AppState
-    @ObservedObject var visibility: StatusPillVisibilityState
-    @ObservedObject var guideController: GuideModeController
     @State private var orbitAngle: Double = 0
     @State private var breatheScale: CGFloat = 1.0
-    @State private var isHoveringStop: Bool = false
+    @State private var isOrbitRunning: Bool = false
 
-    private var isUndoChipOnly: Bool {
-        appState.canUndoLastTask
-            && appState.phase == .sleeping
-            && appState.pendingConfirmation == nil
-            && !appState.isScreenRecording
-            && (appState.screenRecordingCountdown ?? 0) == 0
-            && !guideController.isActive
-    }
-
-    private var statusTitle: String {
-        StatusPillController.resolvedStatusTitle(
-            phase: appState.phase,
-            liveStatusText: appState.liveStatusText,
-            isScreenRecording: appState.isScreenRecording,
-            recordingCountdown: appState.screenRecordingCountdown,
-            isGuideActive: guideController.isActive,
-            guideProgressLabel: guideController.stepProgressLabel
-        )
-    }
+    private var isListening: Bool { phase == .listening }
+    private var audioLevel: CGFloat { isListening ? CGFloat(voiceMeter.level) : 0 }
 
     private var orbColors: (outer: Color, core: Color, rim: Color) {
-        if appState.isScreenRecording || (appState.screenRecordingCountdown ?? 0) > 0 {
+        if isRecording {
             return (
                 Color(red: 1.0, green: 0.36, blue: 0.38),
                 Color(red: 0.90, green: 0.16, blue: 0.22),
                 Color(red: 1.0, green: 0.80, blue: 0.82)
             )
         }
-        switch appState.phase {
+        switch phase {
         case .listening:
             return (
                 Color(red: 0.36, green: 0.78, blue: 1.0),
@@ -404,85 +489,102 @@ private struct SkydiveStatusWidgetView: View {
         }
     }
 
-    var body: some View {
-        VStack(spacing: 3) {
-            if isUndoChipOnly {
-                undoChip
-            } else {
-                // 1. Luminous Organic Frosted-Blue Orb with crisp pointer glyph inside
-                ZStack {
-                    Circle()
-                        .fill(orbColors.outer.opacity(0.38))
-                        .frame(width: 48, height: 48)
-                        .blur(radius: 8)
-
-                    ZStack {
-                        ForEach(0..<5, id: \.self) { i in
-                            let angle = Double(i) * (360.0 / 5.0) + orbitAngle
-                            let rad = angle * .pi / 180.0
-                            Circle()
-                                .fill(
-                                    RadialGradient(
-                                        colors: [orbColors.rim.opacity(0.92), orbColors.outer.opacity(0.88), orbColors.core.opacity(0.75)],
-                                        center: .center,
-                                        startRadius: 2,
-                                        endRadius: 17
-                                    )
-                                )
-                                .frame(width: 24, height: 24)
-                                .offset(x: CGFloat(cos(rad)) * 6.5, y: CGFloat(sin(rad)) * 6.5)
-                        }
-                        Circle()
-                            .fill(
-                                RadialGradient(
-                                    colors: [orbColors.rim.opacity(0.95), orbColors.outer.opacity(0.92), orbColors.core],
-                                    center: .topLeading,
-                                    startRadius: 3,
-                                    endRadius: 22
-                                )
-                            )
-                            .frame(width: 30, height: 30)
-                    }
-                    .scaleEffect(breatheScale)
-                    .shadow(color: orbColors.core.opacity(0.35), radius: 9, y: 3)
-
-                    OrbPointerEmblem(isListening: appState.phase == .listening)
-                        .frame(width: 14, height: 14)
-                        .shadow(color: Color.white.opacity(0.45), radius: 2, y: 0.5)
-                }
-                .frame(width: 48, height: 42)
-
-                // 2. Frosted dark narrating single-line pill, Guide Mode bar, or Confirm popover
-                if let pending = appState.pendingConfirmation {
-                    confirmPill(pending)
-                } else if guideController.isActive && appState.phase == .sleeping {
-                    guideModePill
-                } else {
-                    statusPill
-                }
-
-                // 3. C13: Clickable Background Browser Mini-PiP tucked cleanly beneath the pill
-                if appState.pendingConfirmation == nil,
-                   let thumbData = appState.backgroundPiPThumbnail,
-                   let nsImage = NSImage(data: thumbData) {
-                    backgroundPiPCard(image: nsImage, title: appState.backgroundPiPTabTitle, tabID: appState.backgroundPiPTabID)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear {
-            syncAnimations(active: visibility.isVisible && !isUndoChipOnly)
-        }
-        .onChange(of: visibility.isVisible) { _, isVisible in
-            syncAnimations(active: isVisible && !isUndoChipOnly)
-        }
-        .onChange(of: isUndoChipOnly) { _, undoOnly in
-            syncAnimations(active: visibility.isVisible && !undoOnly)
+    private var baseGlowOpacity: Double {
+        if isRecording { return 0.48 }
+        switch phase {
+        case .listening: return 0.42
+        case .thinking: return 0.46
+        case .acting: return 0.38
+        case .confirming: return 0.50
+        default: return 0.34
         }
     }
 
-    private func syncAnimations(active: Bool) {
-        if active {
+    private var phaseScaleMultiplier: CGFloat {
+        if isRecording { return 1.03 }
+        switch phase {
+        case .listening: return 1.02
+        case .thinking: return 1.04
+        case .acting: return 1.0
+        case .confirming: return 1.03
+        default: return 1.0
+        }
+    }
+
+    var body: some View {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let glowOpacity = min(0.82, baseGlowOpacity + Double(audioLevel) * 0.32)
+        let petalOffset: CGFloat = 6.5 + (reduceMotion ? 0 : audioLevel * 2.2)
+        let phaseReactiveBoost: CGFloat = reduceMotion ? 1.0 : (phaseScaleMultiplier + audioLevel * 0.05)
+
+        ZStack {
+            Circle()
+                .fill(orbColors.outer.opacity(glowOpacity))
+                .frame(width: 48, height: 48)
+                .blur(radius: 8)
+                .animation(.easeInOut(duration: 0.30), value: phase)
+                .animation(.easeInOut(duration: 0.30), value: isRecording)
+                .animation(.easeOut(duration: 0.08), value: audioLevel)
+
+            ZStack {
+                ZStack {
+                    ForEach(0..<5, id: \.self) { i in
+                        let rad = Double(i) * (360.0 / 5.0) * .pi / 180.0
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    colors: [orbColors.rim.opacity(0.92), orbColors.outer.opacity(0.88), orbColors.core.opacity(0.75)],
+                                    center: .center,
+                                    startRadius: 2,
+                                    endRadius: 17
+                                )
+                            )
+                            .frame(width: 24, height: 24)
+                            .offset(x: CGFloat(cos(rad)) * petalOffset, y: CGFloat(sin(rad)) * petalOffset)
+                    }
+                }
+                .animation(.easeInOut(duration: 0.30), value: phase)
+                .animation(.easeInOut(duration: 0.30), value: isRecording)
+                .animation(.easeOut(duration: 0.08), value: petalOffset)
+                .rotationEffect(.degrees(orbitAngle))
+
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [orbColors.rim.opacity(0.95), orbColors.outer.opacity(0.92), orbColors.core],
+                            center: .topLeading,
+                            startRadius: 3,
+                            endRadius: 22
+                        )
+                    )
+                    .frame(width: 30, height: 30)
+                    .animation(.easeInOut(duration: 0.30), value: phase)
+                    .animation(.easeInOut(duration: 0.30), value: isRecording)
+            }
+            .scaleEffect(breatheScale)
+            .scaleEffect(phaseReactiveBoost)
+            .animation(.easeInOut(duration: 0.32), value: phase)
+            .animation(.easeOut(duration: 0.08), value: audioLevel)
+            .shadow(color: orbColors.core.opacity(0.35 + Double(audioLevel) * 0.20), radius: 9, y: 3)
+
+            OrbPointerEmblem(isListening: isListening, level: audioLevel)
+                .frame(width: 14, height: 14)
+                .shadow(color: Color.white.opacity(0.45), radius: 2, y: 0.5)
+        }
+        .frame(width: 48, height: 42)
+        .onAppear {
+            syncOrbit(active: isActive)
+        }
+        .onChange(of: isActive) { _, active in
+            syncOrbit(active: active)
+        }
+    }
+
+    private func syncOrbit(active: Bool) {
+        let shouldRun = active && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard shouldRun != isOrbitRunning else { return }
+        isOrbitRunning = shouldRun
+        if shouldRun {
             var resetTx = Transaction(animation: nil)
             resetTx.disablesAnimations = true
             withTransaction(resetTx) {
@@ -504,22 +606,172 @@ private struct SkydiveStatusWidgetView: View {
             }
         }
     }
+}
+
+/// 1.5 pt bottom hairline progress bar that pauses cleanly at 0% CPU when hovered or hidden.
+private struct DrainingHairlineBar: View {
+    let startedAt: Date?
+    let duration: Double
+    let isPaused: Bool
+    let color: Color
+
+    @State private var frozenFraction: CGFloat? = nil
+
+    private func fraction(at now: Date) -> CGFloat {
+        guard let startedAt, duration > 0 else { return 0 }
+        let elapsed = now.timeIntervalSince(startedAt)
+        let rem = 1.0 - (elapsed / duration)
+        return CGFloat(min(1.0, max(0.0, rem)))
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused || startedAt == nil)) { context in
+            let f = isPaused ? (frozenFraction ?? fraction(at: context.date)) : fraction(at: context.date)
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(color)
+                    .frame(width: geo.size.width * f, height: 1.5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(height: 1.5)
+        .allowsHitTesting(false)
+        .onChange(of: isPaused) { _, paused in
+            frozenFraction = paused ? fraction(at: Date()) : nil
+        }
+        .onChange(of: startedAt) { _, _ in
+            if isPaused {
+                frozenFraction = fraction(at: Date())
+            }
+        }
+    }
+}
+
+// MARK: - Skydive-Inspired Organic Orb + Narrating Dark Pill + Mini-PiP + Confirm + Undo
+
+private struct SkydiveStatusWidgetView: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var visibility: StatusPillVisibilityState
+    @ObservedObject var guideController: GuideModeController
+    @State private var isHoveringStop: Bool = false
+    @State private var confirmArmedAt: Date? = nil
+    @State private var confirmReady: Bool = false
+
+    private var isUndoChipOnly: Bool {
+        appState.canUndoLastTask
+            && appState.phase == .sleeping
+            && appState.pendingConfirmation == nil
+            && !appState.isScreenRecording
+            && (appState.screenRecordingCountdown ?? 0) == 0
+            && !guideController.isActive
+    }
+
+    private var statusTitle: String {
+        StatusPillController.resolvedStatusTitle(
+            phase: appState.phase,
+            liveStatusText: appState.liveStatusText,
+            isScreenRecording: appState.isScreenRecording,
+            recordingCountdown: appState.screenRecordingCountdown,
+            isGuideActive: guideController.isActive,
+            guideProgressLabel: guideController.stepProgressLabel
+        )
+    }
+
+    private func isConfirmationCooldownElapsed() -> Bool {
+        guard let armedAt = confirmArmedAt else { return false }
+        let now = Date()
+        if let gateStarted = SafetyGate.shared.confirmationStartedAt,
+           now.timeIntervalSince(gateStarted) < 0.30 {
+            return false
+        }
+        return now.timeIntervalSince(armedAt) >= 0.30
+    }
+
+    var body: some View {
+        let isRecording = appState.isScreenRecording || (appState.screenRecordingCountdown ?? 0) > 0
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        VStack(spacing: 3) {
+            if isUndoChipOnly {
+                undoChip
+            } else {
+                // 1. Luminous Organic Frosted-Blue Orb with crisp voice-reactive / pointer emblem inside
+                VoiceReactiveOrbView(
+                    phase: appState.phase,
+                    isRecording: isRecording,
+                    isActive: visibility.isVisible && !isUndoChipOnly
+                )
+
+                // 2. Frosted dark narrating single-line pill, Guide Mode bar, or Confirm popover
+                if let pending = appState.pendingConfirmation {
+                    confirmPill(pending)
+                } else if guideController.isActive && appState.phase == .sleeping {
+                    guideModePill
+                } else {
+                    statusPill
+                }
+
+                // 3. C13: Clickable Background Browser Mini-PiP tucked cleanly beneath the pill
+                if appState.pendingConfirmation == nil,
+                   let thumbData = appState.backgroundPiPThumbnail,
+                   let nsImage = NSImage(data: thumbData) {
+                    backgroundPiPCard(image: nsImage, title: appState.backgroundPiPTabTitle, tabID: appState.backgroundPiPTabID)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .opacity(visibility.isPresented ? 1.0 : 0.0)
+        .scaleEffect(visibility.isPresented ? 1.0 : 0.88, anchor: .top)
+        .offset(y: visibility.isPresented ? 0 : -12)
+        .animation(
+            reduceMotion
+                ? nil
+                : (visibility.isPresented
+                   ? .spring(response: 0.28, dampingFraction: 0.82)
+                   : .easeOut(duration: 0.16)),
+            value: visibility.isPresented
+        )
+        .task(id: appState.pendingConfirmation) {
+            guard appState.pendingConfirmation != nil else {
+                confirmArmedAt = nil
+                confirmReady = false
+                return
+            }
+            confirmArmedAt = Date()
+            confirmReady = false
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            confirmReady = true
+        }
+    }
 
     private var statusPill: some View {
         let isRecActive = appState.isScreenRecording || (appState.screenRecordingCountdown ?? 0) > 0
+        let canSteer = (appState.phase == .thinking || appState.phase == .acting)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         return HStack(spacing: 8) {
-            if isRecActive {
-                Circle()
-                    .fill(Color(red: 1.0, green: 0.30, blue: 0.30))
-                    .frame(width: 7, height: 7)
-            }
+            HStack(spacing: 8) {
+                if isRecActive {
+                    Circle()
+                        .fill(Color(red: 1.0, green: 0.30, blue: 0.30))
+                        .frame(width: 7, height: 7)
+                }
 
-            Text(statusTitle)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(Color.white)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
+                Text(statusTitle)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .contentTransition(.numericText())
+                    .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: statusTitle)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if appState.phase == .thinking || appState.phase == .acting {
+                    NotchCommandBarController.shared.show()
+                }
+            }
+            .help(canSteer ? "Click to steer Benson" : "")
 
             Button {
                 if isRecActive && !JarvisOrchestrator.shared.hasRunningTask {
@@ -554,7 +806,13 @@ private struct SkydiveStatusWidgetView: View {
                 )
                 .overlay(
                     Capsule()
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
+                        .strokeBorder(
+                            appState.steeringNotedFlash
+                                ? Color(red: 0.30, green: 0.86, blue: 0.54).opacity(0.85)
+                                : Color.white.opacity(0.12),
+                            lineWidth: appState.steeringNotedFlash ? 1.15 : 0.8
+                        )
+                        .animation(.easeInOut(duration: 0.2), value: appState.steeringNotedFlash)
                 )
         )
         .shadow(color: Color.black.opacity(0.28), radius: 12, y: 4)
@@ -624,11 +882,35 @@ private struct SkydiveStatusWidgetView: View {
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 7)
-            .background(Capsule().fill(Color.black))
-            .shadow(color: Color.black.opacity(0.32), radius: 12, y: 4)
+            .background(
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .environment(\.colorScheme, .dark)
+                    .overlay(
+                        Capsule()
+                            .fill(Color(red: 0.07, green: 0.08, blue: 0.11).opacity(0.84))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
+                    )
+            )
+            .overlay(alignment: .bottom) {
+                DrainingHairlineBar(
+                    startedAt: appState.undoChipStartedAt,
+                    duration: appState.undoChipDuration,
+                    isPaused: appState.isUndoHoverPaused || !visibility.isVisible,
+                    color: Color.white.opacity(0.55)
+                )
+            }
+            .clipShape(Capsule())
+            .shadow(color: Color.black.opacity(0.28), radius: 12, y: 4)
             .frame(maxWidth: 280)
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            appState.setUndoHoverPaused(hovering)
+        }
         .help("Rewind Benson's last reversible actions")
     }
 
@@ -749,6 +1031,7 @@ private struct SkydiveStatusWidgetView: View {
 
                 if pending.allowSessionRemember {
                     Button {
+                        guard confirmReady && isConfirmationCooldownElapsed() else { return }
                         SafetyGate.shared.resolveConfirmation(approved: true, allowSession: true)
                     } label: {
                         Text("This session")
@@ -766,10 +1049,13 @@ private struct SkydiveStatusWidgetView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .opacity(confirmReady ? 1.0 : 0.70)
+                    .animation(.easeOut(duration: 0.12), value: confirmReady)
                     .help("Allow this action for the rest of the session")
                 }
 
                 Button {
+                    guard confirmReady && isConfirmationCooldownElapsed() else { return }
                     SafetyGate.shared.resolveConfirmation(approved: true)
                 } label: {
                     HStack(spacing: 4) {
@@ -784,6 +1070,8 @@ private struct SkydiveStatusWidgetView: View {
                     .background(Color.white, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .opacity(confirmReady ? 1.0 : 0.70)
+                .animation(.easeOut(duration: 0.12), value: confirmReady)
             }
 
             if appState.requireVoiceConfirmation {
@@ -825,18 +1113,39 @@ private struct SkydiveStatusWidgetView: View {
                     )
             }
         }
+        .overlay(alignment: .bottom) {
+            DrainingHairlineBar(
+                startedAt: SafetyGate.shared.confirmationStartedAt ?? confirmArmedAt,
+                duration: SafetyGate.confirmationTimeoutSeconds,
+                isPaused: !visibility.isVisible,
+                color: Color(red: 1.0, green: 0.74, blue: 0.30).opacity(0.85)
+            )
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .shadow(color: Color.black.opacity(0.44), radius: 24, y: 10)
     }
 }
 
 private struct OrbPointerEmblem: View {
     let isListening: Bool
+    var level: CGFloat = 0
 
     var body: some View {
         if isListening {
-            Image(systemName: "waveform")
-                .font(.system(size: 12.5, weight: .bold))
-                .foregroundStyle(Color(red: 0.08, green: 0.14, blue: 0.24))
+            HStack(spacing: 2.0) {
+                ForEach(0..<3, id: \.self) { idx in
+                    let weight: CGFloat = (idx == 1) ? 1.0 : 0.65
+                    let baseH: CGFloat = (idx == 1) ? 6.0 : 4.0
+                    let h = min(13.0, baseH + level * 9.0 * weight)
+                    Capsule()
+                        .fill(Color(red: 0.08, green: 0.14, blue: 0.24))
+                        .frame(width: 2.3, height: h)
+                }
+            }
+            .animation(
+                NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .easeOut(duration: 0.08),
+                value: level
+            )
         } else {
             // Sleek tilted Skydive-style pointer triangle inside the luminous blue orb
             Path { p in

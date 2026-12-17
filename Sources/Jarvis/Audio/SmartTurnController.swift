@@ -1,4 +1,5 @@
 @preconcurrency import CoreML
+import CryptoKit
 import Foundation
 import os
 
@@ -16,13 +17,38 @@ public final class SmartTurnController: @unchecked Sendable {
     public static let windowSamples = 128_000 // 8.0 seconds
     public static let defaultThreshold: Float = 0.5
 
-    private static let hfRepoBase = "https://huggingface.co/aufklarer/Smart-Turn-v3.2-CoreML/resolve/main"
-    private static let modelRelativeFiles: [String] = [
+    /// Pinned revision / branch identifier for the Smart Turn v3.2 CoreML bundle.
+    /// Update alongside `expectedFileSHA256s` whenever pinning a verified commit SHA.
+    public static let pinnedRevision = "main"
+    private static let hfRepoSlug = "aufklarer/Smart-Turn-v3.2-CoreML"
+    public static var hfRepoBase: String {
+        "https://huggingface.co/\(hfRepoSlug)/resolve/\(pinnedRevision)"
+    }
+    public static let modelRelativeFiles: [String] = [
         "smart_turn.mlmodelc/analytics/coremldata.bin",
         "smart_turn.mlmodelc/coremldata.bin",
         "smart_turn.mlmodelc/model.mil",
         "smart_turn.mlmodelc/weights/weight.bin"
     ]
+
+    /// Optional per-file lowercase SHA-256 hex digests for `modelRelativeFiles`.
+    /// Any non-empty entry is verified and fails closed on mismatch; leave empty until real digests are populated.
+    public static let expectedFileSHA256s: [String: String] = [
+        "smart_turn.mlmodelc/analytics/coremldata.bin": "",
+        "smart_turn.mlmodelc/coremldata.bin": "",
+        "smart_turn.mlmodelc/model.mil": "",
+        "smart_turn.mlmodelc/weights/weight.bin": ""
+    ]
+
+    /// When `true`, refuses to install any file whose `expectedFileSHA256s` entry is missing or empty.
+    public static let requireVerifiedSHA256 = false
+
+    /// Exact HTTPS download URLs for the 4 Smart Turn v3.2 CoreML bundle files.
+    public static var modelFileURLs: [(relativePath: String, url: URL)] {
+        modelRelativeFiles.compactMap { rel in
+            URL(string: "\(hfRepoBase)/\(rel)").map { (rel, $0) }
+        }
+    }
 
     private struct RingState: Sendable {
         var enabled: Bool = false
@@ -279,6 +305,80 @@ public final class SmartTurnController: @unchecked Sendable {
         return baseMs
     }
 
+    /// Returns `true` only for HTTPS URLs hosted on HuggingFace or its official LFS CDN domains.
+    public static func isTrustedDownloadURL(_ url: URL?) -> Bool {
+        guard let url,
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty,
+              !host.hasSuffix("."),
+              url.user == nil,
+              url.password == nil else {
+            return false
+        }
+        if let port = url.port, port != 443 {
+            return false
+        }
+        let exactAllowed: Set<String> = [
+            "huggingface.co",
+            "cdn-lfs.huggingface.co",
+            "cdn-lfs-us-1.huggingface.co",
+            "cdn-lfs.hf.co",
+            "hf.co"
+        ]
+        if exactAllowed.contains(host) {
+            return true
+        }
+        return host.hasSuffix(".huggingface.co") || host.hasSuffix(".hf.co")
+    }
+
+    /// Computes the lowercase hexadecimal SHA-256 digest of a file on disk using streaming 64 KB reads.
+    public static func sha256Hex(ofFileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk: Data? = try autoreleasepool {
+                try handle.read(upToCount: 65_536)
+            }
+            guard let chunk, !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Verifies a downloaded file against `expectedDigests` (fails closed on mismatch; fails when unpinned only if `requirePinned` is `true`).
+    /// Returns `true` if verified against a non-empty digest, or `false` if unpinned and `requirePinned` is `false`.
+    public static func verifyFileSHA256(
+        at url: URL,
+        relativePath: String,
+        expectedDigests: [String: String] = expectedFileSHA256s,
+        requirePinned: Bool = requireVerifiedSHA256
+    ) throws -> Bool {
+        let expected = (expectedDigests[relativePath] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if expected.isEmpty {
+            if requirePinned {
+                throw NSError(
+                    domain: "SmartTurn",
+                    code: 6,
+                    userInfo: [NSLocalizedDescriptionKey: "Missing pinned SHA-256 for \(relativePath)"]
+                )
+            }
+            return false
+        }
+        let actual = try sha256Hex(ofFileAt: url)
+        guard actual == expected else {
+            throw NSError(
+                domain: "SmartTurn",
+                code: 7,
+                userInfo: [NSLocalizedDescriptionKey: "SHA-256 mismatch for \(relativePath)"]
+            )
+        }
+        return true
+    }
+
     private final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         func urlSession(
             _ session: URLSession,
@@ -287,7 +387,7 @@ public final class SmartTurnController: @unchecked Sendable {
             newRequest request: URLRequest,
             completionHandler: @escaping @Sendable (URLRequest?) -> Void
         ) {
-            if request.url?.scheme?.lowercased() == "https" {
+            if SmartTurnController.isTrustedDownloadURL(request.url) {
                 completionHandler(request)
             } else {
                 completionHandler(nil)
@@ -315,13 +415,17 @@ public final class SmartTurnController: @unchecked Sendable {
         defer { session.invalidateAndCancel() }
 
         var totalBytes = 0
+        var unpinnedCount = 0
         for rel in modelRelativeFiles {
-            guard let url = URL(string: "\(hfRepoBase)/\(rel)") else {
-                throw NSError(domain: "SmartTurn", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid model URL"])
+            guard let url = URL(string: "\(hfRepoBase)/\(rel)"),
+                  isTrustedDownloadURL(url) else {
+                throw NSError(domain: "SmartTurn", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid or untrusted model URL"])
             }
             let (tempFile, resp) = try await session.download(from: url)
             defer { try? fm.removeItem(at: tempFile) }
-            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            guard let http = resp as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  isTrustedDownloadURL(http.url ?? url) else {
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 throw NSError(domain: "SmartTurn", code: 3, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code) downloading \(rel)"])
             }
@@ -333,6 +437,9 @@ public final class SmartTurnController: @unchecked Sendable {
             totalBytes += size
             guard totalBytes <= 45 * 1024 * 1024 else {
                 throw NSError(domain: "SmartTurn", code: 5, userInfo: [NSLocalizedDescriptionKey: "Unexpected bundle size"])
+            }
+            if try !verifyFileSHA256(at: tempFile, relativePath: rel) {
+                unpinnedCount += 1
             }
             let target = stagingRoot.appendingPathComponent(rel)
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -352,6 +459,13 @@ public final class SmartTurnController: @unchecked Sendable {
             try fm.removeItem(at: destModelDir)
         }
         try fm.moveItem(at: stagedModelDir, to: destModelDir)
+        if unpinnedCount > 0 {
+            let count = unpinnedCount
+            let rev = pinnedRevision
+            await MainActor.run {
+                AppState.shared.appendLog("Smart Turn: installed \(count) file(s) without pinned SHA-256 (revision: \(rev))")
+            }
+        }
     }
 }
 

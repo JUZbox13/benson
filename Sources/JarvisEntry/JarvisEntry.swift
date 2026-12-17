@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import JarvisCore
 
@@ -5,8 +6,8 @@ import JarvisCore
 struct JarvisEntry {
     static func main() {
         if CommandLine.arguments.contains("--mcp") {
-            JarvisMCPServer.runStdioBlocking()
-            return
+            JarvisMCPServer.runStdio()
+            exit(0)
         }
         JarvisApp.main()
     }

@@ -61,6 +61,9 @@ public struct SafetyRisk: Sendable, Equatable {
 public final class SafetyGate {
     public static let shared = SafetyGate()
 
+    public nonisolated static let confirmationTimeoutSeconds: TimeInterval = 15.0
+    public private(set) var confirmationStartedAt: Date?
+
     private var confirmationContinuation: CheckedContinuation<Bool, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var pendingRiskForSessionAllow: SafetyRisk?
@@ -95,9 +98,19 @@ public final class SafetyGate {
         "security export",
         ".ssh/id_",
         ".aws/credentials",
+        ".kube/config",
+        ".docker/config.json",
+        ".git-credentials",
+        "_netrc",
+        ".azure",
+        ".config/gcloud",
         "login data",
+        "logins.json",
+        "key4.db",
+        "web data",
         "cookies.sqlite",
         "keychain-db",
+        "local state",
         "com.jarvis.desktop.byok",
         "com.kenveroworks.benson.byok",
         "defaults write com.jarvis.desktop",
@@ -107,7 +120,12 @@ public final class SafetyGate {
         "jarvis.confirmdestructive",
         "jarvis.enableprivacyshield",
         "jarvis.custom.baseurl",
-        "jarvis.enableshell"
+        "jarvis.enableshell",
+        "benson/settings.json",
+        "benson/memory.md",
+        "requirevoiceconfirmation",
+        "enableprivacyshield",
+        "custombaseurl"
     ]
 
     /// Safe read-only commands allowed silently when the session is NOT web-tainted and no shell
@@ -164,6 +182,33 @@ public final class SafetyGate {
         "brave browser", "google chrome", "safari", "arc", "firefox", "microsoft edge", "orion", "vivaldi", "opera"
     ]
 
+    private nonisolated static let blockedBrowserInputPrefixes: [String] = [
+        "javascript:", "vbscript:", "data:", "blob:", "view-source:",
+        "file:", "chrome://", "edge://", "brave://",
+        "about:", "shell:", "ms-", "\\\\"
+    ]
+
+    private nonisolated static let disallowedBareURLSchemes: Set<String> = [
+        "javascript", "vbscript", "data", "file", "mailto", "tel", "blob", "about", "shell",
+        "ftp", "ftps", "sftp", "ssh", "ws", "wss", "http", "https", "chrome", "edge", "brave", "view-source", "cmd"
+    ]
+
+    private nonisolated static let builtInSystemSecurityOrSelfNames: Set<String> = [
+        "benson", "jarvis",
+        "com.kenveroworks.benson", "com.jarvis.desktop",
+        "keychain access", "securityagent"
+    ]
+
+    private nonisolated static let builtInSensitiveAppNames: Set<String> = [
+        "1password", "1password7", "1password8", "onepassword",
+        "passwords", "icloud passwords", "keychain access",
+        "bitwarden", "signal", "keepass", "keepassxc",
+        "dashlane", "lastpass", "proton pass", "protonpass",
+        "nordpass", "enpass", "roboform",
+        "keeper", "keeper password manager",
+        "authy", "ente auth", "yubico authenticator"
+    ]
+
     private init() {}
 
     /// Pure OS-layer risk classifier (testable without UI).
@@ -176,31 +221,33 @@ public final class SafetyGate {
         targetBundleID: String = "",
         excludedAppNames: Set<String> = [],
         webTainted: Bool = false,
-        allowedWebHosts: Set<String> = []
+        allowedWebHosts: Set<String> = [],
+        privacyShieldEnabled: Bool = true
     ) -> SafetyRisk? {
         let effectiveApp = targetAppName.isEmpty ? frontmostApp : targetAppName
         let effectiveBundle = targetBundleID.isEmpty ? frontmostBundleID : targetBundleID
+        let effectiveDisplayApp = effectiveApp.isEmpty ? effectiveBundle : effectiveApp
 
-        // 0. Hard-block UI interactions targeting Jarvis itself, macOS security prompts, or Privacy Shield excluded apps
+        // 0. Hard-block UI interactions targeting Jarvis/Benson itself, macOS security prompts, or Privacy Shield apps
         let uiOps: Set<String> = [
-            "click", "ocr_click", "hover", "double_click", "right_click", "drag",
+            "click", "ocr_click", "hover", "double_click", "right_click", "drag", "scroll",
             "ax_press", "ax_set_value", "ax_menu",
             "type_text", "replace_selection", "hotkey", "key"
         ]
         if uiOps.contains(action.op) {
-            if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: effectiveBundle) {
+            if isSystemSecurityOrSelf(appName: effectiveApp, bundleID: effectiveBundle) {
                 return SafetyRisk(
                     reason: "Blocked interacting with Benson settings or macOS security dialog",
                     summary: "Blocked protected UI target",
-                    preview: effectiveBundle,
+                    preview: effectiveBundle.isEmpty ? effectiveApp : effectiveBundle,
                     hardBlocked: true
                 )
             }
-            if !excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: effectiveApp, bundleID: effectiveBundle, userExcludedApps: excludedAppNames) {
+            if privacyShieldEnabled && isPrivacyProtected(appName: effectiveApp, bundleID: effectiveBundle, excludedAppNames: excludedAppNames) {
                 return SafetyRisk(
-                    reason: "Blocked interacting with Privacy Shield hidden app (\(effectiveApp))",
+                    reason: "Blocked interacting with Privacy Shield hidden app (\(effectiveDisplayApp))",
                     summary: "Blocked hidden app UI",
-                    preview: effectiveApp,
+                    preview: effectiveDisplayApp,
                     hardBlocked: true
                 )
             }
@@ -214,7 +261,8 @@ public final class SafetyGate {
         case "applescript":
             let raw = action.script ?? ""
             let norm = normalizeForInspection(raw)
-            if hardBlockedCredentialPatterns.contains(where: { norm.contains($0) }) {
+            let rawLow = raw.lowercased()
+            if matchesHardBlockedCredential(norm: norm, rawLow: rawLow) {
                 return SafetyRisk(
                     reason: "Blocked attempt to access Keychain, credentials, or Benson settings",
                     summary: "Blocked credential AppleScript",
@@ -223,13 +271,21 @@ public final class SafetyGate {
                 )
             }
             let riskyAS = [
-                "do shell script", "do script", "use framework", "current application",
-                "open location", "open for access", "read file", "write ",
-                "system events", "keystroke", "key code",
-                "delete", "empty the trash", "send ", "shut down", "restart",
-                "curl", "password", "clipboard"
+                "do shell script", "do script", "run script", "load script", "store script",
+                "do javascript", "execute javascript", "use framework", "use scripting additions",
+                "current application", "with administrator privileges", "with hidden answer",
+                "nstask", "nsfilemanager", "nsurl", "posix file", "mount volume",
+                "open location", "open for access", "read file", "write ", "set eof", "close access",
+                "system events", "keystroke", "key code", "sendkeys", "wscript.shell", "shell.application",
+                "delete", "empty the trash", "empty trash", "send ", "shut down", "restart", "log out",
+                "curl", "invoke-webrequest", "invoke-restmethod", "start-process",
+                "password", "credential", "keychain", "clipboard"
             ]
-            if webTainted || riskyAS.contains(where: { norm.contains($0) }) {
+            let matchesRiskyToken = riskyAS.contains(where: { norm.contains($0) || rawLow.contains($0) })
+            let matchesShellWord = dangerousShellWordPatterns.contains(where: {
+                containsWholePhrase($0, in: norm) || containsWholePhrase($0, in: rawLow)
+            }) || matchesDangerousFindCommand(in: norm) || matchesDangerousFindCommand(in: rawLow)
+            if webTainted || matchesRiskyToken || matchesShellWord {
                 return SafetyRisk(
                     reason: webTainted
                         ? "AppleScript requested in web-tainted session"
@@ -241,14 +297,62 @@ public final class SafetyGate {
                 )
             }
 
+        case "watch_screen":
+            let thenCmd = (action.then_command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let condition = (action.condition ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let thenNorm = normalizeForInspection(thenCmd)
+            let condNorm = normalizeForInspection(condition)
+            if (!thenCmd.isEmpty && matchesHardBlockedCredential(norm: thenNorm, rawLow: thenCmd.lowercased()))
+                || (!condition.isEmpty && matchesHardBlockedCredential(norm: condNorm, rawLow: condition.lowercased())) {
+                let preview = !thenCmd.isEmpty ? thenCmd : condition
+                return SafetyRisk(
+                    reason: "Blocked screen watcher referencing credentials or Benson settings",
+                    summary: "Blocked watch_screen",
+                    preview: String(preview.prefix(120)),
+                    hardBlocked: true
+                )
+            }
+            let riskyCondition = !condition.isEmpty && (
+                containsSecretRawOrDecoded(condition)
+                || matchesDangerousShellPattern(norm: condNorm, rawLow: condition.lowercased())
+            )
+            if !thenCmd.isEmpty || webTainted || riskyCondition {
+                let preview = !thenCmd.isEmpty ? thenCmd : condition
+                let reason: String
+                if webTainted {
+                    reason = "Screen watcher requested in web-tainted session"
+                } else if !thenCmd.isEmpty {
+                    reason = "Screen watcher includes a follow-up command"
+                } else {
+                    reason = "Screen watcher condition looks sensitive or privileged"
+                }
+                return SafetyRisk(
+                    reason: reason,
+                    summary: "Watch screen",
+                    preview: String(preview.prefix(120)),
+                    allowSessionRemember: !webTainted && thenCmd.isEmpty && !riskyCondition,
+                    fullPayload: preview
+                )
+            }
+
         case "open_app":
-            let target = (action.target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTarget = action.target ?? ""
+            if rawTarget.contains("\0") {
+                return SafetyRisk(
+                    reason: "Blocked unsafe app path or flag",
+                    summary: "Blocked open_app",
+                    preview: String(rawTarget.replacingOccurrences(of: "\0", with: "").prefix(80)),
+                    hardBlocked: true
+                )
+            }
+            let target = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
             let low = target.lowercased()
+            let hasControl = target.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F })
             let isSafeSystemAppPath = (target.hasPrefix("/Applications/") || target.hasPrefix("/System/Applications/"))
                 && target.hasSuffix(".app")
                 && !target.contains("..")
                 && !target.contains("\\")
-            if !isSafeSystemAppPath && (target.hasPrefix("-") || target.contains("/") || target.contains("\\") || target.contains("..")) {
+            if hasControl || (!isSafeSystemAppPath && (target.hasPrefix("-") || target.contains("/") || target.contains("\\") || target.contains(".."))) {
                 return SafetyRisk(
                     reason: "Blocked unsafe app path or flag",
                     summary: "Blocked open_app",
@@ -256,7 +360,17 @@ public final class SafetyGate {
                     hardBlocked: true
                 )
             }
-            if !excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: target, bundleID: "", userExcludedApps: excludedAppNames) {
+            let appBase = URL(fileURLWithPath: low).deletingPathExtension().lastPathComponent
+            if isSystemSecurityOrSelf(appName: target, bundleID: target)
+                || PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: appBase) {
+                return SafetyRisk(
+                    reason: "Blocked launching protected system or Benson app (\(target))",
+                    summary: "Blocked open_app \(target)",
+                    preview: String(target.prefix(80)),
+                    hardBlocked: true
+                )
+            }
+            if privacyShieldEnabled && isPrivacyProtected(appName: target, bundleID: target, excludedAppNames: excludedAppNames) {
                 return SafetyRisk(
                     reason: "Blocked launching Privacy Shield hidden app (\(target))",
                     summary: "Blocked open_app \(target)",
@@ -264,7 +378,6 @@ public final class SafetyGate {
                     hardBlocked: true
                 )
             }
-            let appBase = URL(fileURLWithPath: low).deletingPathExtension().lastPathComponent
             if (terminalAndScriptingApps.contains(low) || terminalAndScriptingApps.contains(appBase)) && webTainted {
                 return SafetyRisk(
                     reason: "Opening Terminal/scripting app after web content",
@@ -297,10 +410,10 @@ public final class SafetyGate {
 
         case "type_text", "ax_set_value", "replace_selection":
             let txt = action.text ?? ""
-            let trimmedLow = txt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let appLow = effectiveApp.lowercased()
             if browserApps.contains(appLow) {
-                if trimmedLow.hasPrefix("javascript:") || trimmedLow.hasPrefix("data:") || trimmedLow.hasPrefix("file://") {
+                let compactLow = stripAsciiWhitespaceAndControlLower(txt)
+                if blockedBrowserInputPrefixes.contains(where: { compactLow.hasPrefix($0) }) {
                     return SafetyRisk(
                         reason: "Blocked injecting unsafe URL scheme into browser",
                         summary: "Blocked browser input",
@@ -345,6 +458,7 @@ public final class SafetyGate {
                 }
                 .map { $0.lowercased() }
             let hasCmd = keyList.contains("cmd") || keyList.contains("command") || keyList.contains("meta") || keyList.contains("⌘")
+            let hasCtrl = keyList.contains("ctrl") || keyList.contains("control") || keyList.contains("⌃")
             let hasShift = keyList.contains("shift") || keyList.contains("⇧")
             let hasDelete = keyList.contains("delete") || keyList.contains("backspace") || keyList.contains("del") || keyList.contains("bksp") || keyList.contains("forwarddelete")
             if hasCmd && hasShift && hasDelete {
@@ -380,7 +494,10 @@ public final class SafetyGate {
                 )
             }
             if terminalAndScriptingApps.contains(appLow) && webTainted {
-                if (hasCmd && keyList.contains("v")) || keyList.contains("return") || keyList.contains("enter") {
+                if (hasCmd && keyList.contains("v"))
+                    || (hasCtrl && (keyList.contains("m") || keyList.contains("j")))
+                    || keyList.contains("return")
+                    || keyList.contains("enter") {
                     return SafetyRisk(
                         reason: "Pasting or executing inside \(effectiveApp) after web content",
                         summary: "Press \(keyList.joined(separator: "+")) in \(effectiveApp)",
@@ -392,7 +509,7 @@ public final class SafetyGate {
 
         case "open_url":
             let raw = (action.url ?? action.target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if PrivacyRedactor.containsSecret(raw) {
+            if containsSecretRawOrDecoded(raw) {
                 return SafetyRisk(
                     reason: "Blocked outbound URL containing a detected secret",
                     summary: "Blocked secret in URL",
@@ -400,10 +517,7 @@ public final class SafetyGate {
                     hardBlocked: true
                 )
             }
-            let normalized = raw.contains("://") ? raw : "https://\(raw)"
-            guard let url = URL(string: normalized),
-                  let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https" else {
+            guard let url = tryNormalizeHTTPURL(raw) else {
                 return SafetyRisk(
                     reason: "Blocked non-HTTP(S) URL scheme",
                     summary: "Blocked unsafe URL",
@@ -411,6 +525,7 @@ public final class SafetyGate {
                     hardBlocked: true
                 )
             }
+            let normalized = url.absoluteString
             if webTainted {
                 let query = url.query ?? ""
                 let fragment = url.fragment ?? ""
@@ -433,7 +548,7 @@ public final class SafetyGate {
 
         case "fetch_url":
             let raw = (action.url ?? action.target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if PrivacyRedactor.containsSecret(raw) {
+            if containsSecretRawOrDecoded(raw) {
                 return SafetyRisk(
                     reason: "Blocked background fetch containing a detected secret",
                     summary: "Blocked secret exfiltration",
@@ -441,8 +556,7 @@ public final class SafetyGate {
                     hardBlocked: true
                 )
             }
-            let normalized = raw.contains("://") ? raw : "https://\(raw)"
-            guard let url = URL(string: normalized), WebSearchEngine.isSafePublicHTTPURL(url) else {
+            guard let url = tryNormalizeHTTPURL(raw), WebSearchEngine.isSafePublicHTTPURL(url) else {
                 return SafetyRisk(
                     reason: "Blocked unsafe or non-public fetch_url target",
                     summary: "Blocked fetch_url",
@@ -450,6 +564,7 @@ public final class SafetyGate {
                     hardBlocked: true
                 )
             }
+            let normalized = url.absoluteString
             if webTainted {
                 let hostLow = (url.host ?? "").lowercased()
                 if !hostMatchesAllowed(hostLow, allowedWebHosts: allowedWebHosts) {
@@ -465,7 +580,7 @@ public final class SafetyGate {
 
         case "web_search":
             let q = (action.query ?? action.text ?? action.target ?? "")
-            if PrivacyRedactor.containsSecret(q) {
+            if containsSecretRawOrDecoded(q) {
                 return SafetyRisk(
                     reason: "Blocked web_search query containing a detected secret",
                     summary: "Blocked secret in search",
@@ -480,7 +595,7 @@ public final class SafetyGate {
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             for rawCandidate in candidates {
-                let low = rawCandidate.lowercased()
+                let low = stripFormatCharacters(rawCandidate).lowercased()
                 let matchedUnambiguous = unambiguousDangerousUIPhrases.contains { containsWholePhrase($0, in: low) }
                 let matchedShortButton = rawCandidate.count <= 36
                     && shortButtonDangerousWords.contains { containsWholePhrase($0, in: low) }
@@ -504,7 +619,7 @@ public final class SafetyGate {
                 "export", "send", "share", "print", "run", "script", "install", "log out", "sign out", "revert"
             ]
             for rawCandidate in candidates {
-                let low = rawCandidate.lowercased()
+                let low = stripFormatCharacters(rawCandidate).lowercased()
                 let matchedUnambiguous = unambiguousDangerousUIPhrases.contains { containsWholePhrase($0, in: low) }
                 let matchedShortWord = rawCandidate.count <= 48
                     && shortButtonDangerousWords.contains { containsWholePhrase($0, in: low) }
@@ -530,14 +645,25 @@ public final class SafetyGate {
             let raw = action.script ?? ""
             let norm = normalizeForInspection(raw)
             let rawLow = raw.lowercased()
+            if matchesHardBlockedCredential(norm: norm, rawLow: rawLow) {
+                return SafetyRisk(
+                    reason: "Blocked browser script accessing credentials or Benson settings",
+                    summary: "Blocked browser script",
+                    preview: String(raw.prefix(100)),
+                    hardBlocked: true
+                )
+            }
             let riskyJS = [
                 "delete", "submit(", "purchase", "checkout", "payment",
                 "fetch(", "fetch`", "xmlhttprequest", "sendbeacon", "websocket",
                 "document.cookie", "document[cookie]", ".cookie", "['cookie']", "[\"cookie\"]",
                 "localstorage", "sessionstorage", "indexeddb",
-                "clipboard", "password", "credential",
+                "clipboard", "password", "credential", "navigator.credentials",
                 "window.open", "window.location", "location.href", "location.assign", "location.replace",
-                "eval(", "eval`", "function(", "document.write", "new image", "import(", "createelement(script)"
+                "eval(", "eval`", "function(", "new function", "globalthis", "fromcharcode",
+                "atob(", "btoa(", "importscripts(", "new worker", "new sharedworker",
+                "document.write", "document.execcommand", "srcdoc",
+                "new image", "import(", "createelement(script)"
             ]
             let isRisky = riskyJS.contains(where: { norm.contains($0) || rawLow.contains($0) })
             if webTainted || isRisky {
@@ -614,10 +740,205 @@ public final class SafetyGate {
         return false
     }
 
-    /// Normalize quote splitting (`c"u"rl`), backslash escaping (`c\url`), AppleScript line continuations (`¬\n`),
-    /// and repeated whitespace so simple obfuscations cannot evade keyword/credential checks.
+    /// Returns true if `raw` or up to 3 iterative percent-decoded forms contain a detected secret.
+    public nonisolated static func containsSecretRawOrDecoded(_ raw: String) -> Bool {
+        guard !raw.isEmpty else { return false }
+        if PrivacyRedactor.containsSecret(raw) { return true }
+        var current = raw
+        for _ in 0..<3 {
+            let decoded = current.removingPercentEncoding ?? lenientPercentDecode(current)
+            guard decoded != current else { break }
+            if PrivacyRedactor.containsSecret(decoded) { return true }
+            current = decoded
+        }
+        return false
+    }
+
+    private nonisolated static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
+        }
+    }
+
+    /// Fallback percent-decoder used only when `removingPercentEncoding` rejects an unrelated malformed `%` escape.
+    private nonisolated static func lenientPercentDecode(_ raw: String) -> String {
+        let bytes = Array(raw.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x25, i + 2 < bytes.count,
+               let hi = hexNibble(bytes[i + 1]),
+               let lo = hexNibble(bytes[i + 2]) {
+                out.append((hi << 4) | lo)
+                i += 3
+            } else {
+                out.append(bytes[i])
+                i += 1
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// Strict HTTP(S) URL normalizer mirroring Windows `SafetyGate.TryNormalizeHttpUrl`.
+    /// Rejects ASCII control characters, non-HTTP(S) schemes (including bare `javascript:`, `data:`,
+    /// `blob:`, `view-source:`, `about:`, `file:` without `://`), embedded userinfo (`@`), and empty hosts.
+    public nonisolated static func tryNormalizeHTTPURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F }) {
+            return nil
+        }
+
+        let low = trimmed.lowercased()
+        let normalized: String
+        if low.hasPrefix("http://") || low.hasPrefix("https://") {
+            normalized = trimmed
+        } else {
+            if trimmed.contains("://") {
+                return nil
+            }
+            let delims: Set<Character> = ["/", "?", "#", "\\"]
+            let firstDelim = trimmed.firstIndex(where: { delims.contains($0) })
+            if let firstColon = trimmed.firstIndex(of: ":"),
+               (firstDelim == nil || firstColon < firstDelim!) {
+                let hostPart = String(trimmed[..<firstColon])
+                let portStart = trimmed.index(after: firstColon)
+                let portPart = String(firstDelim.map { trimmed[portStart..<$0] } ?? trimmed[portStart...])
+                guard !hostPart.isEmpty, !portPart.isEmpty, portPart.count <= 5 else { return nil }
+                let hostLow = hostPart.lowercased()
+                if disallowedBareURLSchemes.contains(hostLow) || hostLow.hasPrefix("ms-") {
+                    return nil
+                }
+                guard hostPart.unicodeScalars.allSatisfy({
+                    ($0.value >= 0x30 && $0.value <= 0x39)
+                        || ($0.value >= 0x41 && $0.value <= 0x5A)
+                        || ($0.value >= 0x61 && $0.value <= 0x7A)
+                        || $0.value == 0x2E
+                        || $0.value == 0x2D
+                }) else { return nil }
+                guard portPart.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }),
+                      let port = Int(portPart), (1...65535).contains(port) else {
+                    return nil
+                }
+            }
+            normalized = "https://\(trimmed)"
+        }
+
+        guard let schemeRange = normalized.range(of: "://") else { return nil }
+        let authStart = schemeRange.upperBound
+        let delims: Set<Character> = ["/", "?", "#", "\\"]
+        let authEnd = normalized[authStart...].firstIndex(where: { delims.contains($0) }) ?? normalized.endIndex
+        let authority = normalized[authStart..<authEnd]
+        guard !authority.isEmpty, !authority.contains("@") else { return nil }
+
+        guard let parsed = URL(string: normalized),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              parsed.user == nil,
+              parsed.password == nil,
+              let host = parsed.host, !host.isEmpty else {
+            return nil
+        }
+        return parsed
+    }
+
+    private nonisolated static func stripAsciiWhitespaceAndControlLower(_ s: String) -> String {
+        guard !s.isEmpty else { return "" }
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(s.unicodeScalars.count)
+        for scalar in s.unicodeScalars {
+            if scalar.value <= 0x20 || scalar.value == 0x7F || scalar.properties.generalCategory == .format {
+                continue
+            }
+            if scalar.value >= 0x41 && scalar.value <= 0x5A,
+               let lower = UnicodeScalar(scalar.value + 32) {
+                out.append(lower)
+            } else {
+                out.append(scalar)
+            }
+        }
+        return String(out)
+    }
+
+    private nonisolated static func stripFormatCharacters(_ raw: String) -> String {
+        guard raw.unicodeScalars.contains(where: { $0.properties.generalCategory == .format }) else {
+            return raw
+        }
+        return String(String.UnicodeScalarView(raw.unicodeScalars.filter { $0.properties.generalCategory != .format }))
+    }
+
+    private nonisolated static func matchesPolicyToken(_ candidate: String, token: String) -> Bool {
+        candidate == token
+            || candidate.hasPrefix(token + " ")
+            || candidate.hasPrefix(token + ".")
+            || candidate.hasPrefix(token + "-")
+    }
+
+    private nonisolated static func normalizedAppBase(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.contains("/") || trimmed.hasSuffix(".app") {
+            return URL(fileURLWithPath: trimmed).deletingPathExtension().lastPathComponent
+        }
+        return trimmed
+    }
+
+    private nonisolated static func isSystemSecurityOrSelf(appName: String, bundleID: String) -> Bool {
+        let bidTrim = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !bidTrim.isEmpty && PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bidTrim) {
+            return true
+        }
+        let nameBase = normalizedAppBase(appName)
+        if !nameBase.isEmpty && builtInSystemSecurityOrSelfNames.contains(nameBase) {
+            return true
+        }
+        let bidLow = bidTrim.lowercased()
+        if !bidLow.isEmpty && builtInSystemSecurityOrSelfNames.contains(where: { matchesPolicyToken(bidLow, token: $0) }) {
+            return true
+        }
+        return false
+    }
+
+    private nonisolated static func isPrivacyProtected(
+        appName: String,
+        bundleID: String,
+        excludedAppNames: Set<String>
+    ) -> Bool {
+        if PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames) {
+            return true
+        }
+        let nameBase = normalizedAppBase(appName)
+        let bidLow = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !nameBase.isEmpty && builtInSensitiveAppNames.contains(where: { matchesPolicyToken(nameBase, token: $0) }) {
+            return true
+        }
+        if !bidLow.isEmpty && builtInSensitiveAppNames.contains(where: { matchesPolicyToken(bidLow, token: $0) }) {
+            return true
+        }
+        if !nameBase.isEmpty && !excludedAppNames.isEmpty {
+            for raw in excludedAppNames {
+                let tok = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !tok.isEmpty && matchesPolicyToken(nameBase, token: tok) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func matchesHardBlockedCredential(norm: String, rawLow: String) -> Bool {
+        hardBlockedCredentialPatterns.contains(where: { norm.contains($0) || rawLow.contains($0) })
+    }
+
+    /// Normalize Unicode format (`Cf`) invisibles, quote splitting (`c"u"rl`), backslash escaping (`c\url`),
+    /// AppleScript line continuations (`¬\n`), and repeated whitespace so simple obfuscations cannot evade
+    /// keyword/credential checks.
     public nonisolated static func normalizeForInspection(_ raw: String) -> String {
-        let stripped = raw
+        let stripped = stripFormatCharacters(raw)
             .replacingOccurrences(of: "¬\n", with: " ")
             .replacingOccurrences(of: "¬\r", with: " ")
             .replacingOccurrences(of: "\"", with: "")
@@ -669,12 +990,23 @@ public final class SafetyGate {
         webTainted: Bool,
         requireReadOnlyAllowlist: Bool = true
     ) -> SafetyRisk? {
+        let hasNewlineScalar = cmd.unicodeScalars.contains(where: { $0.value == 0x0A || $0.value == 0x0D })
         let trimmed = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        if trimmed.isEmpty {
+            if !requireReadOnlyAllowlist && hasNewlineScalar {
+                return SafetyRisk(
+                    reason: "Newline in \(sourceLabel) may execute a buffered command",
+                    summary: "Run \(sourceLabel): <newline>",
+                    preview: "<newline>",
+                    allowSessionRemember: false
+                )
+            }
+            return nil
+        }
         let norm = normalizeForInspection(trimmed)
         let rawLow = trimmed.lowercased()
 
-        if hardBlockedCredentialPatterns.contains(where: { norm.contains($0) || rawLow.contains($0) }) {
+        if matchesHardBlockedCredential(norm: norm, rawLow: rawLow) {
             return SafetyRisk(
                 reason: "Blocked access to Keychain, SSH keys, or Benson security settings",
                 summary: "Blocked \(sourceLabel): \(trimmed.prefix(50))",
@@ -700,8 +1032,16 @@ public final class SafetyGate {
             )
         }
 
-        // Block unconfirmed shell metacharacters (pipes, redirects, command substitution, subshells)
-        let hasShellMeta = trimmed.contains(where: { "|;&><$`".contains($0) })
+        // Block unconfirmed shell metacharacters, newlines (CR/LF), and glob wildcards unconditionally
+        // (including on visible terminal typing, inspected via Unicode scalars so CRLF never collapses).
+        let hasShellMeta = hasNewlineScalar || trimmed.unicodeScalars.contains(where: {
+            switch $0.value {
+            case 0x7C, 0x3B, 0x26, 0x3E, 0x3C, 0x24, 0x60, 0x2A, 0x3F: // | ; & > < $ ` * ?
+                return true
+            default:
+                return false
+            }
+        })
         if hasShellMeta {
             return SafetyRisk(
                 reason: "Shell metacharacters in \(sourceLabel) require confirmation",
@@ -713,9 +1053,8 @@ public final class SafetyGate {
 
         if requireReadOnlyAllowlist {
             // Strict read-only allowlist for hidden background `shell` execution
-            let hasExtraMeta = trimmed.contains(where: { "\n\r*?".contains($0) })
             let firstToken = norm.split(separator: " ").first.map(String.init) ?? ""
-            if hasExtraMeta || !silentReadOnlyShellBinaries.contains(firstToken) {
+            if !silentReadOnlyShellBinaries.contains(firstToken) {
                 return SafetyRisk(
                     reason: "Non-read-only \(sourceLabel) command requires confirmation",
                     summary: "Run \(sourceLabel): \(trimmed.prefix(60))",
@@ -742,6 +1081,7 @@ public final class SafetyGate {
         WakeAndSTTManager.shared.resetForConfirmation()
 
         pendingRiskForSessionAllow = risk
+        confirmationStartedAt = Date()
         state.phase = .confirming
         state.pendingConfirmation = PendingConfirmation(
             summary: risk.summary,
@@ -755,18 +1095,20 @@ public final class SafetyGate {
             DarianTTSPlayer.shared.speak("Please confirm: \(risk.summary)", voice: state.voiceReplyChoice)
         }
 
+        let timeoutNs = UInt64(Self.confirmationTimeoutSeconds * 1_000_000_000)
         let approved = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             self.confirmationContinuation?.resume(returning: false)
             self.confirmationContinuation = cont
 
             self.timeoutTask?.cancel()
             self.timeoutTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                try? await Task.sleep(nanoseconds: timeoutNs)
                 self?.resolveConfirmation(approved: false)
             }
         }
 
         pendingRiskForSessionAllow = nil
+        confirmationStartedAt = nil
         state.pendingConfirmation = nil
         return approved
     }
@@ -774,6 +1116,7 @@ public final class SafetyGate {
     public func resolveConfirmation(approved: Bool, allowSession: Bool = false) {
         timeoutTask?.cancel()
         timeoutTask = nil
+        confirmationStartedAt = nil
         DarianTTSPlayer.shared.stop()
         if approved && allowSession, let risk = pendingRiskForSessionAllow {
             allowForSession(risk)

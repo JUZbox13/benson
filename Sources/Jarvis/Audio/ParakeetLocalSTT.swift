@@ -48,7 +48,7 @@ private actor ParakeetModelWorker {
         version: AsrModelVersion,
         vocabulary: [CustomVocabularyTerm] = [],
         vocabularyKey: String = ""
-    ) async throws -> String {
+    ) async throws -> String? {
         let samples = ParakeetLocalSTT.pcm16ToFloat(pcm16k)
         return try await transcribe(
             samples,
@@ -58,12 +58,14 @@ private actor ParakeetModelWorker {
         )
     }
 
+    /// Returns `nil` when the model is not cached/available on disk, or the raw transcript string
+    /// (possibly empty) when CoreML inference actually executed.
     func transcribe(
         _ samples: [Float],
         version: AsrModelVersion,
         vocabulary: [CustomVocabularyTerm] = [],
         vocabularyKey: String = ""
-    ) async throws -> String {
+    ) async throws -> String? {
         pendingUnload = false
         let mgr: AsrManager
         if let existing = manager {
@@ -71,7 +73,7 @@ private actor ParakeetModelWorker {
         } else {
             let cacheDir = AsrModels.defaultCacheDirectory(for: version)
             guard AsrModels.modelsExist(at: cacheDir, version: version) else {
-                return ""
+                return nil
             }
             mgr = try await loadFromLocalCache(version: version)
         }
@@ -308,18 +310,19 @@ public final class ParakeetLocalSTT {
         }
     }
 
-    /// Transcribe a 16 kHz mono Int16 speech clip on-device via Parakeet Ultra CoreML ANE.
-    /// Applies a tight curated decode-time custom vocabulary (wake word, apps, redacted memory names) by default.
-    /// Returns `nil` if the model is not installed or fails so caller falls back seamlessly to the local transcript.
-    public func transcribe(
+    /// Transcribe a 16 kHz mono Int16 speech clip on-device via Parakeet Ultra CoreML ANE,
+    /// distinguishing `.emptySilence` (model ran and produced empty output after cleanup) from `.unavailable`.
+    public func transcribeOutcome(
         pcm16k: [Int16],
         wakeWord: String,
         capturedViaWakeWord: Bool,
         memorySnippet: String? = nil,
-        frontmostApp: String? = nil
-    ) async -> (text: String, latencyMs: Int)? {
+        frontmostApp: String? = nil,
+        windowTitle: String? = nil,
+        extraTerms: [String] = []
+    ) async -> TranscriptionOutcome {
         guard Self.isModelDownloaded(), pcm16k.count >= 3_200 else {
-            return nil
+            return .unavailable
         }
 
         let clock = ContinuousClock()
@@ -328,7 +331,9 @@ public final class ParakeetLocalSTT {
         let vocab = Self.buildCustomVocabulary(
             wakeWord: wakeWord,
             memorySnippet: memorySnippet,
-            frontmostApp: frontmostApp
+            frontmostApp: frontmostApp,
+            windowTitle: windowTitle,
+            extraTerms: extraTerms
         )
         let vocabKey = vocab.map { term in
             let aliasPart = (term.aliases ?? []).joined(separator: ",")
@@ -337,36 +342,66 @@ public final class ParakeetLocalSTT {
 
         do {
             // Convert PCM16 -> Float32 + AGC off @MainActor inside ParakeetModelWorker
-            let raw = try await worker.transcribePCM16(
+            guard let raw = try await worker.transcribePCM16(
                 pcm16k,
                 version: version,
                 vocabulary: vocab,
                 vocabularyKey: vocabKey
-            )
+            ) else {
+                Self.setDownloadedCache(false)
+                return .unavailable
+            }
             AppState.shared.isParakeetLoadedInRAM = await worker.isLoaded()
+            let elapsed = start.duration(to: clock.now)
+            let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
             let cleaned = CloudSTTClient.cleanCloudTranscript(
                 raw,
                 wakeWord: wakeWord,
                 capturedViaWakeWord: capturedViaWakeWord
             )
             let low = cleaned.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-            guard !low.isEmpty else { return nil }
-
-            let elapsed = start.duration(to: clock.now)
-            let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
-            return (cleaned, ms)
+            guard !low.isEmpty else {
+                return .emptySilence(latencyMs: ms)
+            }
+            return .text(cleaned, latencyMs: ms)
         } catch is CancellationError {
-            return nil
+            return .unavailable
         } catch {
             AppState.shared.appendLog("Parakeet transcribe fallback: \(error.localizedDescription)")
-            return nil
+            return .unavailable
         }
+    }
+
+    /// Transcribe a 16 kHz mono Int16 speech clip on-device via Parakeet Ultra CoreML ANE.
+    /// Applies a tight curated decode-time custom vocabulary (wake word, apps, redacted memory names) by default.
+    /// Returns `nil` if the model is not installed, returns empty silence, or fails.
+    public func transcribe(
+        pcm16k: [Int16],
+        wakeWord: String,
+        capturedViaWakeWord: Bool,
+        memorySnippet: String? = nil,
+        frontmostApp: String? = nil,
+        windowTitle: String? = nil,
+        extraTerms: [String] = []
+    ) async -> (text: String, latencyMs: Int)? {
+        if case .text(let cleaned, let ms) = await transcribeOutcome(
+            pcm16k: pcm16k,
+            wakeWord: wakeWord,
+            capturedViaWakeWord: capturedViaWakeWord,
+            memorySnippet: memorySnippet,
+            frontmostApp: frontmostApp,
+            windowTitle: windowTitle,
+            extraTerms: extraTerms
+        ) {
+            return (cleaned, ms)
+        }
+        return nil
     }
 
     // MARK: - Curated Custom Vocabulary & Robust AGC Helpers (Tested)
 
     private nonisolated static let coreVocabularyTerms: [String] = [
-        "Benson", "Skydive", "WhatsApp", "YouTube", "GitHub", "OpenAI", "Anthropic",
+        "Benson", "WhatsApp", "YouTube", "GitHub", "OpenAI", "Anthropic",
         "Claude", "ChatGPT", "Parakeet", "Earlybird", "Figma", "Notion", "Linear",
         "Spotify", "Slack", "Discord", "Telegram", "Vercel", "Ollama", "Obsidian",
         "Raycast", "Cursor", "Ghostty", "Safari", "Firefox", "LinkedIn", "Wikipedia"
@@ -382,14 +417,83 @@ public final class ParakeetLocalSTT {
         "screen", "light", "dark", "mode", "mac", "macos", "apple", "user", "name", "work", "home"
     ]
 
+    private nonisolated static let windowTitleStopwords: Set<String> = [
+        "home", "inbox", "drafts", "sent", "settings", "preferences", "untitled", "document",
+        "search", "results", "page", "pages", "index", "main", "master", "branch", "dashboard",
+        "profile", "account", "login", "sign", "signup", "signin", "welcome", "overview",
+        "notifications", "messages", "chats", "files", "folder", "downloads", "history",
+        "bookmarks", "extensions", "library", "explore", "trending", "watch", "video",
+        "videos", "music", "photos", "notes", "mail", "calendar", "window", "tabs", "new",
+        "open", "edit", "view", "help", "file", "about", "privacy", "terms", "loading",
+        "error", "private", "incognito", "browsing", "google", "brave", "chrome", "safari",
+        "firefox", "cursor", "code", "visual", "studio", "terminal", "ghostty", "finder",
+        "with", "from", "that", "this", "your", "have", "will", "what", "when", "where",
+        "which", "their", "there", "these", "those", "into", "over", "under", "after", "before",
+        "password", "passwords", "secret", "secrets", "token", "keychain", "passcode", "vault"
+    ]
+
+    /// Extracts up to `maxTerms` (default 10) sorted, deduplicated proper nouns and distinctive identifiers
+    /// from an active window title. Redacts secrets first and skips stopwords, generic chrome, and short
+    /// all-caps acronyms (<= 4 letters) so `vocabularyKey` stays compact and stable.
+    public nonisolated static func extractWindowTitleTerms(
+        from windowTitle: String?,
+        maxTerms: Int = 10
+    ) -> [String] {
+        guard let rawTitle = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawTitle.isEmpty,
+              maxTerms > 0 else {
+            return []
+        }
+        let redacted = PrivacyRedactor.redactText(rawTitle)
+        let cap = min(maxTerms, 16)
+        var byLower: [String: String] = [:]
+
+        let tokens = redacted.split { ch in
+            !(ch.isLetter || ch.isNumber || ch == "_" || ch == "-" || ch == "'")
+        }
+        for tokSub in tokens {
+            let trimmed = String(tokSub).trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+            guard trimmed.count <= 32 else { continue }
+            let letters = trimmed.filter(\.isLetter)
+            guard letters.count >= 4 else { continue }
+            let isAllCaps = letters.allSatisfy(\.isUppercase)
+            if isAllCaps && letters.count <= 4 { continue }
+
+            let lower = trimmed.lowercased()
+            if lower.contains("redacted") { continue }
+            let hexCount = trimmed.filter { ("0"..."9").contains($0) || ("a"..."f").contains($0) || ("A"..."F").contains($0) }.count
+            if trimmed.count >= 7 && hexCount == trimmed.count && trimmed.contains(where: \.isNumber) {
+                continue
+            }
+            guard !memoryStopwords.contains(lower), !windowTitleStopwords.contains(lower) else { continue }
+
+            let startsUpper = trimmed.first?.isUppercase == true
+            let hasInternalUpper = trimmed.dropFirst().contains(where: \.isUppercase)
+            let isCompoundIdent = (trimmed.contains("_") || trimmed.contains("-")) && letters.count >= 5
+            guard startsUpper || hasInternalUpper || isCompoundIdent else { continue }
+
+            if byLower[lower] == nil {
+                byLower[lower] = trimmed
+            }
+        }
+
+        return Array(
+            byLower.values
+                .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                .prefix(cap)
+        )
+    }
+
     /// Extracts a small, deduplicated list of distinctive terms (wake word, frontmost app, core apps,
-    /// and capitalized proper nouns from `memory.md`) suitable for greedy TDT biasing and cloud STT prompts.
-    /// Avoids short all-caps acronyms (<= 3 chars) so greedy TDT decoding never over-fires on single letters.
+    /// active window-title terms, and capitalized proper nouns from `memory.md`) suitable for greedy TDT biasing
+    /// and cloud STT prompts. Avoids short all-caps acronyms (<= 4 letters) so greedy TDT never over-fires.
     public nonisolated static func extractVocabularyStrings(
         wakeWord: String,
         memorySnippet: String?,
         frontmostApp: String?,
-        maxTerms: Int = 36
+        maxTerms: Int = 36,
+        windowTitle: String? = nil,
+        extraTerms: [String] = []
     ) -> [String] {
         var seen: Set<String> = []
         var out: [String] = []
@@ -437,6 +541,17 @@ public final class ParakeetLocalSTT {
             }
         }
 
+        // Pull up to 10 sorted, deduplicated proper nouns / identifiers from the active window title & callers
+        let combinedWindowTerms = (extractWindowTitleTerms(from: windowTitle, maxTerms: 10) + extraTerms)
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        var addedFromWindow = 0
+        for term in combinedWindowTerms {
+            guard addedFromWindow < 10, out.count < cap else { break }
+            let before = out.count
+            appendIfNew(term)
+            if out.count > before { addedFromWindow += 1 }
+        }
+
         for term in coreVocabularyTerms {
             appendIfNew(term)
         }
@@ -447,13 +562,17 @@ public final class ParakeetLocalSTT {
         wakeWord: String,
         memorySnippet: String?,
         frontmostApp: String?,
-        maxTerms: Int = 36
+        maxTerms: Int = 36,
+        windowTitle: String? = nil,
+        extraTerms: [String] = []
     ) -> [CustomVocabularyTerm] {
         let strings = extractVocabularyStrings(
             wakeWord: wakeWord,
             memorySnippet: memorySnippet,
             frontmostApp: frontmostApp,
-            maxTerms: maxTerms
+            maxTerms: maxTerms,
+            windowTitle: windowTitle,
+            extraTerms: extraTerms
         )
         let wakeLower = wakeWord.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return strings.map { term in

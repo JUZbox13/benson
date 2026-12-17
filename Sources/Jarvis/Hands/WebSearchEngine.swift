@@ -1,8 +1,25 @@
 import Darwin
 import Foundation
 
-/// Blocks HTTP 3xx redirects to private/localhost/non-HTTP destinations (stops SSRF via redirect).
+/// Blocks HTTP 3xx redirects to private/localhost/non-HTTP destinations (and, when `allowedHosts`
+/// is supplied, any hop outside that allowlist) to stop SSRF and cross-origin exfiltration via redirect.
+///
+/// Note on residual DNS-rebinding TOCTOU: Darwin's `URLSession` does not expose a custom socket-level
+/// `connect()` callback, so a narrow window remains between `resolvesOnlyToPublicIPs` and `URLSession`'s
+/// own connection establishment (unlike Windows `SocketsHttpHandler.ConnectCallback`). Disabling system
+/// proxies, validating every redirect hop, enforcing ports 80/443, and disabling cookies/caches mitigate
+/// the remaining surface without dropping HTTP/2 + TLS 1.2+ support.
 private final class SafePublicRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let allowedHosts: Set<String>?
+    private let maxHops: Int?
+    private let lock = NSLock()
+    private var hopCount = 0
+
+    init(allowedHosts: Set<String>? = nil, maxHops: Int? = nil) {
+        self.allowedHosts = allowedHosts
+        self.maxHops = maxHops
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -10,10 +27,19 @@ private final class SafePublicRedirectDelegate: NSObject, URLSessionTaskDelegate
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
+        if let maxHops {
+            let exceeded = lock.withLock { () -> Bool in
+                if hopCount >= maxHops { return true }
+                hopCount += 1
+                return false
+            }
+            if exceeded {
+                completionHandler(nil)
+                return
+            }
+        }
         if let url = request.url,
-           WebSearchEngine.isSafePublicHTTPURL(url),
-           let host = url.host,
-           WebSearchEngine.resolvesOnlyToPublicIPs(host: host) {
+           WebSearchEngine.isAllowedRedirectTarget(url, allowedHosts: allowedHosts) {
             completionHandler(request)
         } else {
             completionHandler(nil)
@@ -25,6 +51,7 @@ private final class SafePublicRedirectDelegate: NSObject, URLSessionTaskDelegate
 /// (e.g. searching current 2026 releases like OpenAI Skydive before drafting posts or answering questions).
 public actor WebSearchEngine {
     public static let shared = WebSearchEngine()
+    private static let maxRedirectHops = 5
 
     private let redirectDelegate = SafePublicRedirectDelegate()
     private let session: URLSession
@@ -37,6 +64,9 @@ public actor WebSearchEngine {
         cfg.httpCookieAcceptPolicy = .never
         cfg.httpCookieStorage = nil
         cfg.urlCache = nil
+        // Disable system proxy auto-resolution (HTTP/HTTPS/SOCKS/PAC/WPAD) to prevent SSRF via proxy,
+        // matching Windows `SocketsHttpHandler.UseProxy = false`.
+        cfg.connectionProxyDictionary = [:]
         cfg.tlsMinimumSupportedProtocolVersion = .TLSv12
         cfg.networkServiceType = .responsiveData
         self.session = URLSession(configuration: cfg, delegate: redirectDelegate, delegateQueue: nil)
@@ -105,7 +135,27 @@ public actor WebSearchEngine {
         return true
     }
 
+    /// Validate a redirect target URL against `isSafePublicHTTPURL`, optional `allowedHosts`
+    /// (matched via `SafetyGate.hostMatchesAllowed`), and optionally live DNS resolution.
+    public nonisolated static func isAllowedRedirectTarget(
+        _ url: URL,
+        allowedHosts: Set<String>? = nil,
+        checkDNS: Bool = true
+    ) -> Bool {
+        guard isSafePublicHTTPURL(url), let host = url.host else {
+            return false
+        }
+        if let allowedHosts, !SafetyGate.hostMatchesAllowed(host, allowedWebHosts: allowedHosts) {
+            return false
+        }
+        if checkDNS && !resolvesOnlyToPublicIPs(host: host) {
+            return false
+        }
+        return true
+    }
+
     /// Resolve DNS for `host` via `getaddrinfo` and confirm EVERY returned A/AAAA record is a public IP.
+    /// Note: subject to residual DNS-rebinding TOCTOU because `URLSession` does not expose a custom connect callback.
     public nonisolated static func resolvesOnlyToPublicIPs(host rawHost: String) -> Bool {
         let host = rawHost
             .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
@@ -229,13 +279,15 @@ public actor WebSearchEngine {
         }
     }
 
-    /// Fetch and extract clean readable text from a public HTTP(S) URL (SSRF + DNS-checked, capped at 4500 chars).
-    public func fetchURL(_ rawURL: String) async -> ToolExecResult {
+    /// Fetch and extract clean readable text from a public HTTP(S) URL (SSRF + DNS-checked, proxy-disabled,
+    /// capped at 4500 chars). When `allowedHosts` is non-nil, HTTP redirects to hosts outside `allowedHosts`
+    /// are refused via `completionHandler(nil)`.
+    public func fetchURL(_ rawURL: String, allowedHosts: Set<String>? = nil) async -> ToolExecResult {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
-        guard let url = URL(string: normalized), let host = url.host else {
-            return ToolExecResult(ok: false, output: "Invalid URL: \(rawURL)")
+        guard let url = SafetyGate.tryNormalizeHTTPURL(trimmed), let host = url.host else {
+            return ToolExecResult(ok: false, output: "Blocked unsafe or non-public URL: \(trimmed)")
         }
+        let normalized = url.absoluteString
         guard Self.isSafePublicHTTPURL(url), Self.resolvesOnlyToPublicIPs(host: host) else {
             return ToolExecResult(ok: false, output: "Blocked unsafe or non-public URL: \(normalized)")
         }
@@ -246,12 +298,24 @@ public actor WebSearchEngine {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
             forHTTPHeaderField: "User-Agent"
         )
+        let taskDelegate = SafePublicRedirectDelegate(allowedHosts: allowedHosts, maxHops: Self.maxRedirectHops)
         do {
-            let fetched = try await streamLimitedBytes(for: req, maxBytes: 256 * 1024)
-            if let finalURL = fetched.finalURL, !Self.isSafePublicHTTPURL(finalURL) {
-                return ToolExecResult(ok: false, output: "Blocked redirect to non-public URL")
+            let fetched = try await streamLimitedBytes(for: req, maxBytes: 256 * 1024, delegate: taskDelegate)
+            if let finalURL = fetched.finalURL {
+                if !Self.isSafePublicHTTPURL(finalURL) {
+                    return ToolExecResult(ok: false, output: "Blocked redirect to non-public URL")
+                }
+                if let allowedHosts,
+                   let finalHost = finalURL.host,
+                   finalHost.caseInsensitiveCompare(host) != .orderedSame,
+                   !SafetyGate.hostMatchesAllowed(finalHost, allowedWebHosts: allowedHosts) {
+                    return ToolExecResult(ok: false, output: "Blocked redirect outside allowed hosts")
+                }
             }
-            guard (200..<400).contains(fetched.status) else {
+            if [301, 302, 303, 307, 308].contains(fetched.status) {
+                return ToolExecResult(ok: false, output: "Blocked redirect to disallowed or non-public URL")
+            }
+            guard (200..<300).contains(fetched.status) else {
                 return ToolExecResult(ok: false, output: "HTTP \(fetched.status) fetching \(normalized)")
             }
             if let contentType = fetched.contentType?.lowercased() {
@@ -275,9 +339,10 @@ public actor WebSearchEngine {
 
     private nonisolated func streamLimitedBytes(
         for req: URLRequest,
-        maxBytes: Int
+        maxBytes: Int,
+        delegate: SafePublicRedirectDelegate? = nil
     ) async throws -> (data: Data, finalURL: URL?, status: Int, contentType: String?) {
-        let (asyncBytes, response) = try await session.bytes(for: req)
+        let (asyncBytes, response) = try await session.bytes(for: req, delegate: delegate)
         let httpResp = response as? HTTPURLResponse
         let status = httpResp?.statusCode ?? 0
         let contentType = httpResp?.value(forHTTPHeaderField: "Content-Type")
@@ -286,7 +351,7 @@ public actor WebSearchEngine {
         if let finalURL, !Self.isSafePublicHTTPURL(finalURL) {
             return (Data(), finalURL, status, contentType)
         }
-        guard (200..<400).contains(status) else {
+        guard (200..<300).contains(status) else {
             return (Data(), finalURL, status, contentType)
         }
         if let ct = contentType?.lowercased() {

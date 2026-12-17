@@ -2,19 +2,89 @@ import AppKit
 import ApplicationServices
 import Carbon
 import Foundation
+import os
 
 /// Shared Privacy Shield app-matching policy used across Accessibility, ScreenCaptureKit, OCR, and SafetyGate.
 public enum PrivacyAppPolicy {
     public static let sensitiveBundlePrefixes: [String] = [
+        // macOS system security & built-in password / keychain apps
         "com.apple.securityagent",
         "com.apple.localauthentication.uiagent",
         "com.apple.coreservicesuiagent",
         "com.apple.passwords",
         "com.apple.keychainaccess",
+        "passwords",
+        "keychain access",
+        // Password managers, passkeys, authenticators & private apps (parity with Windows PrivacyAppPolicy)
+        "1password",
+        "1password7",
+        "1password8",
+        "onepassword",
         "com.1password",
         "com.agilebits.onepassword",
+        "com.agilebits.onepassword4",
+        "com.agilebits.onepassword7",
+        "bitwarden",
         "com.bitwarden",
-        "org.whispersystems.signal-desktop"
+        "keepass",
+        "keepass2",
+        "keepassxc",
+        "org.keepassxc",
+        "dashlane",
+        "com.dashlane",
+        "lastpass",
+        "com.lastpass",
+        "protonpass",
+        "proton pass",
+        "me.proton.pass",
+        "ch.protonmail.pass",
+        "protonmail",
+        "proton mail",
+        "ch.protonmail",
+        "me.proton.mail",
+        "tutanota",
+        "tuta",
+        "de.tutao.tutanota",
+        "enpass",
+        "in.sinew.enpass",
+        "roboform",
+        "com.siber.roboform",
+        "nordpass",
+        "com.nordpass",
+        "keeper",
+        "keeperpasswordmanager",
+        "com.callpod.keeper",
+        "icloudpasswords",
+        "icloud passwords",
+        "authy",
+        "com.authy",
+        "com.twilio.authy",
+        "ente_auth",
+        "ente auth",
+        "io.ente.auth",
+        "yubico authenticator",
+        "com.yubico.yubioath",
+        "pwsafe",
+        "passwordsafe",
+        "strongbox",
+        "com.strongboxsafe",
+        "macpass",
+        "com.hicknhacksoftware.macpass",
+        "secrets",
+        "com.outercorner.secrets",
+        "signal",
+        "org.whispersystems.signal-desktop",
+        // Crypto wallets & hardware wallet companions
+        "ledger live",
+        "com.ledger.live",
+        "trezor suite",
+        "io.trezor.trezorsuite",
+        "exodus",
+        "com.exodus",
+        "phantom",
+        "app.phantom",
+        "electrum",
+        "org.electrum"
     ]
 
     public static func isSystemSecurityOrSelf(bundleID: String) -> Bool {
@@ -29,23 +99,45 @@ public enum PrivacyAppPolicy {
             || low == "com.apple.keychainaccess"
     }
 
+    private static func normalizePolicyIdentifier(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let lastSep = s.lastIndex(where: { $0 == "/" || $0 == "\\" }) {
+            s = String(s[s.index(after: lastSep)...])
+        }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.hasSuffix(".app") {
+            s = String(s.dropLast(4))
+        }
+        return s
+    }
+
+    private static func matchesPolicyToken(_ candidate: String, _ prefix: String) -> Bool {
+        candidate == prefix
+            || candidate.hasPrefix(prefix + ".")
+            || candidate.hasPrefix(prefix + "-")
+            || candidate.hasPrefix(prefix + " ")
+    }
+
     public static func isPrivacyBlocked(
         appName: String,
         bundleID: String,
         userExcludedApps: Set<String>
     ) -> Bool {
-        let nameLow = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let bidLow = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let nameLow = normalizePolicyIdentifier(appName)
+        let bidLow = normalizePolicyIdentifier(bundleID)
+        guard !nameLow.isEmpty || !bidLow.isEmpty else { return false }
 
-        if !nameLow.isEmpty {
-            for blocked in userExcludedApps {
-                if nameLow == blocked || nameLow.hasPrefix(blocked + " ") {
-                    return true
-                }
+        for rawBlocked in userExcludedApps {
+            let blocked = normalizePolicyIdentifier(rawBlocked)
+            guard !blocked.isEmpty else { continue }
+            if (!nameLow.isEmpty && matchesPolicyToken(nameLow, blocked))
+                || (!bidLow.isEmpty && matchesPolicyToken(bidLow, blocked)) {
+                return true
             }
         }
-        if !bidLow.isEmpty {
-            if sensitiveBundlePrefixes.contains(where: { bidLow == $0 || bidLow.hasPrefix($0 + ".") }) {
+        for prefix in sensitiveBundlePrefixes {
+            if (!nameLow.isEmpty && matchesPolicyToken(nameLow, prefix))
+                || (!bidLow.isEmpty && matchesPolicyToken(bidLow, prefix)) {
                 return true
             }
         }
@@ -62,6 +154,58 @@ public struct AXNodeSnapshot: Sendable, Codable {
     public let y: Int
     public let w: Int
     public let h: Int
+    public let isFocused: Bool
+    public let isEnabled: Bool?
+    public let isSelected: Bool?
+    public let isExpanded: Bool?
+
+    public init(
+        id: Int,
+        role: String,
+        title: String,
+        value: String?,
+        x: Int,
+        y: Int,
+        w: Int,
+        h: Int,
+        isFocused: Bool = false,
+        isEnabled: Bool? = nil,
+        isSelected: Bool? = nil,
+        isExpanded: Bool? = nil
+    ) {
+        self.id = id
+        self.role = role
+        self.title = title
+        self.value = value
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.isFocused = isFocused
+        self.isEnabled = isEnabled
+        self.isSelected = isSelected
+        self.isExpanded = isExpanded
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, title, value, x, y, w, h, isFocused, isEnabled, isSelected, isExpanded
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        role = try c.decode(String.self, forKey: .role)
+        title = try c.decode(String.self, forKey: .title)
+        value = try c.decodeIfPresent(String.self, forKey: .value)
+        x = try c.decode(Int.self, forKey: .x)
+        y = try c.decode(Int.self, forKey: .y)
+        w = try c.decode(Int.self, forKey: .w)
+        h = try c.decode(Int.self, forKey: .h)
+        isFocused = try c.decodeIfPresent(Bool.self, forKey: .isFocused) ?? false
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled)
+        isSelected = try c.decodeIfPresent(Bool.self, forKey: .isSelected)
+        isExpanded = try c.decodeIfPresent(Bool.self, forKey: .isExpanded)
+    }
 
     public var center: CGPoint {
         CGPoint(x: Double(x) + Double(w) / 2.0, y: Double(y) + Double(h) / 2.0)
@@ -85,6 +229,12 @@ public struct AXNodeSnapshot: Sendable, Codable {
             let safeV = redactSecrets ? PrivacyRedactor.redactText(v) : v
             return " val=\"\(safeV.prefix(40))\""
         }()
+        var statePart = ""
+        if isFocused { statePart += " *focused" }
+        if isEnabled == false { statePart += " [disabled]" }
+        if isSelected == true { statePart += " [selected]" }
+        if let expanded = isExpanded { statePart += expanded ? " [expanded]" : " [collapsed]" }
+
         if let bounds = imageLogicalBounds, let encoded = imageEncodedSize,
            bounds.width > 0, bounds.height > 0, encoded.width > 0, encoded.height > 0 {
             let cx = CGFloat(x) + CGFloat(w) / 2.0
@@ -96,11 +246,11 @@ public struct AXNodeSnapshot: Sendable, Codable {
                 let py = Int(((cy - bounds.origin.y) * sy).rounded())
                 let pw = max(1, Int((CGFloat(w) * sx).rounded()))
                 let ph = max(1, Int((CGFloat(h) * sy).rounded()))
-                return "[\(id)] \(role) \"\(safeTitle.prefix(60))\"\(valPart) @(\(px),\(py)) \(pw)x\(ph)"
+                return "[\(id)] \(role) \"\(safeTitle.prefix(60))\"\(valPart)\(statePart) @(\(px),\(py)) \(pw)x\(ph)"
             }
-            return "[\(id)] \(role) \"\(safeTitle.prefix(60))\"\(valPart) [off-crop — use ax_press]"
+            return "[\(id)] \(role) \"\(safeTitle.prefix(60))\"\(valPart)\(statePart) [off-crop — use ax_press]"
         }
-        return "[\(id)] \(role) \"\(safeTitle.prefix(60))\"\(valPart) @(\(x + w/2),\(y + h/2)) \(w)x\(h)"
+        return "[\(id)] \(role) \"\(safeTitle.prefix(60))\"\(valPart)\(statePart) @(\(x + w/2),\(y + h/2)) \(w)x\(h)"
     }
 }
 
@@ -126,11 +276,17 @@ public struct DesktopContextSnapshot: Sendable {
         imageEncodedSize: CGSize? = nil
     ) -> String {
         let hasImageProjection = (imageLogicalBounds != nil && imageEncodedSize != nil)
+        let safeWindowTitle = redactSecrets ? PrivacyRedactor.redactText(windowTitle) : windowTitle
         var lines: [String] = [
-            "App: \(appName) (\(bundleID))",
-            "Window: \"\(redactSecrets ? PrivacyRedactor.redactText(windowTitle) : windowTitle)\" frame=(\(Int(windowFrame.origin.x)),\(Int(windowFrame.origin.y)),\(Int(windowFrame.width))x\(Int(windowFrame.height)))",
-            "Display: \(Int(screenSize.width))x\(Int(screenSize.height)) logical pts"
+            "App: \(appName) (\(bundleID))"
         ]
+        if imageEncodedSize != nil {
+            // Omit raw logical `frame=` / `Display:` when a screenshot is attached so the VLM only sees pixel space.
+            lines.append("Window: \"\(safeWindowTitle)\"")
+        } else {
+            lines.append("Window: \"\(safeWindowTitle)\" frame=(\(Int(windowFrame.origin.x)),\(Int(windowFrame.origin.y)),\(Int(windowFrame.width))x\(Int(windowFrame.height)))")
+            lines.append("Display: \(Int(screenSize.width))x\(Int(screenSize.height)) logical pts")
+        }
         if elements.isEmpty {
             lines.append("AX Elements: NONE (opaque/canvas UI — request screenshot if clicking needed)")
         } else {
@@ -148,8 +304,25 @@ public struct DesktopContextSnapshot: Sendable {
 private final class AXStaticAttrs: @unchecked Sendable {
     static let shared = AXStaticAttrs()
 
-    let walkAttrs: CFArray
-    let walkCount: Int = 9
+    // `[role] + base11 + [children]` (13) — when role was not yet cached.
+    let walkAttrsFull: CFArray
+    let walkFullCount: Int = 13
+
+    // `base11 + [children]` (12) — when role was cached and is a non-scrollable container.
+    let walkAttrsKnown: CFArray
+    let walkKnownCount: Int = 12
+
+    // `base11 + [visibleChildren]` (12) — when role was cached and is a scrollable container (avoids `kAXChildrenAttribute`).
+    let walkAttrsKnownVisible: CFArray
+    let walkKnownVisibleCount: Int = 12
+
+    // `base11` (11) — when role was cached and is a non-recursive leaf.
+    let walkAttrsKnownLeaf: CFArray
+    let walkKnownLeafCount: Int = 11
+
+    // Compact walk attributes for `captureSecureFieldRects` (role, subrole, title, desc, help, placeholder, pos, size, children).
+    let secureWalkAttrs: CFArray
+    let secureWalkCount: Int = 9
 
     let windowMetaAttrs: CFArray
     let windowMetaCount: Int = 3
@@ -157,11 +330,38 @@ private final class AXStaticAttrs: @unchecked Sendable {
     let hitTestAttrs: CFArray
     let hitTestCount: Int = 5
 
+    let selectedTextAttrs: CFArray
+    let selectedTextCount: Int = 5
+
+    let focusedInputAttrs: CFArray
+    let focusedInputCount: Int = 3
+
+    let roleAndSubroleAttrs: CFArray
+    let roleAndSubroleCount: Int = 2
+
     let frameAttrs: CFArray
     let frameCount: Int = 2
 
     private init() {
-        walkAttrs = [
+        let base11: [CFString] = [
+            kAXSubroleAttribute as CFString,     // +0
+            kAXTitleAttribute as CFString,       // +1
+            kAXDescriptionAttribute as CFString, // +2
+            kAXHelpAttribute as CFString,        // +3
+            "AXPlaceholderValue" as CFString,    // +4
+            kAXPositionAttribute as CFString,    // +5
+            kAXSizeAttribute as CFString,        // +6
+            kAXEnabledAttribute as CFString,     // +7
+            kAXSelectedAttribute as CFString,    // +8
+            kAXExpandedAttribute as CFString,    // +9
+            kAXTitleUIElementAttribute as CFString // +10
+        ]
+        walkAttrsFull = ([kAXRoleAttribute as CFString] + base11 + [kAXChildrenAttribute as CFString]) as CFArray
+        walkAttrsKnown = (base11 + [kAXChildrenAttribute as CFString]) as CFArray
+        walkAttrsKnownVisible = (base11 + [kAXVisibleChildrenAttribute as CFString]) as CFArray
+        walkAttrsKnownLeaf = base11 as CFArray
+
+        secureWalkAttrs = [
             kAXRoleAttribute as CFString,
             kAXSubroleAttribute as CFString,
             kAXTitleAttribute as CFString,
@@ -187,6 +387,25 @@ private final class AXStaticAttrs: @unchecked Sendable {
             kAXValueAttribute as CFString
         ] as CFArray
 
+        selectedTextAttrs = [
+            kAXRoleAttribute as CFString,
+            kAXSubroleAttribute as CFString,
+            kAXTitleAttribute as CFString,
+            kAXDescriptionAttribute as CFString,
+            kAXSelectedTextAttribute as CFString
+        ] as CFArray
+
+        focusedInputAttrs = [
+            kAXRoleAttribute as CFString,
+            kAXSubroleAttribute as CFString,
+            "AXEditableAncestor" as CFString
+        ] as CFArray
+
+        roleAndSubroleAttrs = [
+            kAXRoleAttribute as CFString,
+            kAXSubroleAttribute as CFString
+        ] as CFArray
+
         frameAttrs = [
             kAXPositionAttribute as CFString,
             kAXSizeAttribute as CFString
@@ -204,9 +423,57 @@ public final class AccessibilityEngine: @unchecked Sendable {
         let element: AXUIElement
     }
 
+    private struct ConfirmationCardState: Sendable {
+        var isVisible: Bool = false
+        var cgFrame: CGRect? = nil
+    }
+
+    private static let confirmationCardLock = OSAllocatedUnfairLock(initialState: ConfirmationCardState())
+
+    /// Thread-safe hook updated by `StatusPillController` so AX hit-testing / `backgroundPress` / `raiseWindow`
+    /// never pierce `pid == getpid()` into windows behind an active confirmation card.
+    public nonisolated static var isConfirmationCardVisible: Bool {
+        get { confirmationCardLock.withLock { $0.isVisible } }
+        set {
+            confirmationCardLock.withLock { state in
+                state.isVisible = newValue
+                if !newValue { state.cgFrame = nil }
+            }
+        }
+    }
+
+    /// Global macOS top-left rect of the active confirmation card (nil when hidden or unmeasured).
+    public nonisolated static var activeConfirmationRect: CGRect? {
+        get { confirmationCardLock.withLock { $0.isVisible ? $0.cgFrame : nil } }
+        set {
+            confirmationCardLock.withLock { state in
+                state.isVisible = (newValue != nil)
+                state.cgFrame = newValue
+            }
+        }
+    }
+
+    /// Atomic update matching `PopoverMetricsState.setPopoverVisible(_:cgFrame:)`.
+    public nonisolated static func setConfirmationCardVisible(_ visible: Bool, cgFrame: CGRect? = nil) {
+        confirmationCardLock.withLock { state in
+            state.isVisible = visible
+            state.cgFrame = visible ? cgFrame : nil
+        }
+    }
+
+    /// Returns `true` when a confirmation card is visible and `point` falls inside it (or its frame is not yet known).
+    public nonisolated static func isPointInsideActiveConfirmationCard(_ point: CGPoint, padding: CGFloat = 12) -> Bool {
+        confirmationCardLock.withLock { state in
+            guard state.isVisible else { return false }
+            guard let rect = state.cgFrame else { return true }
+            return rect.insetBy(dx: -padding, dy: -padding).contains(point)
+        }
+    }
+
     private let lock = NSLock()
     private var elementCache: [Int: AXUIElement] = [:]
     private var snapshotCache: [Int: AXNodeSnapshot] = [:]
+    private var webElementIDs: Set<Int> = []
     private var enhancedPIDs: Set<pid_t> = []
     private var menuBarCache: (pid: pid_t, expiresAt: CFAbsoluteTime, items: [CachedMenuItem])?
 
@@ -215,20 +482,54 @@ public final class AccessibilityEngine: @unchecked Sendable {
         kAXTextFieldRole as String,
         kAXTextAreaRole as String,
         kAXCheckBoxRole as String,
+        "AXSwitch",
         kAXRadioButtonRole as String,
         kAXPopUpButtonRole as String,
         kAXComboBoxRole as String,
         kAXMenuButtonRole as String,
         kAXMenuItemRole as String,
         kAXSliderRole as String,
-        kAXTabGroupRole as String,
+        "AXDisclosureTriangle",
+        "AXIncrementor",
         "AXLink",
         "AXTab",
         "AXSearchField",
         "AXCell",
         "AXRow",
-        "AXOutlineRow",
-        "AXToolbar"
+        "AXOutlineRow"
+    ]
+
+    private static let valueBearingRoles: Set<String> = [
+        kAXTextFieldRole as String,
+        kAXTextAreaRole as String,
+        kAXComboBoxRole as String,
+        "AXSearchField",
+        kAXCheckBoxRole as String,
+        "AXSwitch",
+        kAXRadioButtonRole as String,
+        kAXSliderRole as String,
+        kAXPopUpButtonRole as String,
+        "AXTab",
+        "AXIncrementor"
+    ]
+
+    private static let toggleValueRoles: Set<String> = [
+        kAXCheckBoxRole as String,
+        "AXSwitch",
+        kAXRadioButtonRole as String,
+        "AXTab"
+    ]
+
+    private static let overlayRolesOrSubroles: Set<String> = [
+        "AXSheet", "AXDialog", "AXPopover", "AXMenu", "AXSystemDialog", "AXFloatingWindow"
+    ]
+
+    private static let rowOrCellRoles: Set<String> = [
+        "AXRow", "AXCell", "AXOutlineRow"
+    ]
+
+    private static let wrapperGroupRoles: Set<String> = [
+        kAXGroupRole as String, "AXGenericContainer", "AXSection"
     ]
 
     private static let chromeContainerRoles: Set<String> = [
@@ -245,6 +546,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         kAXStaticTextRole as String,
         kAXImageRole as String,
         kAXCheckBoxRole as String,
+        "AXSwitch",
         kAXRadioButtonRole as String
     ]
 
@@ -256,7 +558,48 @@ public final class AccessibilityEngine: @unchecked Sendable {
         "password", "passcode", "pin", "cvv", "cvc", "otp", "secret", "api key", "private key", "token"
     ]
 
+    private static let openAndSavePanelBundleID = "com.apple.appkit.xpc.openandsavepanelservice"
+
     private init() {}
+
+    /// Resolves the active display bounds (global top-left CoreGraphics coordinates) containing `rect`,
+    /// falling back to largest intersection, then main display.
+    public nonisolated static func displayBounds(containing rect: CGRect) -> CGRect {
+        let fallbackMain: () -> CGRect = {
+            let main = CGDisplayBounds(CGMainDisplayID())
+            return (main.width > 0 && main.height > 0) ? main : CGRect(x: 0, y: 0, width: 1440, height: 900)
+        }
+        guard rect.width > 0 && rect.height > 0 else { return fallbackMain() }
+        var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(UInt32(displays.count), &displays, &count) == .success, count > 0 else {
+            return fallbackMain()
+        }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        var bestBounds: CGRect?
+        var bestArea: CGFloat = 0
+        for i in 0..<Int(count) {
+            let b = CGDisplayBounds(displays[i])
+            if b.contains(center) {
+                return b
+            }
+            let inter = b.intersection(rect)
+            if !inter.isNull {
+                let area = inter.width * inter.height
+                if area > bestArea {
+                    bestArea = area
+                    bestBounds = b
+                }
+            }
+        }
+        return bestBounds ?? fallbackMain()
+    }
+
+    /// Convenience helper returning the focused window frame & title for `pid` (or the frontmost app when `nil`).
+    public func focusedWindow(for pid: pid_t? = nil) -> (frame: CGRect, title: String)? {
+        let targetPID = pid ?? (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+        return focusedWindowHint(for: targetPID)
+    }
 
     /// Fast (<1 ms) focused window frame & title hint for display/window selection without walking the AX tree.
     public func focusedWindowHint(for pid: pid_t) -> (frame: CGRect, title: String)? {
@@ -287,12 +630,13 @@ public final class AccessibilityEngine: @unchecked Sendable {
     public func captureFrontmostSnapshot(
         maxElements: Int = 90,
         maxDepth: Int = 9,
-        excludedAppNames: Set<String> = []
+        excludedAppNames: Set<String> = [],
+        privacyShieldEnabled: Bool = true
     ) -> DesktopContextSnapshot {
         let clock = ContinuousClock()
         let start = clock.now
         let mainDisplayBounds = CGDisplayBounds(CGMainDisplayID())
-        let screenSize = (mainDisplayBounds.width > 0 && mainDisplayBounds.height > 0)
+        var screenSize = (mainDisplayBounds.width > 0 && mainDisplayBounds.height > 0)
             ? mainDisplayBounds.size
             : CGSize(width: 1440, height: 900)
 
@@ -315,11 +659,12 @@ public final class AccessibilityEngine: @unchecked Sendable {
         let pid = frontApp.processIdentifier
 
         // Privacy Shield: NEVER read window title or AX tree of blocked apps, macOS auth agents, or Jarvis itself
-        if (!excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames))
+        if (privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames))
             || PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bundleID) {
             lock.lock()
             self.elementCache = [:]
             self.snapshotCache = [:]
+            self.webElementIDs = []
             lock.unlock()
             return DesktopContextSnapshot(
                 appName: appName,
@@ -348,28 +693,40 @@ public final class AccessibilityEngine: @unchecked Sendable {
             )
         }
 
-        let appEl = AXUIElementCreateApplication(frontApp.processIdentifier)
+        let appEl = AXUIElementCreateApplication(pid)
         // Strictly bound per-IPC AX timeout (0.25s vs macOS's 6.0s default!) so a heavy loading Chromium/Electron tab
         // like chess.com or YouTube can NEVER freeze perception for 5–10+ seconds!
         AXUIElementSetMessagingTimeout(appEl, 0.25)
         // Enable Chrome/Electron AX tree once per PID instead of repeating IPC on every turn.
-        // Only cache the PID when activation succeeds (or is already enabled) so a transient
-        // `.cannotComplete` during browser cold-start retries on the next capture.
+        // For Electron apps, prefer `AXManualAccessibility` first (avoids VoiceOver layout/animation quirks),
+        // falling back to `AXEnhancedUserInterface` only on failure.
+        let isElectron = Self.looksLikeElectronApp(bundleID: bundleID, bundleURL: frontApp.bundleURL)
         let alreadyEnhanced = lock.withLock { enhancedPIDs.contains(pid) }
         var didNewlyEnhance = false
         if !alreadyEnhanced {
             let wasAlreadyTrue = isEnhancedUIEnabled(on: appEl)
-            let enhancedErr: AXError = wasAlreadyTrue
-                ? .success
-                : AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-            let shouldTryManual = Self.looksLikeElectronApp(bundleID: bundleID, bundleURL: frontApp.bundleURL)
-                || enhancedErr == .attributeUnsupported
-            var manualSucceeded = false
-            if shouldTryManual {
-                let manualErr = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-                manualSucceeded = (manualErr == .success)
+                || (isElectron && isBoolAttrTrue(on: appEl, attr: "AXManualAccessibility"))
+            var activated = wasAlreadyTrue
+            if !wasAlreadyTrue {
+                if isElectron {
+                    let manualErr = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                    if manualErr == .success {
+                        activated = true
+                    } else {
+                        let enhancedErr = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                        activated = (enhancedErr == .success)
+                    }
+                } else {
+                    let enhancedErr = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                    if enhancedErr == .success {
+                        activated = true
+                    } else if enhancedErr == .attributeUnsupported {
+                        let manualErr = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                        activated = (manualErr == .success)
+                    }
+                }
             }
-            if wasAlreadyTrue || enhancedErr == .success || (enhancedErr == .attributeUnsupported && manualSucceeded) {
+            if activated {
                 lock.withLock {
                     if enhancedPIDs.count > 64 { enhancedPIDs.removeAll() }
                     enhancedPIDs.insert(pid)
@@ -381,18 +738,27 @@ public final class AccessibilityEngine: @unchecked Sendable {
         var windowObj: CFTypeRef?
         let winErr = AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &windowObj)
         let rootEl: AXUIElement
+        let rootKnownRole: String?
+        let hasFocusedWindow: Bool
         var windowTitle = ""
         var windowFrame = CGRect(origin: .zero, size: screenSize)
 
-        if winErr == .success, let w = windowObj {
-            let winEl = w as! AXUIElement
+        if winErr == .success, let winEl = Self.asAXElement(windowObj) {
             AXUIElementSetMessagingTimeout(winEl, 0.25)
             rootEl = winEl
+            rootKnownRole = nil
+            hasFocusedWindow = true
             let meta = multiAttrs(winEl, AXStaticAttrs.shared.windowMetaAttrs, count: AXStaticAttrs.shared.windowMetaCount)
             windowTitle = meta[0] as? String ?? ""
             windowFrame = Self.extractFrame(posRaw: meta[1], sizeRaw: meta[2]) ?? windowFrame
+            let resolvedDisplay = Self.displayBounds(containing: windowFrame)
+            if resolvedDisplay.width > 0 && resolvedDisplay.height > 0 {
+                screenSize = resolvedDisplay.size
+            }
         } else {
             rootEl = appEl
+            rootKnownRole = kAXApplicationRole as String
+            hasFocusedWindow = false
         }
 
         let visibleClipRect: CGRect = (windowFrame.width > 0 && windowFrame.height > 0)
@@ -403,169 +769,458 @@ public final class AccessibilityEngine: @unchecked Sendable {
         var secureRects: [CGRect] = []
         var newCache: [Int: AXUIElement] = [:]
         var newSnaps: [Int: AXNodeSnapshot] = [:]
+        var newWebIDs: Set<Int> = []
         var nextId = 1
         var visited = 0
         var chromeNodesAdded = 0
         var foundWebContent = false
         var pressActionChecks = 0
+        let maxPressActionChecks = maxElements <= 30 ? min(30, maxElements) : 90
         let maxChromeNodes = 6
         let maxVisited = 750
+        let maxRawDepth = 40
         var walkDeadline = CFAbsoluteTimeGetCurrent() + 0.22
-
-        // If Secure Event Input is active, always capture the focused element's bounding box directly
-        // so deeply nested web <input type="password"> fields are masked regardless of AX tree depth.
-        func appendFocusedSecureFieldIfActive() {
-            if let frame = focusedSecureFieldRect(in: appEl) {
-                secureRects.append(frame)
-            }
-        }
-        appendFocusedSecureFieldIfActive()
-
         let staticAttrs = AXStaticAttrs.shared
 
-        func childPriorityRank(_ child: AXUIElement) -> Int {
-            let role = stringAttr(child, kAXRoleAttribute) ?? ""
+        struct WalkItem {
+            let el: AXUIElement
+            let depth: Int
+            let rawDepth: Int
+            let inWebArea: Bool
+            let inChrome: Bool
+            let inOverlay: Bool
+            let knownRole: String?
+        }
+
+        func rankForRole(_ role: String) -> Int {
             switch role {
-            case "AXWebArea": return 0
-            case "AXScrollArea", "AXSplitGroup": return 1
-            case "AXGroup", "AXTabGroup": return 2
-            case "AXToolbar", "AXMenuBar": return 4
-            default: return 3
+            case "AXSheet", "AXDialog", "AXPopover", "AXMenu", "AXSystemDialog", "AXFloatingWindow":
+                return 0
+            case "AXWebArea":
+                return 1
+            case "AXScrollArea", "AXSplitGroup":
+                return 2
+            case "AXGroup", "AXTabGroup":
+                return 3
+            case "AXToolbar", "AXMenuBar":
+                return 5
+            default:
+                return 4
             }
         }
 
-        func walk(_ el: AXUIElement, depth: Int, inWebArea: Bool, inChrome: Bool) {
-            let effectiveMaxDepth = inWebArea ? max(maxDepth, 18) : maxDepth
-            if depth > effectiveMaxDepth || nodes.count >= maxElements || visited >= maxVisited { return }
-            if (visited & 7) == 0 && CFAbsoluteTimeGetCurrent() >= walkDeadline { return }
-            visited += 1
+        func childRoleAndRank(_ child: AXUIElement) -> (role: String, rank: Int) {
+            let role = stringAttr(child, kAXRoleAttribute) ?? ""
+            return (role, rankForRole(role))
+        }
 
-            // Fetch all 9 attributes (including kAXChildrenAttribute!) in a SINGLE Mach IPC!
-            let attrs = multiAttrs(el, staticAttrs.walkAttrs, count: staticAttrs.walkCount)
-            let role = attrs[0] as? String ?? ""
-            let subrole = attrs[1] as? String ?? ""
-            let effectiveRole = subrole.isEmpty ? role : "\(role)/\(subrole)"
-
-            // Detect macOS password / secure text fields so Privacy Shield masks them before screenshot upload!
-            if subrole == "AXSecureTextField" || role == "AXSecureTextField" {
-                if let frame = Self.extractFrame(posRaw: attrs[6], sizeRaw: attrs[7]), frame.width >= 4, frame.height >= 4 {
-                    secureRects.append(frame)
-                }
-                return
+        func collectOverlayRoots(focusedAppEl: AXUIElement?, focusedAppBundleID: String?) -> [(el: AXUIElement, role: String?)] {
+            var overlays: [(el: AXUIElement, role: String?)] = []
+            func appendUnique(_ candidate: AXUIElement, role: String?) {
+                if CFEqual(candidate, rootEl) { return }
+                if overlays.contains(where: { CFEqual($0.el, candidate) }) { return }
+                overlays.append((candidate, role))
             }
 
-            let nowInWebArea = inWebArea || (role == "AXWebArea")
-            let nowInChrome = !nowInWebArea && (inChrome || Self.chromeContainerRoles.contains(role))
-
-            let isTextRole = (role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String) || role == (kAXComboBoxRole as String))
-            var isInteractive = Self.interactiveRoles.contains(role) || Self.interactiveRoles.contains(subrole)
-            var title = Self.firstNonEmptyStrings(attrs[2], attrs[3], attrs[4], attrs[5]) ?? ""
-            let frame = Self.extractFrame(posRaw: attrs[6], sizeRaw: attrs[7])
-            let isVisibleNonZero: Bool = {
-                guard let frame, frame.width >= 4, frame.height >= 4 else { return false }
-                return visibleClipRect.intersects(frame)
-            }()
-
-            // Include pressable AXGroup / AXStaticText / AXImage controls (common in React, Electron, Slack, Notion, VS Code)
-            if !isInteractive && !isTextRole,
-               isVisibleNonZero,
-               Self.potentiallyPressableRoles.contains(role),
-               let frame, frame.width <= 900, frame.height <= 240,
-               pressActionChecks < 90 {
-                if !title.isEmpty || role == (kAXStaticTextRole as String) {
-                    pressActionChecks += 1
-                    if supportsPressAction(el) {
-                        if title.isEmpty && role == (kAXStaticTextRole as String) {
-                            title = stringAttr(el, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        }
-                        if !title.isEmpty {
-                            isInteractive = true
+            // 1. Out-of-process Save/Open panels (`com.apple.appkit.xpc.openAndSavePanelService`)
+            if let fApp = focusedAppEl,
+               focusedAppBundleID?.lowercased() == Self.openAndSavePanelBundleID {
+                AXUIElementSetMessagingTimeout(fApp, 0.12)
+                var fWinRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(fApp, kAXFocusedWindowAttribute as CFString, &fWinRef) == .success,
+                   let fWin = Self.asAXElement(fWinRef) {
+                    AXUIElementSetMessagingTimeout(fWin, 0.15)
+                    appendUnique(fWin, role: "AXSheet")
+                } else {
+                    var fWinsRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(fApp, kAXWindowsAttribute as CFString, &fWinsRef) == .success,
+                       let fWins = fWinsRef as? [AXUIElement] {
+                        for w in fWins.prefix(4) {
+                            AXUIElementSetMessagingTimeout(w, 0.15)
+                            appendUnique(w, role: "AXSheet")
                         }
                     }
                 }
             }
 
-            if isInteractive || isTextRole {
-                let titleLower = title.lowercased()
-                let isSensitiveInput = (role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String))
-                    && Self.sensitiveFieldHints.contains(where: { titleLower.contains($0) })
+            // 2. Attached sheets on the focused window (`kAXSheetsAttribute`)
+            if hasFocusedWindow {
+                var sheetsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(rootEl, kAXSheetsAttribute as CFString, &sheetsRef) == .success,
+                   let sheets = sheetsRef as? [AXUIElement] {
+                    for s in sheets.prefix(4) {
+                        AXUIElementSetMessagingTimeout(s, 0.15)
+                        appendUnique(s, role: "AXSheet")
+                    }
+                }
+            }
 
-                if isSensitiveInput, let frame, frame.width >= 4, frame.height >= 4 {
-                    secureRects.append(frame)
+            // 3. Floating dialogs, popovers, sheets, and open menus belonging to the frontmost app
+            var winsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
+               let wins = winsRef as? [AXUIElement] {
+                for w in wins.prefix(8) {
+                    if CFEqual(w, rootEl) { continue }
+                    AXUIElementSetMessagingTimeout(w, 0.12)
+                    let rs = multiAttrs(w, staticAttrs.roleAndSubroleAttrs, count: staticAttrs.roleAndSubroleCount)
+                    let r = rs[0] as? String ?? ""
+                    let sr = rs[1] as? String ?? ""
+                    if Self.overlayRolesOrSubroles.contains(r) || Self.overlayRolesOrSubroles.contains(sr) {
+                        appendUnique(w, role: r.isEmpty ? nil : r)
+                    }
+                }
+            }
+
+            var appChildrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXChildrenAttribute as CFString, &appChildrenRef) == .success,
+               let appChildren = appChildrenRef as? [AXUIElement] {
+                for child in appChildren.prefix(12) {
+                    if CFEqual(child, rootEl) { continue }
+                    let r = stringAttr(child, kAXRoleAttribute) ?? ""
+                    if r == "AXMenu" || r == "AXPopover" || r == "AXSheet" {
+                        AXUIElementSetMessagingTimeout(child, 0.12)
+                        appendUnique(child, role: r)
+                    }
+                }
+            }
+
+            return overlays
+        }
+
+        func runBFS() {
+            // Resolve system-wide focused application once (catches out-of-process Save/Open panels).
+            let sysWide = AXUIElementCreateSystemWide()
+            AXUIElementSetMessagingTimeout(sysWide, 0.10)
+            var focusedAppObj: CFTypeRef?
+            var focusedAppEl: AXUIElement? = nil
+            var focusedAppBid: String? = nil
+            if AXUIElementCopyAttributeValue(sysWide, kAXFocusedApplicationAttribute as CFString, &focusedAppObj) == .success,
+               let fApp = Self.asAXElement(focusedAppObj) {
+                var fPID: pid_t = 0
+                if AXUIElementGetPid(fApp, &fPID) == .success, fPID > 0, fPID != getpid() {
+                    let fRunning = NSRunningApplication(processIdentifier: fPID)
+                    let fBid = fRunning?.bundleIdentifier ?? ""
+                    let fName = fRunning?.localizedName ?? ""
+                    let blocked = PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: fBid)
+                        || (privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: fName, bundleID: fBid, userExcludedApps: excludedAppNames))
+                    if !blocked {
+                        focusedAppEl = fApp
+                        focusedAppBid = fBid
+                    }
+                }
+            }
+
+            // Query `kAXFocusedUIElementAttribute` once per snapshot (marking focused node `*focused`
+            // and masking deeply nested web password fields whenever Secure Event Input is active).
+            let focusSourceApp: AXUIElement = (focusedAppBid?.lowercased() == Self.openAndSavePanelBundleID && focusedAppEl != nil)
+                ? focusedAppEl!
+                : appEl
+            var focusedElObj: CFTypeRef?
+            let focusedEl: AXUIElement? = (AXUIElementCopyAttributeValue(focusSourceApp, kAXFocusedUIElementAttribute as CFString, &focusedElObj) == .success)
+                ? Self.asAXElement(focusedElObj)
+                : nil
+            if IsSecureEventInputEnabled(), let fEl = focusedEl,
+               let frame = frameAttr(fEl), frame.width >= 4, frame.height >= 4 {
+                secureRects.append(frame)
+            }
+
+            // 6-bucket priority FIFO queues (bounded BFS within each rank):
+            // 0 = sheets/dialogs/popovers/menus/Save-Open panels, 1 = AXWebArea, 2 = AXScrollArea/AXSplitGroup,
+            // 3 = AXGroup/AXTabGroup, 4 = default, 5 = AXToolbar/AXMenuBar.
+            var buckets: [[WalkItem]] = Array(repeating: [], count: 6)
+            var heads: [Int] = Array(repeating: 0, count: 6)
+
+            func enqueue(_ item: WalkItem, rank: Int) {
+                let r = min(max(rank, 0), 5)
+                buckets[r].append(item)
+            }
+
+            func dequeue() -> WalkItem? {
+                for r in 0..<6 {
+                    if heads[r] < buckets[r].count {
+                        let item = buckets[r][heads[r]]
+                        heads[r] += 1
+                        return item
+                    }
+                }
+                return nil
+            }
+
+            for overlay in collectOverlayRoots(focusedAppEl: focusedAppEl, focusedAppBundleID: focusedAppBid) {
+                enqueue(
+                    WalkItem(
+                        el: overlay.el,
+                        depth: 0,
+                        rawDepth: 0,
+                        inWebArea: false,
+                        inChrome: false,
+                        inOverlay: true,
+                        knownRole: overlay.role
+                    ),
+                    rank: 0
+                )
+            }
+            enqueue(
+                WalkItem(
+                    el: rootEl,
+                    depth: 0,
+                    rawDepth: 0,
+                    inWebArea: false,
+                    inChrome: false,
+                    inOverlay: false,
+                    knownRole: rootKnownRole
+                ),
+                rank: 2
+            )
+
+            while nodes.count < maxElements && visited < maxVisited, let item = dequeue() {
+                if (visited & 7) == 0 && CFAbsoluteTimeGetCurrent() >= walkDeadline { break }
+                let effectiveMaxDepth = (item.inWebArea || item.inOverlay) ? max(maxDepth, 18) : maxDepth
+                if item.depth > effectiveMaxDepth || item.rawDepth > maxRawDepth { continue }
+                visited += 1
+
+                let el = item.el
+                let attrs: [Any?]
+                let role: String
+                let base: Int
+                let childrenRaw: Any?
+                let fetchedVisibleOnly: Bool
+                let skippedChildrenFetch: Bool
+
+                if let cachedRole = item.knownRole {
+                    role = cachedRole
+                    base = 0
+                    if Self.nonRecursiveLeafRoles.contains(cachedRole) {
+                        attrs = multiAttrs(el, staticAttrs.walkAttrsKnownLeaf, count: staticAttrs.walkKnownLeafCount)
+                        childrenRaw = nil
+                        fetchedVisibleOnly = false
+                        skippedChildrenFetch = true
+                    } else if Self.scrollableContainerRoles.contains(cachedRole) {
+                        attrs = multiAttrs(el, staticAttrs.walkAttrsKnownVisible, count: staticAttrs.walkKnownVisibleCount)
+                        childrenRaw = attrs[11]
+                        fetchedVisibleOnly = true
+                        skippedChildrenFetch = false
+                    } else {
+                        attrs = multiAttrs(el, staticAttrs.walkAttrsKnown, count: staticAttrs.walkKnownCount)
+                        childrenRaw = attrs[11]
+                        fetchedVisibleOnly = false
+                        skippedChildrenFetch = false
+                    }
+                } else {
+                    attrs = multiAttrs(el, staticAttrs.walkAttrsFull, count: staticAttrs.walkFullCount)
+                    role = attrs[0] as? String ?? ""
+                    base = 1
+                    childrenRaw = attrs[12]
+                    fetchedVisibleOnly = false
+                    skippedChildrenFetch = false
                 }
 
-                let isChromeLeaf = nowInChrome || role == "AXTab" || subrole == "AXTabButton" || role == "AXToolbar"
-                let withinChromeCap = !isChromeLeaf || chromeNodesAdded < maxChromeNodes
+                let subrole = attrs[base + 0] as? String ?? ""
+                let effectiveRole = subrole.isEmpty ? role : "\(role)/\(subrole)"
 
-                if isInteractive && withinChromeCap && isVisibleNonZero, let frame {
-                    let valStr: String? = (!isSensitiveInput && isTextRole) ? stringAttr(el, kAXValueAttribute) : nil
-                    if !title.isEmpty || valStr != nil || role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String) {
-                        let id = nextId
-                        nextId += 1
-                        let snap = AXNodeSnapshot(
-                            id: id,
-                            role: effectiveRole.replacingOccurrences(of: "AX", with: ""),
-                            title: title.isEmpty ? "(unlabeled)" : title,
-                            value: valStr,
-                            x: Int(frame.origin.x),
-                            y: Int(frame.origin.y),
-                            w: Int(frame.width),
-                            h: Int(frame.height)
+                // Detect macOS password / secure text fields so Privacy Shield masks them before screenshot upload!
+                if subrole == "AXSecureTextField" || role == "AXSecureTextField" {
+                    if let frame = Self.extractFrame(posRaw: attrs[base + 5], sizeRaw: attrs[base + 6]),
+                       frame.width >= 4, frame.height >= 4 {
+                        secureRects.append(frame)
+                    }
+                    continue
+                }
+
+                let nowInOverlay = item.inOverlay || Self.overlayRolesOrSubroles.contains(role) || Self.overlayRolesOrSubroles.contains(subrole)
+                let nowInWebArea = item.inWebArea || (role == "AXWebArea")
+                let nowInChrome = !nowInWebArea && !nowInOverlay && (item.inChrome || Self.chromeContainerRoles.contains(role))
+
+                let isTextRole = (role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String) || role == (kAXComboBoxRole as String) || role == "AXSearchField")
+                var isInteractive = Self.interactiveRoles.contains(role) || Self.interactiveRoles.contains(subrole)
+                var title = Self.firstNonEmptyStrings(attrs[base + 1], attrs[base + 2], attrs[base + 3], attrs[base + 4]) ?? ""
+
+                // Fall back to `kAXTitleUIElementAttribute` when title/description are empty on interactive/text controls.
+                if title.isEmpty && (isInteractive || isTextRole),
+                   let titleEl = Self.asAXElement(attrs[base + 10]) {
+                    AXUIElementSetMessagingTimeout(titleEl, 0.10)
+                    let tVals = multiAttrs(titleEl, staticAttrs.hitTestAttrs, count: staticAttrs.hitTestCount)
+                    title = Self.firstNonEmptyStrings(tVals[4], tVals[1], tVals[2], tVals[3]) ?? ""
+                }
+
+                let frame = Self.extractFrame(posRaw: attrs[base + 5], sizeRaw: attrs[base + 6])
+                let isVisibleNonZero: Bool = {
+                    guard let frame, frame.width >= 4, frame.height >= 4 else { return false }
+                    if nowInOverlay { return true }
+                    return visibleClipRect.intersects(frame)
+                }()
+
+                // Include pressable AXGroup / AXStaticText / AXImage controls (common in React, Electron, Slack, Notion, VS Code)
+                if !isInteractive && !isTextRole,
+                   isVisibleNonZero,
+                   Self.potentiallyPressableRoles.contains(role),
+                   let frame, frame.width <= 900, frame.height <= 240,
+                   pressActionChecks < maxPressActionChecks {
+                    if !title.isEmpty || role == (kAXStaticTextRole as String) {
+                        pressActionChecks += 1
+                        if supportsPressAction(el) {
+                            if title.isEmpty && role == (kAXStaticTextRole as String) {
+                                title = stringAttr(el, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            }
+                            if !title.isEmpty {
+                                isInteractive = true
+                            }
+                        }
+                    }
+                }
+
+                if isInteractive || isTextRole {
+                    let titleLower = title.lowercased()
+                    let isSensitiveInput = (role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String))
+                        && Self.sensitiveFieldHints.contains(where: { titleLower.contains($0) })
+
+                    if isSensitiveInput, let frame, frame.width >= 4, frame.height >= 4 {
+                        secureRects.append(frame)
+                    }
+
+                    let isChromeLeaf = nowInChrome || role == "AXTab" || subrole == "AXTabButton"
+                    let withinChromeCap = !isChromeLeaf || chromeNodesAdded < maxChromeNodes
+
+                    if isInteractive && withinChromeCap && isVisibleNonZero, let frame {
+                        let wantsValue = !isSensitiveInput && (Self.valueBearingRoles.contains(role) || Self.valueBearingRoles.contains(subrole))
+                        let valStr: String? = wantsValue ? formattedValueAttr(el, role: role) : nil
+                        let trimmedVal = valStr?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let isEmptyRowOrCell = Self.rowOrCellRoles.contains(role) && title.isEmpty && trimmedVal.isEmpty
+
+                        if !isEmptyRowOrCell && (!title.isEmpty || !trimmedVal.isEmpty || role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String)) {
+                            let isFocused = focusedEl.map { CFEqual(el, $0) } ?? false
+                            let isEnabled = Self.extractBool(attrs[base + 7])
+                            let isSelected = Self.extractBool(attrs[base + 8])
+                            let isExpanded = Self.extractBool(attrs[base + 9])
+
+                            let id = nextId
+                            nextId += 1
+                            let snap = AXNodeSnapshot(
+                                id: id,
+                                role: effectiveRole.replacingOccurrences(of: "AX", with: ""),
+                                title: title.isEmpty ? "(unlabeled)" : title,
+                                value: valStr,
+                                x: Int(frame.origin.x),
+                                y: Int(frame.origin.y),
+                                w: Int(frame.width),
+                                h: Int(frame.height),
+                                isFocused: isFocused,
+                                isEnabled: isEnabled,
+                                isSelected: isSelected,
+                                isExpanded: isExpanded
+                            )
+                            nodes.append(snap)
+                            newCache[id] = el
+                            newSnaps[id] = snap
+                            if nowInWebArea {
+                                newWebIDs.insert(id)
+                                foundWebContent = true
+                            }
+                            if isChromeLeaf { chromeNodesAdded += 1 }
+                        }
+                    }
+                }
+
+                // Skip recursion into leaf roles and capped toolbar chrome
+                if skippedChildrenFetch || Self.nonRecursiveLeafRoles.contains(role) {
+                    continue
+                }
+                if role == "AXToolbar" && chromeNodesAdded >= maxChromeNodes {
+                    continue
+                }
+
+                // Unlabeled non-interactive AXGroup wrappers do not consume effective depth (bounded by `maxRawDepth`).
+                let isUnlabeledWrapper = Self.wrapperGroupRoles.contains(role)
+                    && !isInteractive
+                    && !isTextRole
+                    && title.isEmpty
+                let nextDepth = isUnlabeledWrapper ? item.depth : (item.depth + 1)
+                let nextRawDepth = item.rawDepth + 1
+                let childEffectiveMaxDepth = (nowInWebArea || nowInOverlay) ? max(maxDepth, 18) : maxDepth
+                if nextDepth > childEffectiveMaxDepth || nextRawDepth > maxRawDepth {
+                    continue
+                }
+
+                let children = childrenForWalk(el, role: role, rawChildren: childrenRaw, fetchedVisibleOnly: fetchedVisibleOnly)
+                guard !children.isEmpty else { continue }
+
+                if nowInOverlay {
+                    for child in children {
+                        enqueue(WalkItem(el: child, depth: nextDepth, rawDepth: nextRawDepth, inWebArea: nowInWebArea, inChrome: false, inOverlay: true, knownRole: nil), rank: 0)
+                    }
+                } else if !nowInWebArea && !nowInChrome && item.depth <= 5 && children.count <= 48 {
+                    for child in children {
+                        let (cRole, cRank) = childRoleAndRank(child)
+                        enqueue(
+                            WalkItem(
+                                el: child,
+                                depth: nextDepth,
+                                rawDepth: nextRawDepth,
+                                inWebArea: false,
+                                inChrome: false,
+                                inOverlay: cRank == 0,
+                                knownRole: cRole.isEmpty ? nil : cRole
+                            ),
+                            rank: cRank
                         )
-                        nodes.append(snap)
-                        newCache[id] = el
-                        newSnaps[id] = snap
-                        if isChromeLeaf { chromeNodesAdded += 1 }
-                        if nowInWebArea { foundWebContent = true }
                     }
-                }
-            }
-
-            // Skip recursion into leaf roles and capped toolbar chrome
-            if Self.nonRecursiveLeafRoles.contains(role) {
-                return
-            }
-            if role == "AXToolbar" && chromeNodesAdded >= maxChromeNodes {
-                return
-            }
-
-            var children = childrenForWalk(el, role: role, fallbackRaw: attrs[8])
-            if !children.isEmpty {
-                // Content-first child ordering above AXWebArea: dive into AXWebArea / AXScrollArea / AXSplitGroup
-                // BEFORE toolbar/tab chrome consumes our element budget!
-                if !nowInWebArea && depth <= 5 && children.count > 1 && children.count <= 24 {
-                    let ranked = children.map { (el: $0, rank: childPriorityRank($0)) }
-                    children = ranked.sorted { $0.rank < $1.rank }.map(\.el)
-                }
-                for child in children {
-                    if nodes.count >= maxElements || visited >= maxVisited || CFAbsoluteTimeGetCurrent() >= walkDeadline { break }
-                    walk(child, depth: depth + 1, inWebArea: nowInWebArea, inChrome: nowInChrome)
+                } else if nowInWebArea {
+                    for child in children {
+                        enqueue(WalkItem(el: child, depth: nextDepth, rawDepth: nextRawDepth, inWebArea: true, inChrome: false, inOverlay: false, knownRole: nil), rank: 1)
+                    }
+                } else {
+                    let targetRank = nowInChrome ? 5 : 4
+                    for child in children {
+                        enqueue(WalkItem(el: child, depth: nextDepth, rawDepth: nextRawDepth, inWebArea: false, inChrome: nowInChrome, inOverlay: false, knownRole: nil), rank: targetRank)
+                    }
                 }
             }
         }
 
-        walk(rootEl, depth: 0, inWebArea: false, inChrome: false)
+        runBFS()
 
-        // Newly enhanced Chromium/Electron PIDs take ~30–60 ms to materialize their AX tree after
-        // `AXEnhancedUserInterface = true`; wait 60 ms once and retry if initial walk returned sparse content.
-        if didNewlyEnhance && !foundWebContent && nodes.count < 6 {
-            usleep(60_000)
-            nodes.removeAll(keepingCapacity: true)
-            secureRects.removeAll(keepingCapacity: true)
-            newCache.removeAll(keepingCapacity: true)
-            newSnaps.removeAll(keepingCapacity: true)
-            nextId = 1
-            visited = 0
-            chromeNodesAdded = 0
-            pressActionChecks = 0
-            walkDeadline = CFAbsoluteTimeGetCurrent() + 0.22
-            appendFocusedSecureFieldIfActive()
-            walk(rootEl, depth: 0, inWebArea: false, inChrome: false)
+        // Newly enhanced Chromium/Electron PIDs can take 40–180 ms to materialize their AXWebArea subtree after
+        // enabling accessibility; poll briefly (up to ~200 ms in 40 ms steps) whenever `!foundWebContent`.
+        if didNewlyEnhance && !foundWebContent {
+            let pollDeadline = CFAbsoluteTimeGetCurrent() + 0.20
+            var bestNodes = nodes
+            var bestSecure = secureRects
+            var bestCache = newCache
+            var bestSnaps = newSnaps
+            var bestWebIDs = newWebIDs
+
+            while !foundWebContent && CFAbsoluteTimeGetCurrent() < pollDeadline {
+                usleep(40_000)
+                nodes.removeAll(keepingCapacity: true)
+                secureRects.removeAll(keepingCapacity: true)
+                newCache.removeAll(keepingCapacity: true)
+                newSnaps.removeAll(keepingCapacity: true)
+                newWebIDs.removeAll(keepingCapacity: true)
+                nextId = 1
+                visited = 0
+                chromeNodesAdded = 0
+                pressActionChecks = 0
+                walkDeadline = CFAbsoluteTimeGetCurrent() + 0.22
+                runBFS()
+                if foundWebContent || nodes.count >= bestNodes.count {
+                    bestNodes = nodes
+                    bestSecure = secureRects
+                    bestCache = newCache
+                    bestSnaps = newSnaps
+                    bestWebIDs = newWebIDs
+                }
+            }
+            nodes = bestNodes
+            secureRects = bestSecure
+            newCache = bestCache
+            newSnaps = bestSnaps
+            newWebIDs = bestWebIDs
         }
 
         lock.lock()
         self.elementCache = newCache
         self.snapshotCache = newSnaps
+        self.webElementIDs = newWebIDs
         lock.unlock()
 
         let elapsed = start.duration(to: clock.now)
@@ -586,12 +1241,15 @@ public final class AccessibilityEngine: @unchecked Sendable {
 
     /// Read-only lookup of focused-app secure/password field bounding rects without modifying
     /// `elementCache` or `snapshotCache` (safe for screenshots/probes while AX element IDs are in use).
-    public func captureSecureFieldRects(excludedAppNames: Set<String> = []) -> [CGRect] {
+    public func captureSecureFieldRects(
+        excludedAppNames: Set<String> = [],
+        privacyShieldEnabled: Bool = true
+    ) -> [CGRect] {
         guard isTrusted(prompt: false), let front = NSWorkspace.shared.frontmostApplication else { return [] }
         let appName = front.localizedName ?? ""
         let bundleID = front.bundleIdentifier ?? ""
         if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bundleID)
-            || (!excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames)) {
+            || (privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames)) {
             return []
         }
 
@@ -624,7 +1282,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
             if (visited & 7) == 0 && CFAbsoluteTimeGetCurrent() >= deadline { return }
             visited += 1
 
-            let attrs = multiAttrs(el, staticAttrs.walkAttrs, count: staticAttrs.walkCount)
+            let attrs = multiAttrs(el, staticAttrs.secureWalkAttrs, count: staticAttrs.secureWalkCount)
             let role = attrs[0] as? String ?? ""
             let subrole = attrs[1] as? String ?? ""
 
@@ -646,7 +1304,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
 
             if Self.nonRecursiveLeafRoles.contains(role) { return }
             let nowInWebArea = inWebArea || (role == "AXWebArea")
-            for child in childrenForWalk(el, role: role, fallbackRaw: attrs[8]) {
+            for child in childrenForWalk(el, role: role, rawChildren: attrs[8], fetchedVisibleOnly: false) {
                 if visited >= maxVisited || CFAbsoluteTimeGetCurrent() >= deadline { break }
                 walk(child, depth: depth + 1, inWebArea: nowInWebArea)
             }
@@ -689,6 +1347,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         // frontmost app so SafetyGate inspects the true target instead of false-blocking our own HUD!
         if pid == getpid(),
            !PopoverMetricsState.isPointInsideOpenSettingsPopover(globalPoint),
+           !Self.isPointInsideActiveConfirmationCard(globalPoint),
            let front = NSWorkspace.shared.frontmostApplication,
            front.processIdentifier != getpid() {
             let frontPID = front.processIdentifier
@@ -715,19 +1374,91 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return (appName, bundleID, title, role, pid, frame)
     }
 
+    /// Raises the window owning the Accessibility element at `point` via `kAXRaiseAction` (even when its owning
+    /// PID already matches the frontmost application) so same-app rear windows do not swallow clicks.
+    @discardableResult
+    public func raiseWindow(
+        at point: CGPoint,
+        privacyShieldEnabled: Bool = true,
+        excludedAppNames: Set<String> = []
+    ) -> Bool {
+        guard isTrusted(prompt: false) else { return false }
+        let sysWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sysWide, 0.15)
+        var el: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(sysWide, Float(point.x), Float(point.y), &el) == .success,
+              var resolvedEl = el else {
+            return false
+        }
+        var pid: pid_t = 0
+        AXUIElementGetPid(resolvedEl, &pid)
+        if pid == getpid() {
+            guard !PopoverMetricsState.isPointInsideOpenSettingsPopover(point),
+                  !Self.isPointInsideActiveConfirmationCard(point),
+                  let front = NSWorkspace.shared.frontmostApplication,
+                  front.processIdentifier != getpid() else {
+                return false
+            }
+            let frontAppEl = AXUIElementCreateApplication(front.processIdentifier)
+            AXUIElementSetMessagingTimeout(frontAppEl, 0.15)
+            var underEl: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(frontAppEl, Float(point.x), Float(point.y), &underEl) == .success,
+                  let underEl else {
+                return false
+            }
+            resolvedEl = underEl
+        }
+        guard blockedAppReason(for: resolvedEl, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) == nil else {
+            return false
+        }
+        AXUIElementSetMessagingTimeout(resolvedEl, 0.15)
+        let hitRole = stringAttr(resolvedEl, kAXRoleAttribute) ?? ""
+        if hitRole == (kAXWindowRole as String) || hitRole == "AXSheet" || hitRole == "AXDialog" {
+            return AXUIElementPerformAction(resolvedEl, kAXRaiseAction as CFString) == .success
+        }
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(resolvedEl, kAXWindowAttribute as CFString, &winRef) == .success,
+           let winEl = Self.asAXElement(winRef) {
+            AXUIElementSetMessagingTimeout(winEl, 0.15)
+            if AXUIElementPerformAction(winEl, kAXRaiseAction as CFString) == .success {
+                return true
+            }
+        }
+        var current: AXUIElement? = resolvedEl
+        for _ in 0..<8 {
+            guard let node = current else { break }
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let parent = Self.asAXElement(parentRef) else {
+                break
+            }
+            AXUIElementSetMessagingTimeout(parent, 0.12)
+            let pRole = stringAttr(parent, kAXRoleAttribute) ?? ""
+            if pRole == (kAXWindowRole as String) || pRole == "AXSheet" || pRole == "AXDialog" {
+                return AXUIElementPerformAction(parent, kAXRaiseAction as CFString) == .success
+            }
+            if pRole == (kAXApplicationRole as String) { break }
+            current = parent
+        }
+        return false
+    }
+
     // MARK: - C6: Safe Selected Text Reader
 
     /// Safely reads `kAXSelectedTextAttribute` from the frontmost app's focused element ONLY when:
     /// - Frontmost app is NOT system/self and NOT Privacy-blocked
     /// - Secure Event Input is inactive and focused element is NOT `AXSecureTextField` / password input
     /// Always runs `PrivacyRedactor.redactText(...)` on the extracted string.
-    public func readSelectedTextIfSafe(excludedAppNames: Set<String> = []) -> String? {
+    public func readSelectedTextIfSafe(
+        excludedAppNames: Set<String> = [],
+        privacyShieldEnabled: Bool = true
+    ) -> String? {
         guard isTrusted(prompt: false), !IsSecureEventInputEnabled() else { return nil }
         guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
         let appName = front.localizedName ?? ""
         let bundleID = front.bundleIdentifier ?? ""
         if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bundleID) { return nil }
-        if !excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames) {
+        if privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames) {
             return nil
         }
 
@@ -735,23 +1466,23 @@ public final class AccessibilityEngine: @unchecked Sendable {
         AXUIElementSetMessagingTimeout(appEl, 0.18)
         var focusedObj: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
-              let focusedObj else {
+              let focusedEl = Self.asAXElement(focusedObj) else {
             return nil
         }
-        let focusedEl = focusedObj as! AXUIElement
         AXUIElementSetMessagingTimeout(focusedEl, 0.18)
 
-        let role = stringAttr(focusedEl, kAXRoleAttribute) ?? ""
-        let subrole = stringAttr(focusedEl, kAXSubroleAttribute) ?? ""
+        let attrs = multiAttrs(focusedEl, AXStaticAttrs.shared.selectedTextAttrs, count: AXStaticAttrs.shared.selectedTextCount)
+        let role = attrs[0] as? String ?? ""
+        let subrole = attrs[1] as? String ?? ""
         if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
             return nil
         }
-        let titleLower = (stringAttr(focusedEl, kAXTitleAttribute) ?? stringAttr(focusedEl, kAXDescriptionAttribute) ?? "").lowercased()
+        let titleLower = (Self.firstNonEmptyStrings(attrs[2], attrs[3], nil, nil) ?? "").lowercased()
         if Self.sensitiveFieldHints.contains(where: { titleLower.contains($0) }) {
             return nil
         }
 
-        guard let rawSelected = stringAttr(focusedEl, kAXSelectedTextAttribute) else {
+        guard let rawSelected = attrs[4] as? String, !rawSelected.isEmpty else {
             return nil
         }
         let trimmed = rawSelected.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -836,7 +1567,8 @@ public final class AccessibilityEngine: @unchecked Sendable {
     /// Invoke a frontmost app's native macOS menu bar item in ~15 ms via `kAXPressAction` with zero cursor movement.
     public func invokeMenuItem(
         matching query: String,
-        excludedAppNames: Set<String> = []
+        excludedAppNames: Set<String> = [],
+        privacyShieldEnabled: Bool = true
     ) -> (ok: Bool, detail: String, matchedTitle: String?) {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return (false, "Empty menu target", nil) }
@@ -848,7 +1580,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bundleID) {
             return (false, "Blocked menu access on protected/self app", nil)
         }
-        if !excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames) {
+        if privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames) {
             return (false, "Blocked menu access on Privacy Shield app (\(appName))", nil)
         }
 
@@ -880,12 +1612,16 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return (false, "AXPress failed on menu '\(target.fullPath)' (\(err.rawValue))", target.fullPath)
     }
 
-    public func cachedMenuSummary(excludedAppNames: Set<String> = [], limit: Int = 24) -> [String] {
+    public func cachedMenuSummary(
+        excludedAppNames: Set<String> = [],
+        limit: Int = 24,
+        privacyShieldEnabled: Bool = true
+    ) -> [String] {
         guard isTrusted(prompt: false), let front = NSWorkspace.shared.frontmostApplication else { return [] }
         let appName = front.localizedName ?? ""
         let bundleID = front.bundleIdentifier ?? ""
         if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bundleID) { return [] }
-        if !excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames) {
+        if privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames) {
             return []
         }
         return loadMenuItemsLockedOrFresh(for: front.processIdentifier).prefix(limit).map(\.fullPath)
@@ -909,23 +1645,31 @@ public final class AccessibilityEngine: @unchecked Sendable {
         AXUIElementSetMessagingTimeout(appEl, 0.10)
         var focusedObj: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
-              let focusedObj else {
+              let focusedEl = Self.asAXElement(focusedObj) else {
             return false
         }
-        let focusedEl = focusedObj as! AXUIElement
         AXUIElementSetMessagingTimeout(focusedEl, 0.10)
-        let role = stringAttr(focusedEl, kAXRoleAttribute) ?? ""
+        let attrs = multiAttrs(focusedEl, AXStaticAttrs.shared.focusedInputAttrs, count: AXStaticAttrs.shared.focusedInputCount)
+        let role = attrs[0] as? String ?? ""
+        let subrole = attrs[1] as? String ?? ""
         let textRoles: Set<String> = [
             "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSecureTextField"
         ]
-        return textRoles.contains(role)
+        if textRoles.contains(role) || subrole == "AXSearchField" || subrole == "AXContentEditable" {
+            return true
+        }
+        return Self.asAXElement(attrs[2]) != nil
     }
 
     /// Attempt a pure background Accessibility `kAXPressAction` directly at a global point WITHOUT
     /// moving the user's physical mouse cursor (used in Background Mode).
     /// Strictly restricted to discrete non-positional controls (buttons/links/tabs/checkboxes) so positional
     /// controls like video progress sliders, text inputs, chat rows, and canvases ALWAYS receive an exact `(x, y)` click!
-    public func backgroundPress(at globalPoint: CGPoint) -> (ok: Bool, detail: String) {
+    public func backgroundPress(
+        at globalPoint: CGPoint,
+        privacyShieldEnabled: Bool = true,
+        excludedAppNames: Set<String> = []
+    ) -> (ok: Bool, detail: String) {
         guard isTrusted(prompt: false) else { return (false, "AX not trusted") }
         let sysWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sysWide, 0.15)
@@ -938,6 +1682,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         AXUIElementGetPid(hitEl, &hitPID)
         if hitPID == getpid() {
             guard !PopoverMetricsState.isPointInsideOpenSettingsPopover(globalPoint),
+                  !Self.isPointInsideActiveConfirmationCard(globalPoint),
                   let front = NSWorkspace.shared.frontmostApplication,
                   front.processIdentifier != getpid() else {
                 return (false, "Blocked background AXPress on Benson UI")
@@ -950,6 +1695,9 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 return (false, "No underlying AX element under overlay")
             }
             hitEl = underEl
+        }
+        if let reason = blockedAppReason(for: hitEl, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) {
+            return (false, reason)
         }
 
         let positionalOrTextRoles: Set<String> = [
@@ -997,13 +1745,21 @@ public final class AccessibilityEngine: @unchecked Sendable {
     }
 
     /// Press a cached AX element directly (falls back to CGEvent click at its center unless `backgroundOnly == true`).
-    public func press(id: Int, backgroundOnly: Bool = false) -> (ok: Bool, point: CGPoint?, detail: String) {
+    public func press(
+        id: Int,
+        backgroundOnly: Bool = false,
+        privacyShieldEnabled: Bool = true,
+        excludedAppNames: Set<String> = []
+    ) -> (ok: Bool, point: CGPoint?, detail: String) {
         lock.lock()
         let el = elementCache[id]
         let snap = snapshotCache[id]
         lock.unlock()
 
         guard let el else { return (false, nil, "AX element #\(id) not found") }
+        if let reason = blockedAppReason(for: el, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) {
+            return (false, nil, reason)
+        }
         let err = AXUIElementPerformAction(el, kAXPressAction as CFString)
         if err == .success {
             return (true, snap?.center, "AXPress #\(id)")
@@ -1019,25 +1775,41 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return (false, nil, "AXPress #\(id) failed (\(err.rawValue))")
     }
 
-    /// Set text value directly on a cached text field (instant, no keystroke delay or cursor hijack).
-    public func setValue(id: Int, value: String, backgroundOnly: Bool = false) -> (ok: Bool, point: CGPoint?, detail: String) {
+    /// Set text value directly on a cached text field (verifying `readBack == value`, or preferring
+    /// click-and-type with focus settle for web/Electron `contenteditable` and `AXWebArea` fields).
+    public func setValue(
+        id: Int,
+        value: String,
+        backgroundOnly: Bool = false,
+        privacyShieldEnabled: Bool = true,
+        excludedAppNames: Set<String> = []
+    ) -> (ok: Bool, point: CGPoint?, detail: String) {
         lock.lock()
         let el = elementCache[id]
         let snap = snapshotCache[id]
+        let inWebArea = webElementIDs.contains(id)
         lock.unlock()
 
         guard let el else { return (false, nil, "AX element #\(id) not found") }
-        if !backgroundOnly {
-            AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        if let reason = blockedAppReason(for: el, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) {
+            return (false, nil, reason)
         }
-        let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFTypeRef)
-        if err == .success {
-            var readBackRef: CFTypeRef?
-            let readBack: String? = (AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &readBackRef) == .success)
-                ? (readBackRef as? String)
-                : nil
-            if readBack == nil || readBack == value {
-                return (true, snap?.center, "AXSetValue #\(id)")
+
+        let preferClickAndType = shouldPreferClickAndType(for: el, inWebArea: inWebArea)
+        if !preferClickAndType {
+            if !backgroundOnly {
+                AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            }
+            let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFTypeRef)
+            if err == .success {
+                var readBackRef: CFTypeRef?
+                let readBack: String? = (AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &readBackRef) == .success)
+                    ? (readBackRef as? String)
+                    : nil
+                // Strictly require `readBack == value` (do NOT treat `readBack == nil` as success).
+                if let readBack, readBack == value {
+                    return (true, snap?.center, "AXSetValue #\(id)")
+                }
             }
         }
         if let pt = liveOrCachedCenter(for: el, snap: snap) {
@@ -1049,6 +1821,8 @@ public final class AccessibilityEngine: @unchecked Sendable {
             } else {
                 InputInjector.shared.click(at: pt)
             }
+            // Allow ~50 ms for focus to settle before selecting all so `Cmd+A` hits the newly focused field.
+            usleep(50_000)
             if !isSecureField(el, snap: snap) {
                 InputInjector.shared.pressHotkey(["cmd", "a"])
                 usleep(20_000)
@@ -1056,12 +1830,33 @@ public final class AccessibilityEngine: @unchecked Sendable {
             InputInjector.shared.typeText(value)
             return (true, pt, "Focused & typed into #\(id)")
         }
+        if preferClickAndType {
+            // Last-resort direct AXSetValue when no bounding box was available for click-and-type.
+            let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFTypeRef)
+            if err == .success {
+                var readBackRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &readBackRef) == .success,
+                   let readBack = readBackRef as? String,
+                   readBack == value {
+                    return (true, snap?.center, "AXSetValue #\(id)")
+                }
+            }
+        }
         return (false, nil, "AXSetValue #\(id) failed")
     }
 
     /// Zero-LLM fast lookup: find best matching element by label on the active window.
-    public func findBestMatch(label query: String, excludedAppNames: Set<String> = []) -> AXNodeSnapshot? {
-        let snap = captureFrontmostSnapshot(maxElements: 100, maxDepth: 9, excludedAppNames: excludedAppNames)
+    public func findBestMatch(
+        label query: String,
+        excludedAppNames: Set<String> = [],
+        privacyShieldEnabled: Bool = true
+    ) -> AXNodeSnapshot? {
+        let snap = captureFrontmostSnapshot(
+            maxElements: 100,
+            maxDepth: 9,
+            excludedAppNames: excludedAppNames,
+            privacyShieldEnabled: privacyShieldEnabled
+        )
         return findBestMatch(label: query, in: snap)
     }
 
@@ -1079,8 +1874,17 @@ public final class AccessibilityEngine: @unchecked Sendable {
     }
 
     /// Zero-LLM fast lookup for text inputs (e.g. "chat", "search", "message") used by live streaming dictation.
-    public func findBestTextField(matching query: String, excludedAppNames: Set<String> = []) -> AXNodeSnapshot? {
-        let snap = captureFrontmostSnapshot(maxElements: 90, maxDepth: 9, excludedAppNames: excludedAppNames)
+    public func findBestTextField(
+        matching query: String,
+        excludedAppNames: Set<String> = [],
+        privacyShieldEnabled: Bool = true
+    ) -> AXNodeSnapshot? {
+        let snap = captureFrontmostSnapshot(
+            maxElements: 90,
+            maxDepth: 9,
+            excludedAppNames: excludedAppNames,
+            privacyShieldEnabled: privacyShieldEnabled
+        )
         let q = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let textInputs = snap.elements.filter { el in
             let r = el.role.lowercased()
@@ -1199,25 +2003,143 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return frame
     }
 
-    private func childrenForWalk(_ el: AXUIElement, role: String, fallbackRaw: Any?) -> [AXUIElement] {
+    private static func asAXElement(_ raw: Any?) -> AXUIElement? {
+        guard let raw else { return nil }
+        let obj = raw as AnyObject
+        guard CFGetTypeID(obj) == AXUIElementGetTypeID() else { return nil }
+        return (obj as! AXUIElement)
+    }
+
+    private static func extractBool(_ raw: Any?) -> Bool? {
+        guard let raw else { return nil }
+        let obj = raw as AnyObject
+        if CFGetTypeID(obj) == CFBooleanGetTypeID() {
+            return CFBooleanGetValue(obj as! CFBoolean)
+        }
+        if CFGetTypeID(obj) == AXValueGetTypeID() {
+            return nil
+        }
+        return raw as? Bool
+    }
+
+    private func formattedValueAttr(_ el: AXUIElement, role: String) -> String? {
+        var val: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &val) == .success, let val else {
+            return nil
+        }
+        if let s = val as? String {
+            return s.isEmpty ? nil : s
+        }
+        if CFGetTypeID(val) == CFBooleanGetTypeID() {
+            return CFBooleanGetValue(val as! CFBoolean) ? "on" : "off"
+        }
+        if let num = val as? NSNumber {
+            if Self.toggleValueRoles.contains(role) {
+                switch num.intValue {
+                case 0: return "off"
+                case 1: return "on"
+                case 2: return "mixed"
+                default: return nil
+                }
+            }
+            let d = num.doubleValue
+            guard d.isFinite else { return nil }
+            if d == d.rounded(), abs(d) < Double(Int.max) {
+                return String(Int(d))
+            }
+            return String(format: "%.2g", d)
+        }
+        return nil
+    }
+
+    private func blockedAppReason(
+        for el: AXUIElement,
+        privacyShieldEnabled: Bool,
+        excludedAppNames: Set<String>
+    ) -> String? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(el, &pid) == .success, pid > 0 else { return nil }
+        if pid == getpid() {
+            return "Blocked AX action on Benson UI"
+        }
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+        let bid = app.bundleIdentifier ?? ""
+        let name = app.localizedName ?? ""
+        if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bid) {
+            return "Blocked AX action on protected/security app (\(bid.isEmpty ? name : bid))"
+        }
+        if privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(
+            appName: name,
+            bundleID: bid,
+            userExcludedApps: excludedAppNames
+        ) {
+            return "Blocked AX action on Privacy Shield app (\(name.isEmpty ? bid : name))"
+        }
+        return nil
+    }
+
+    private func shouldPreferClickAndType(for el: AXUIElement, inWebArea: Bool) -> Bool {
+        if inWebArea { return true }
+        AXUIElementSetMessagingTimeout(el, 0.12)
+        let attrs = multiAttrs(el, AXStaticAttrs.shared.focusedInputAttrs, count: AXStaticAttrs.shared.focusedInputCount)
+        let role = attrs[0] as? String ?? ""
+        let subrole = attrs[1] as? String ?? ""
+        if role == "AXWebArea" || subrole == "AXContentEditable" || Self.asAXElement(attrs[2]) != nil {
+            return true
+        }
+        var pid: pid_t = 0
+        if AXUIElementGetPid(el, &pid) == .success, pid > 0,
+           let app = NSRunningApplication(processIdentifier: pid),
+           Self.looksLikeElectronApp(bundleID: app.bundleIdentifier ?? "", bundleURL: app.bundleURL) {
+            return true
+        }
+        return false
+    }
+
+    private func childrenForWalk(_ el: AXUIElement, role: String, rawChildren: Any?, fetchedVisibleOnly: Bool) -> [AXUIElement] {
+        if fetchedVisibleOnly {
+            if let visible = rawChildren as? [AXUIElement], !visible.isEmpty {
+                return visible
+            }
+            var fallbackObj: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &fallbackObj) == .success,
+               let fallback = fallbackObj as? [AXUIElement] {
+                return fallback
+            }
+            return []
+        }
+        if let existing = rawChildren as? [AXUIElement] {
+            if Self.scrollableContainerRoles.contains(role) && existing.count > 48 {
+                var visibleObj: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXVisibleChildrenAttribute as CFString, &visibleObj) == .success,
+                   let visible = visibleObj as? [AXUIElement],
+                   !visible.isEmpty {
+                    return visible
+                }
+            }
+            return existing
+        }
         if Self.scrollableContainerRoles.contains(role) {
             var visibleObj: CFTypeRef?
             if AXUIElementCopyAttributeValue(el, kAXVisibleChildrenAttribute as CFString, &visibleObj) == .success,
-               let visible = visibleObj as? [AXUIElement],
-               !visible.isEmpty {
+               let visible = visibleObj as? [AXUIElement] {
                 return visible
             }
         }
-        return (fallbackRaw as? [AXUIElement]) ?? []
+        return []
     }
 
-    private func isEnhancedUIEnabled(on appEl: AXUIElement) -> Bool {
+    private func isBoolAttrTrue(on appEl: AXUIElement, attr: String) -> Bool {
         var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, &ref) == .success,
-              let enabled = ref as? Bool else {
+        guard AXUIElementCopyAttributeValue(appEl, attr as CFString, &ref) == .success,
+              let enabled = Self.extractBool(ref) else {
             return false
         }
         return enabled
+    }
+
+    private func isEnhancedUIEnabled(on appEl: AXUIElement) -> Bool {
+        isBoolAttrTrue(on: appEl, attr: "AXEnhancedUserInterface")
     }
 
     private static func looksLikeElectronApp(bundleID: String, bundleURL: URL?) -> Bool {
@@ -1253,13 +2175,14 @@ public final class AccessibilityEngine: @unchecked Sendable {
     public func arrangeFrontmostWindow(
         _ layout: WindowTileLayout,
         visibleBoundsTopLeft: CGRect,
-        excludedAppNames: Set<String> = []
+        excludedAppNames: Set<String> = [],
+        privacyShieldEnabled: Bool = true
     ) -> Bool {
         guard let front = NSWorkspace.shared.frontmostApplication else { return false }
         let name = front.localizedName ?? ""
         let bid = front.bundleIdentifier ?? ""
         if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bid) { return false }
-        if !excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: name, bundleID: bid, userExcludedApps: excludedAppNames) {
+        if privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: name, bundleID: bid, userExcludedApps: excludedAppNames) {
             return false
         }
 
@@ -1322,13 +2245,14 @@ public final class AccessibilityEngine: @unchecked Sendable {
     @discardableResult
     public func fillFrontmostWindowIfCompact(
         visibleBoundsTopLeft: CGRect,
-        excludedAppNames: Set<String> = []
+        excludedAppNames: Set<String> = [],
+        privacyShieldEnabled: Bool = true
     ) -> Bool {
         guard let front = NSWorkspace.shared.frontmostApplication else { return false }
         let name = front.localizedName ?? ""
         let bid = front.bundleIdentifier ?? ""
         if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bid) { return false }
-        if !excludedAppNames.isEmpty && PrivacyAppPolicy.isPrivacyBlocked(appName: name, bundleID: bid, userExcludedApps: excludedAppNames) {
+        if privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: name, bundleID: bid, userExcludedApps: excludedAppNames) {
             return false
         }
 
@@ -1356,6 +2280,11 @@ public final class AccessibilityEngine: @unchecked Sendable {
             return false
         }
 
-        return arrangeFrontmostWindow(.maximize, visibleBoundsTopLeft: visibleBoundsTopLeft, excludedAppNames: excludedAppNames)
+        return arrangeFrontmostWindow(
+            .maximize,
+            visibleBoundsTopLeft: visibleBoundsTopLeft,
+            excludedAppNames: excludedAppNames,
+            privacyShieldEnabled: privacyShieldEnabled
+        )
     }
 }
