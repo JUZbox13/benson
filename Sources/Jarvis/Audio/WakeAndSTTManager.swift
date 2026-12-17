@@ -2402,15 +2402,15 @@ public final class WakeAndSTTManager {
             handleTranscript(update.text, isFinal: false)
         }
 
-        // Next-word `guess` pre-open boost: if Earlybird already predicts a continuation word (e.g. "open YouTube" + ["and"]),
-        // launch/focus the target app/tab ~90–150 ms BEFORE the user even finishes saying the next word!
+        // Next-word `guess` pre-open boost: only fire when Earlybird's latest committed words AND predicted continuation are confident.
         if isCommandActive,
            !isSteeringCapture,
            !isLiveDictating,
            !hasFiredSpeculativeTarget,
            !latestCommandText.isEmpty,
-           !update.guess.isEmpty {
-            let confidentGuess = update.guess.prefix(while: { $0.confidence >= 0.70 }).map(\.text)
+           !update.guess.isEmpty,
+           Self.isEarlybirdConfidentForSpeculativePreOpen(update) {
+            let confidentGuess = update.guess.prefix(while: { $0.confidence >= 0.85 }).map(\.text)
             if !confidentGuess.isEmpty {
                 let predicted = latestCommandText + " " + confidentGuess.joined(separator: " ")
                 if let target = Self.extractSpeculativeTarget(from: predicted) {
@@ -2738,8 +2738,9 @@ public final class WakeAndSTTManager {
                     processLiveScrollPartial(cmd, fullText: fullText)
                 }
 
-                // Skydive-style mid-speech pre-launch for apps/websites (only when multi-word continuation is present)
+                // Skydive-style mid-speech pre-launch for apps/websites (only when multi-word continuation is confident)
                 if !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredSpeculativeTarget,
+                   Self.isEarlybirdConfidentForSpeculativePreOpen(latestEarlybirdUpdate),
                    let target = Self.extractSpeculativeTarget(from: cmd) {
                     hasFiredSpeculativeTarget = true
                     onSpeculativeTarget?(target)
@@ -4423,6 +4424,15 @@ public final class WakeAndSTTManager {
         pattern: #"^(?:please\s+|can you\s+|could you\s+|would you\s+|i want you to\s+)?(?:open up|open|go onto|go on|go to|head to|navigate to|take me to|switch to|pull up|bring up|launch|start|visit|get on)\s+(?:the\s+|my\s+)?([a-z0-9.\-]+(?:\s+[a-z0-9.\-]+)?)\s+\S+"#
     )).map(STTRegex.init)
 
+    /// Gates mid-speech speculative pre-opening so low-confidence Earlybird partial drafts (e.g. "no..." -> "Notes")
+    /// don't jump focus away before the user finishes speaking. Returns `true` when Earlybird is not active (`nil`).
+    public nonisolated static func isEarlybirdConfidentForSpeculativePreOpen(_ update: EarlybirdUpdate?) -> Bool {
+        guard let update else { return true }
+        let tail = update.words.suffix(2)
+        guard tail.count >= 2 else { return false }
+        return tail.allSatisfy { $0.confidence >= 0.80 }
+    }
+
     /// Detects a safe, unambiguous leading navigation phrase while the user is still mid-sentence
     /// (e.g. "open X and check my latest post", "go to YouTube", "open poki.com and play...").
     public nonisolated static func extractSpeculativeTarget(from partialCommand: String) -> SpeculativeTarget? {
@@ -4450,9 +4460,17 @@ public final class WakeAndSTTManager {
             if let resolved = resolveSiteOrAppTarget(for: candidate) {
                 return resolved
             }
-            // Try first single word if 2-word phrase wasn't a compound name ("youtube search" -> "youtube")
-            if let firstWord = candidate.split(separator: " ").first.map(String.init),
+            // Try first single word if 2-word phrase wasn't a compound name ("youtube search" -> "youtube"),
+            // but skip compound Google sub-products ("google flights" -> don't prematurely open google.com).
+            let googleSubProducts: Set<String> = [
+                "flights", "maps", "docs", "sheets", "slides", "drive", "calendar",
+                "meet", "mail", "translate", "scholar", "news", "photos", "keep",
+                "store", "tv", "music", "books", "pay", "cloud", "classroom", "finance"
+            ]
+            let parts = candidate.split(separator: " ").map(String.init)
+            if let firstWord = parts.first,
                firstWord.count >= 2,
+               !(firstWord == "google" && parts.count >= 2 && googleSubProducts.contains(parts[1])),
                let resolved = resolveSiteOrAppTarget(for: firstWord) {
                 return resolved
             }

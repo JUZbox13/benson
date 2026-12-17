@@ -546,7 +546,7 @@ public struct SettingsView: View {
                     Picker("Voice Engine", selection: $appState.sttMode) {
                         Text(appState.isParakeetInstalled ? "Earlybird + Parakeet ($0)" : "Earlybird (Fast, $0)")
                             .tag(STTProviderMode.earlybird)
-                        Text("Parakeet Ultra ($0, Best Offline)")
+                        Text("\(appState.parakeetModelChoice.shortName) ($0, Best Offline)")
                             .tag(STTProviderMode.parakeet)
                         Text("Apple Speech ($0, Built-in)")
                             .tag(STTProviderMode.appleLocal)
@@ -559,11 +559,27 @@ public struct SettingsView: View {
                 }
 
                 if appState.sttMode == .earlybird || appState.sttMode == .parakeet {
+                    let parakeetName = appState.parakeetModelChoice.shortName
+                    HStack(spacing: 8) {
+                        Text("Parakeet")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 84, alignment: .leading)
+                        Picker("Parakeet Model", selection: $appState.parakeetModelChoice) {
+                            ForEach(ParakeetModelChoice.allCases) { choice in
+                                Text(choice.displayName).tag(choice)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+                    .help("English (v2) is strictly English-only; Multilingual (Ultra) supports 25 languages")
+
                     if appState.isParakeetDownloading {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.mini)
                             Text(appState.parakeetStatusNote.isEmpty
-                                 ? "Installing Parakeet Ultra (~630 MB)…"
+                                 ? "Installing \(parakeetName) (~630 MB)…"
                                  : appState.parakeetStatusNote)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -574,7 +590,7 @@ public struct SettingsView: View {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.caption2)
                                 .foregroundStyle(.green)
-                            Text("Parakeet Ultra ready · auto-refines every command ($0 offline, unloads on sleep)")
+                            Text("\(parakeetName) ready · auto-refines every command ($0 offline, unloads on sleep)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -588,7 +604,7 @@ public struct SettingsView: View {
                             Image(systemName: "sparkles")
                                 .font(.caption2)
                                 .foregroundStyle(.blue)
-                            Text("Recommended: add Parakeet Ultra (~630 MB, $0) for ~2.5x better accuracy on casual speech")
+                            Text("Recommended: add \(parakeetName) (~630 MB, $0) for ~2.5x better accuracy on casual speech")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                             Spacer()

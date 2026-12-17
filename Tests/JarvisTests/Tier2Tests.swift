@@ -225,4 +225,40 @@ final class Tier2Tests: XCTestCase {
         let same = try XCTUnwrap(#"{"tag_name":"v0.5","draft":false,"prerelease":false}"#.data(using: .utf8))
         XCTAssertNil(UpdateChecker.extractNewerTag(from: same, currentVersion: "0.5.0"))
     }
+
+    @MainActor
+    func testV051ParakeetDefaultDrawingAutoClearPreOpenAndLabelTrim() {
+        XCTAssertEqual(ParakeetLocalSTT.resolveDefaultChoice(savedRaw: "ultra", hasV2Cached: true, hasUltraCached: false, preferredLanguage: "en-US"), .multilingualUltra)
+        XCTAssertEqual(ParakeetLocalSTT.resolveDefaultChoice(savedRaw: nil, hasV2Cached: false, hasUltraCached: true, preferredLanguage: "en-US"), .multilingualUltra)
+        XCTAssertEqual(ParakeetLocalSTT.resolveDefaultChoice(savedRaw: nil, hasV2Cached: true, hasUltraCached: true, preferredLanguage: "en-US"), .englishV2)
+        XCTAssertEqual(ParakeetLocalSTT.resolveDefaultChoice(savedRaw: nil, hasV2Cached: false, hasUltraCached: false, preferredLanguage: "en-ZA"), .englishV2)
+        XCTAssertEqual(ParakeetLocalSTT.resolveDefaultChoice(savedRaw: nil, hasV2Cached: false, hasUltraCached: false, preferredLanguage: "pt-BR"), .multilingualUltra)
+
+        let state = AppState.shared
+        state.clearDrawings()
+        defer { state.clearDrawings() }
+        state.addDrawings([HUDDrawing(kind: .box, x: 10, y: 10, width: 50, height: 30, persist: true)], ownerPID: 1001)
+        state.handleWorkspaceAppChanged(activePID: 9999, ownPID: 9999)
+        XCTAssertEqual(state.drawings.count, 1)
+        state.handleWorkspaceAppChanged(activePID: 1001, ownPID: 9999)
+        XCTAssertEqual(state.drawings.count, 1)
+        state.handleWorkspaceAppChanged(activePID: 2002, ownPID: 9999)
+        XCTAssertTrue(state.drawings.isEmpty)
+
+        state.addDrawings([HUDDrawing(kind: .box, x: 10, y: 10, width: 50, height: 30, persist: true)], ownerPID: 1001)
+        state.handleWorkspaceAppChanged(terminatedPID: 1001, ownPID: 9999)
+        XCTAssertTrue(state.drawings.isEmpty)
+
+        XCTAssertTrue(WakeAndSTTManager.isEarlybirdConfidentForSpeculativePreOpen(nil))
+        let lowConf = EarlybirdUpdate(time: 0.5, text: "go to notes", words: [EarlybirdWord(text: "go", confidence: 0.9), EarlybirdWord(text: "notes", confidence: 0.13)], guess: [])
+        XCTAssertFalse(WakeAndSTTManager.isEarlybirdConfidentForSpeculativePreOpen(lowConf))
+        let highConf = EarlybirdUpdate(time: 0.5, text: "open youtube", words: [EarlybirdWord(text: "open", confidence: 0.92), EarlybirdWord(text: "youtube", confidence: 0.88)], guess: [])
+        XCTAssertTrue(WakeAndSTTManager.isEarlybirdConfidentForSpeculativePreOpen(highConf))
+        XCTAssertNil(WakeAndSTTManager.extractSpeculativeTarget(from: "go to google flights to london"))
+
+        let flightLabel = "Recommended: Kenya Airways is cheapest ZAR 14,797 but 2 stops; KLM 1-stop ZAR 14,945"
+        XCTAssertEqual(JarvisOrchestrator.trimDrawingLabel(flightLabel), flightLabel)
+        let longTrimmed = JarvisOrchestrator.trimDrawingLabel("Recommended flight is KLM at ZAR 14,945 with one short stop", maxLength: 36)
+        XCTAssertEqual(longTrimmed, "Recommended flight is KLM at ZAR…")
+    }
 }

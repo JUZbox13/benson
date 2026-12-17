@@ -300,6 +300,32 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
             .store(in: &cancellables)
 
+        state.$parakeetModelChoice
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { choice in
+                ParakeetLocalSTT.shared.selectModelChoice(choice)
+            }
+            .store(in: &cancellables)
+
+        // Auto-clear HUD annotations when the user switches away from or quits the annotated app.
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
+            .receive(on: RunLoop.main)
+            .sink { note in
+                let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+                AppState.shared.handleWorkspaceAppChanged(activePID: pid)
+            }
+            .store(in: &cancellables)
+        wsCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)
+            .receive(on: RunLoop.main)
+            .sink { note in
+                let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+                AppState.shared.handleWorkspaceAppChanged(terminatedPID: pid)
+            }
+            .store(in: &cancellables)
+
         // Passive, read-only once-per-launch check for a newer GitHub release (no telemetry or auto-install).
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)

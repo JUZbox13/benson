@@ -850,7 +850,7 @@ private struct OnboardingRootView: View {
 
                 if requiresParakeet {
                     modelRow(
-                        title: "Parakeet Ultra",
+                        title: appState.parakeetModelChoice.shortName,
                         detail: parakeetDetailLine,
                         installed: appState.isParakeetInstalled,
                         downloading: appState.isParakeetDownloading || (isDownloadingPack && !appState.isParakeetInstalled),

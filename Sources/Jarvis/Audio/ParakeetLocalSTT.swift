@@ -4,37 +4,69 @@ import FluidAudio
 import Foundation
 import os
 
+/// Selectable local Parakeet TDT 0.6B model variant (both run on-device via FluidAudio CoreML ANE).
+public enum ParakeetModelChoice: String, CaseIterable, Identifiable, Codable, Sendable {
+    /// English-only `parakeet-tdt-0.6b-v2` (cannot jump to other languages on casual English speech).
+    case englishV2 = "v2"
+    /// Multilingual 25-language `parakeet-tdt-0.6b-ultra` (moondream post-trained v3, int8 ANE encoder).
+    case multilingualUltra = "ultra"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .englishV2: return "English (v2)"
+        case .multilingualUltra: return "Multilingual (Ultra)"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .englishV2: return "Parakeet v2"
+        case .multilingualUltra: return "Parakeet Ultra"
+        }
+    }
+}
+
 /// Serialized actor owning the CoreML / Apple Neural Engine `AsrManager` lifecycle so:
 /// - Concurrent warm-loads and transcriptions share a single load task (never double-allocating ~600 MB).
 /// - Calling `unload()` immediately frees all CoreML models & ANE buffers via `cleanup()`, dropping idle RAM back to ~45 MB.
 private actor ParakeetModelWorker {
     private var manager: AsrManager?
+    private var loadedVersion: AsrModelVersion?
     private var activeLoadTask: Task<AsrManager, Error>?
+    private var activeLoadVersion: AsrModelVersion?
     private var loadGeneration: UInt64 = 0
     private var activeTranscriptions: Int = 0
     private var pendingUnload: Bool = false
     private var appliedVocabularyKey: String = ""
 
-    func isLoaded() -> Bool {
-        manager != nil && !pendingUnload
+    func isLoaded(version: AsrModelVersion) -> Bool {
+        manager != nil && loadedVersion == version && !pendingUnload
     }
 
-    func adopt(_ newManager: AsrManager) async {
+    func adopt(_ newManager: AsrManager, version: AsrModelVersion) async {
         loadGeneration &+= 1
         pendingUnload = false
         activeLoadTask?.cancel()
         activeLoadTask = nil
+        activeLoadVersion = nil
         if let old = manager {
             manager = nil
+            loadedVersion = nil
             await old.cleanup()
         }
         manager = newManager
+        loadedVersion = version
         appliedVocabularyKey = ""
     }
 
     func warmLoadIfInstalled(version: AsrModelVersion) async throws -> Bool {
         pendingUnload = false
-        if manager != nil { return true }
+        if manager != nil && loadedVersion == version { return true }
+        if manager != nil && loadedVersion != version && activeTranscriptions == 0 {
+            await performUnloadNow()
+        }
         let cacheDir = AsrModels.defaultCacheDirectory(for: version)
         guard AsrModels.modelsExist(at: cacheDir, version: version) else {
             return false
@@ -68,9 +100,12 @@ private actor ParakeetModelWorker {
     ) async throws -> String? {
         pendingUnload = false
         let mgr: AsrManager
-        if let existing = manager {
+        if let existing = manager, loadedVersion == version {
             mgr = existing
         } else {
+            if manager != nil && activeTranscriptions == 0 {
+                await performUnloadNow()
+            }
             let cacheDir = AsrModels.defaultCacheDirectory(for: version)
             guard AsrModels.modelsExist(at: cacheDir, version: version) else {
                 return nil
@@ -78,7 +113,7 @@ private actor ParakeetModelWorker {
             mgr = try await loadFromLocalCache(version: version)
         }
 
-        if activeTranscriptions == 0 && vocabularyKey != appliedVocabularyKey {
+        if version.isV3Family && activeTranscriptions == 0 && vocabularyKey != appliedVocabularyKey {
             await mgr.setCustomVocabulary(vocabulary)
             appliedVocabularyKey = vocabularyKey
         }
@@ -105,6 +140,7 @@ private actor ParakeetModelWorker {
         loadGeneration &+= 1
         activeLoadTask?.cancel()
         activeLoadTask = nil
+        activeLoadVersion = nil
         if activeTranscriptions > 0 {
             // Defer CoreML `cleanup()` until the active inference finishes so we never tear down mid-prediction!
             pendingUnload = true
@@ -117,16 +153,20 @@ private actor ParakeetModelWorker {
         pendingUnload = false
         if let existing = manager {
             manager = nil
+            loadedVersion = nil
             appliedVocabularyKey = ""
             await existing.cleanup()
         }
     }
 
     private func loadFromLocalCache(version: AsrModelVersion) async throws -> AsrManager {
-        if let existing = manager { return existing }
-        if let inFlight = activeLoadTask {
+        if let existing = manager, loadedVersion == version { return existing }
+        if let inFlight = activeLoadTask, activeLoadVersion == version {
             return try await inFlight.value
         }
+        activeLoadTask?.cancel()
+        activeLoadTask = nil
+        activeLoadVersion = nil
 
         let gen = loadGeneration
         let task = Task<AsrManager, Error> {
@@ -134,6 +174,7 @@ private actor ParakeetModelWorker {
             return AsrManager(config: .default, models: models)
         }
         activeLoadTask = task
+        activeLoadVersion = version
 
         do {
             let loaded = try await task.value
@@ -142,13 +183,21 @@ private actor ParakeetModelWorker {
                 await loaded.cleanup()
                 throw CancellationError()
             }
+            if let old = manager {
+                manager = nil
+                loadedVersion = nil
+                await old.cleanup()
+            }
             activeLoadTask = nil
+            activeLoadVersion = nil
             manager = loaded
+            loadedVersion = version
             appliedVocabularyKey = ""
             return loaded
         } catch {
             if loadGeneration == gen {
                 activeLoadTask = nil
+                activeLoadVersion = nil
             }
             throw error
         }
@@ -163,46 +212,125 @@ private actor ParakeetModelWorker {
 public final class ParakeetLocalSTT {
     public static let shared = ParakeetLocalSTT()
 
-    /// `Parakeet Ultra` (moondream post-trained v3): macOS 14+, int8 ANE encoder, top English + 25-language accuracy.
-    public nonisolated static let modelVersion: AsrModelVersion = .ultra
+    private nonisolated static let choiceLock = OSAllocatedUnfairLock<ParakeetModelChoice>(initialState: .englishV2)
+    private nonisolated static let downloadedCache = OSAllocatedUnfairLock<[ParakeetModelChoice: Bool]>(initialState: [:])
+
+    public nonisolated static var activeChoice: ParakeetModelChoice {
+        choiceLock.withLock { $0 }
+    }
+
+    public nonisolated static func setActiveChoice(_ choice: ParakeetModelChoice) {
+        choiceLock.withLock { $0 = choice }
+    }
+
+    public nonisolated static func asrVersion(for choice: ParakeetModelChoice) -> AsrModelVersion {
+        switch choice {
+        case .englishV2: return .v2
+        case .multilingualUltra: return .ultra
+        }
+    }
+
+    public nonisolated static var modelVersion: AsrModelVersion {
+        asrVersion(for: activeChoice)
+    }
+
+    /// Picks the best default Parakeet variant without forcing existing Ultra upgraders to re-download.
+    public nonisolated static func resolveDefaultChoice(
+        savedRaw: String?,
+        hasV2Cached: Bool,
+        hasUltraCached: Bool,
+        preferredLanguage: String?
+    ) -> ParakeetModelChoice {
+        if let savedRaw, let saved = ParakeetModelChoice(rawValue: savedRaw) {
+            return saved
+        }
+        if hasUltraCached && !hasV2Cached {
+            return .multilingualUltra
+        }
+        if hasV2Cached {
+            return .englishV2
+        }
+        if let lang = preferredLanguage?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !lang.isEmpty,
+           !lang.hasPrefix("en") {
+            return .multilingualUltra
+        }
+        return .englishV2
+    }
 
     private let worker = ParakeetModelWorker()
     private var downloadTask: Task<Void, Never>?
     private var warmLoadTask: Task<Void, Never>?
-    private nonisolated static let downloadedCache = OSAllocatedUnfairLock<Bool?>(initialState: nil)
 
     private init() {}
 
-    public nonisolated static func cacheDirectory() -> URL {
-        AsrModels.defaultCacheDirectory(for: modelVersion)
+    public nonisolated static func cacheDirectory(for choice: ParakeetModelChoice = activeChoice) -> URL {
+        AsrModels.defaultCacheDirectory(for: asrVersion(for: choice))
     }
 
-    public nonisolated static func isModelDownloaded() -> Bool {
-        if let cached = downloadedCache.withLock({ $0 }) {
+    public nonisolated static func isModelDownloaded(_ choice: ParakeetModelChoice = activeChoice) -> Bool {
+        if let cached = downloadedCache.withLock({ $0[choice] }) {
             return cached
         }
-        let exists = AsrModels.modelsExist(at: cacheDirectory(), version: modelVersion)
-        downloadedCache.withLock { $0 = exists }
+        let exists = AsrModels.modelsExist(at: cacheDirectory(for: choice), version: asrVersion(for: choice))
+        downloadedCache.withLock { $0[choice] = exists }
         return exists
     }
 
-    private nonisolated static func refreshDownloadedCache() -> Bool {
-        let exists = AsrModels.modelsExist(at: cacheDirectory(), version: modelVersion)
-        downloadedCache.withLock { $0 = exists }
+    private nonisolated static func refreshDownloadedCache(for choice: ParakeetModelChoice = activeChoice) -> Bool {
+        let exists = AsrModels.modelsExist(at: cacheDirectory(for: choice), version: asrVersion(for: choice))
+        downloadedCache.withLock { $0[choice] = exists }
         return exists
     }
 
-    private nonisolated static func setDownloadedCache(_ value: Bool) {
-        downloadedCache.withLock { $0 = value }
+    private nonisolated static func setDownloadedCache(_ value: Bool, for choice: ParakeetModelChoice = activeChoice) {
+        downloadedCache.withLock { $0[choice] = value }
     }
 
     public func refreshInstallState() {
-        let installed = Self.refreshDownloadedCache()
+        let choice = Self.activeChoice
+        let version = Self.asrVersion(for: choice)
+        let installed = Self.refreshDownloadedCache(for: choice)
         AppState.shared.isParakeetInstalled = installed
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let loaded = await self.worker.isLoaded()
-            AppState.shared.isParakeetLoadedInRAM = loaded
+            let loaded = await self.worker.isLoaded(version: version)
+            if Self.activeChoice == choice {
+                AppState.shared.isParakeetLoadedInRAM = loaded
+            }
+        }
+    }
+
+    /// Switch the active local Parakeet model (`v2` English-only vs `ultra` multilingual) cleanly.
+    public func selectModelChoice(_ choice: ParakeetModelChoice) {
+        guard Self.activeChoice != choice else {
+            refreshInstallState()
+            return
+        }
+        downloadTask?.cancel()
+        downloadTask = nil
+        warmLoadTask?.cancel()
+        warmLoadTask = nil
+        Self.setActiveChoice(choice)
+
+        let state = AppState.shared
+        state.isParakeetDownloading = false
+        state.parakeetStatusNote = ""
+        let installed = Self.refreshDownloadedCache(for: choice)
+        state.isParakeetInstalled = installed
+        state.isParakeetLoadedInRAM = false
+        state.appendLog("Switched Parakeet model to \(choice.shortName) (\(installed ? "cached" : "not downloaded"))")
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.worker.unload()
+            guard Self.activeChoice == choice else { return }
+            let s = AppState.shared
+            if s.isSessionAwake && installed && (s.sttMode == .parakeet || s.sttMode == .earlybird) {
+                self.warmLoadIfInstalled()
+            } else {
+                s.refreshMemoryUsage()
+            }
         }
     }
 
@@ -211,14 +339,16 @@ public final class ParakeetLocalSTT {
         let state = AppState.shared
         guard !state.isParakeetDownloading else { return }
 
+        let choice = Self.activeChoice
+        let version = Self.asrVersion(for: choice)
+        let name = choice.shortName
         state.isParakeetDownloading = true
-        state.parakeetStatusNote = "Downloading & compiling Parakeet Ultra (~630 MB)…"
-        state.appendLog("Parakeet Ultra: starting one-time CoreML download & ANE compile")
+        state.parakeetStatusNote = "Downloading & compiling \(name) (~630 MB)…"
+        state.appendLog("\(name): starting one-time CoreML download & ANE compile")
         if state.useSileroVAD && !SileroVADController.isModelCachedOnDisk() {
             SileroVADController.shared.downloadAndLoad()
         }
 
-        let version = Self.modelVersion
         downloadTask?.cancel()
         downloadTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -228,10 +358,14 @@ public final class ParakeetLocalSTT {
                 }.value
 
                 if Task.isCancelled { return }
+                Self.setDownloadedCache(true, for: choice)
+                guard Self.activeChoice == choice else {
+                    return
+                }
 
                 let mgr = AsrManager(config: .default, models: models)
                 if AppState.shared.isSessionAwake && (AppState.shared.sttMode == .parakeet || AppState.shared.sttMode == .earlybird) {
-                    await self.worker.adopt(mgr)
+                    await self.worker.adopt(mgr, version: version)
                     AppState.shared.isParakeetLoadedInRAM = true
                 } else {
                     // Compiled & cached on disk; release RAM right away so idle stays ~45 MB until next wake!
@@ -239,20 +373,19 @@ public final class ParakeetLocalSTT {
                     AppState.shared.isParakeetLoadedInRAM = false
                 }
 
-                Self.setDownloadedCache(true)
                 AppState.shared.isParakeetInstalled = true
                 AppState.shared.isParakeetDownloading = false
                 AppState.shared.parakeetStatusNote = ""
-                AppState.shared.appendLog("Parakeet Ultra ready (auto-loads on wake, auto-unloads on sleep)")
+                AppState.shared.appendLog("\(name) ready (auto-loads on wake, auto-unloads on sleep)")
                 AppState.shared.refreshMemoryUsage()
             } catch is CancellationError {
-                AppState.shared.isParakeetDownloading = false
-                AppState.shared.parakeetStatusNote = ""
+                return
             } catch {
+                guard Self.activeChoice == choice else { return }
                 AppState.shared.isParakeetDownloading = false
-                AppState.shared.isParakeetInstalled = Self.refreshDownloadedCache()
+                AppState.shared.isParakeetInstalled = Self.refreshDownloadedCache(for: choice)
                 AppState.shared.parakeetStatusNote = "Download failed: \(error.localizedDescription)"
-                AppState.shared.appendLog("Parakeet download error: \(error.localizedDescription)")
+                AppState.shared.appendLog("\(name) download error: \(error.localizedDescription)")
             }
         }
     }
@@ -295,22 +428,27 @@ public final class ParakeetLocalSTT {
         downloadTask = nil
         warmLoadTask?.cancel()
         warmLoadTask = nil
-        let cacheDir = Self.cacheDirectory()
+        let choice = Self.activeChoice
+        let cacheDir = Self.cacheDirectory(for: choice)
+        let name = choice.shortName
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.worker.unload()
             try? FileManager.default.removeItem(at: cacheDir)
-            AppState.shared.isParakeetDownloading = false
-            AppState.shared.isParakeetInstalled = Self.refreshDownloadedCache()
-            AppState.shared.isParakeetLoadedInRAM = false
-            AppState.shared.parakeetStatusNote = ""
-            AppState.shared.appendLog("Parakeet Ultra model removed from disk")
+            let stillThere = Self.refreshDownloadedCache(for: choice)
+            if Self.activeChoice == choice {
+                AppState.shared.isParakeetDownloading = false
+                AppState.shared.isParakeetInstalled = stillThere
+                AppState.shared.isParakeetLoadedInRAM = false
+                AppState.shared.parakeetStatusNote = ""
+            }
+            AppState.shared.appendLog("\(name) model removed from disk")
             AppState.shared.refreshMemoryUsage()
         }
     }
 
-    /// Transcribe a 16 kHz mono Int16 speech clip on-device via Parakeet Ultra CoreML ANE,
+    /// Transcribe a 16 kHz mono Int16 speech clip on-device via Parakeet CoreML ANE,
     /// distinguishing `.emptySilence` (model ran and produced empty output after cleanup) from `.unavailable`.
     public func transcribeOutcome(
         pcm16k: [Int16],
@@ -321,24 +459,32 @@ public final class ParakeetLocalSTT {
         windowTitle: String? = nil,
         extraTerms: [String] = []
     ) async -> TranscriptionOutcome {
-        guard Self.isModelDownloaded(), pcm16k.count >= 3_200 else {
+        let choice = Self.activeChoice
+        guard Self.isModelDownloaded(choice), pcm16k.count >= 3_200 else {
             return .unavailable
         }
 
         let clock = ContinuousClock()
         let start = clock.now
-        let version = Self.modelVersion
-        let vocab = Self.buildCustomVocabulary(
-            wakeWord: wakeWord,
-            memorySnippet: memorySnippet,
-            frontmostApp: frontmostApp,
-            windowTitle: windowTitle,
-            extraTerms: extraTerms
-        )
-        let vocabKey = vocab.map { term in
-            let aliasPart = (term.aliases ?? []).joined(separator: ",")
-            return "\(term.textLowercased):\(aliasPart)"
-        }.joined(separator: "|")
+        let version = Self.asrVersion(for: choice)
+        let vocab: [CustomVocabularyTerm]
+        let vocabKey: String
+        if version.isV3Family {
+            vocab = Self.buildCustomVocabulary(
+                wakeWord: wakeWord,
+                memorySnippet: memorySnippet,
+                frontmostApp: frontmostApp,
+                windowTitle: windowTitle,
+                extraTerms: extraTerms
+            )
+            vocabKey = vocab.map { term in
+                let aliasPart = (term.aliases ?? []).joined(separator: ",")
+                return "\(term.textLowercased):\(aliasPart)"
+            }.joined(separator: "|")
+        } else {
+            vocab = []
+            vocabKey = ""
+        }
 
         do {
             // Convert PCM16 -> Float32 + AGC off @MainActor inside ParakeetModelWorker
@@ -348,10 +494,12 @@ public final class ParakeetLocalSTT {
                 vocabulary: vocab,
                 vocabularyKey: vocabKey
             ) else {
-                Self.setDownloadedCache(false)
+                Self.setDownloadedCache(false, for: choice)
                 return .unavailable
             }
-            AppState.shared.isParakeetLoadedInRAM = await worker.isLoaded()
+            if Self.activeChoice == choice {
+                AppState.shared.isParakeetLoadedInRAM = await worker.isLoaded(version: version)
+            }
             let elapsed = start.duration(to: clock.now)
             let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
             let cleaned = CloudSTTClient.cleanCloudTranscript(

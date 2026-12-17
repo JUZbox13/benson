@@ -14,8 +14,8 @@ if [[ -z "${RAW_VERSION}" && "${GITHUB_REF_NAME:-}" == v[0-9]* ]]; then
   RAW_VERSION="${GITHUB_REF_NAME#v}"
 fi
 BUNDLE_SHORT_VERSION="${RAW_VERSION#v}"
-BUNDLE_SHORT_VERSION="${BUNDLE_SHORT_VERSION:-0.5.0}"
-BUNDLE_VERSION="${2:-${BENSON_BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-5}}}"
+BUNDLE_SHORT_VERSION="${BUNDLE_SHORT_VERSION:-0.5.1}"
+BUNDLE_VERSION="${2:-${BENSON_BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-6}}}"
 
 echo "Building ${APP_NAME} ${BUNDLE_SHORT_VERSION} (${BUNDLE_VERSION}) (release, Apple Silicon)..."
 cd "${ROOT_DIR}"
@@ -125,9 +125,9 @@ if [[ -z "${SIGN_IDENTITY}" ]]; then
 fi
 
 if [[ "${SIGN_IDENTITY}" == "-" ]]; then
-  echo "Signing with identity: - (ad-hoc, no Hardened Runtime)"
-  SIGN_ARGS=(--force --sign "-")
-  HELPER_SIGN_ARGS=(--force --sign "-")
+  echo "Signing with identity: - (ad-hoc, Hardened Runtime)"
+  SIGN_ARGS=(--force --options runtime --sign "-")
+  HELPER_SIGN_ARGS=(--force --options runtime --sign "-")
 else
   echo "Signing with identity: ${SIGN_IDENTITY} (Hardened Runtime)"
   SIGN_ARGS=(--force --options runtime --sign "${SIGN_IDENTITY}")

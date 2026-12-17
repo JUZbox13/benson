@@ -5842,7 +5842,7 @@ public final class JarvisOrchestrator {
             let minH: Double = (kind == .underline) ? 0 : 12
             let clampedW = rawW.isFinite ? min(max(rawW, 12), 1200) : 48
             let clampedH = rawH.isFinite ? min(max(rawH, minH), 900) : (kind == .underline ? 0 : 48)
-            let safeLabel = item.label.map { String(PrivacyRedactor.redactText($0).prefix(80)) }
+            let safeLabel = item.label.map { Self.trimDrawingLabel(PrivacyRedactor.redactText($0)) }
 
             let drawing = HUDDrawing(
                 kind: kind,
@@ -5862,6 +5862,23 @@ public final class JarvisOrchestrator {
 
     private func mapDrawings(_ items: [PlanAnnotation], frame: CapturedFrame?) -> [HUDDrawing] {
         mapDrawingPairs(items, frame: frame).map(\.drawing)
+    }
+
+    /// Trims a HUD drawing label cleanly at a word boundary so prices/words aren't chopped in half.
+    public nonisolated static func trimDrawingLabel(_ raw: String, maxLength: Int = 120) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard maxLength >= 4, trimmed.count > maxLength else { return trimmed }
+        let cutoff = trimmed.index(trimmed.startIndex, offsetBy: maxLength - 1)
+        var slice = trimmed[..<cutoff]
+        let nextChar = trimmed[cutoff]
+        if !nextChar.isWhitespace, let spaceIdx = slice.lastIndex(where: \.isWhitespace) {
+            let candidate = slice[..<spaceIdx]
+            if candidate.count >= maxLength / 2 {
+                slice = candidate
+            }
+        }
+        let cleaned = slice.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;:-")))
+        return "\(cleaned)…"
     }
 
     private nonisolated static func runDecisionTriageIfEnabled(
