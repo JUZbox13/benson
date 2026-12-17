@@ -13,6 +13,8 @@
   <img src="docs/hud-states.png" width="560" alt="Benson Listening, Thinking, and Working status pills" />
 </p>
 
+https://github.com/user-attachments/assets/a097c641-787c-4eeb-92fe-eb5b4cdb278a
+
 ## Features
 
 - **Fast & low cost (BYOK):** Often faster than Skydive on common tasks, and at parity across most everyday desktop workflows (outside real-time games). Runs best with **Anthropic Claude Haiku 5.5** *(Recommended)* or **OpenAI GPT-6.1 Luna**, with optional local/custom endpoints (**Ollama**, **LM Studio**, **MLX**, **OpenRouter**) under Advanced.
