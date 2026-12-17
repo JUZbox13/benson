@@ -235,6 +235,7 @@ private struct CachedCaptureImage: @unchecked Sendable {
     let encodedSize: CGSize
     let dHash: UInt64
     let redactedCount: Int
+    let ocrObservations: [VNRecognizedTextObservation]?
 }
 
 /// Nonisolated `SCStreamOutput` bridge receiving GPU-scaled `CVPixelBuffer` frames and optional `.audio` PCM
@@ -1035,11 +1036,19 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 }
 
                 if let baseCG = baseImage {
+                    // Keep the cached ring-buffer image at native 1280px (so OCR & crisp 1280px turns stay sharp),
+                    // while downscaling on demand when a routine turn requests a smaller `maxWidth` (e.g. 1024px).
+                    let needsDownscale = maxWidth >= 320 && Int(baseEncodedSize.width) > maxWidth
+                    let encodeBaseCG = needsDownscale ? Self.downscaleImage(baseCG, maxWidth: maxWidth) : baseCG
+                    let targetEncodedSize = needsDownscale
+                        ? CGSize(width: encodeBaseCG.width, height: encodeBaseCG.height)
+                        : baseEncodedSize
+
                     let extraBoxes: [CGRect] = privacyShieldEnabled && !secureFieldGlobalRects.isEmpty
                         ? Self.mapGlobalRectsToBottomLeftImagePixels(
                             secureFieldGlobalRects,
                             logicalBounds: raw.logicalBounds,
-                            encodedSize: baseEncodedSize
+                            encodedSize: targetEncodedSize
                         )
                         : []
 
@@ -1048,15 +1057,15 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                        raw.logicalBounds.contains(retryPt),
                        raw.logicalBounds.width > 0,
                        raw.logicalBounds.height > 0 {
-                        let rx = (retryPt.x - raw.logicalBounds.origin.x) * (baseEncodedSize.width / raw.logicalBounds.width)
-                        let ry = (retryPt.y - raw.logicalBounds.origin.y) * (baseEncodedSize.height / raw.logicalBounds.height)
+                        let rx = (retryPt.x - raw.logicalBounds.origin.x) * (targetEncodedSize.width / raw.logicalBounds.width)
+                        let ry = (retryPt.y - raw.logicalBounds.origin.y) * (targetEncodedSize.height / raw.logicalBounds.height)
                         retryMarkerInImage = CGPoint(x: rx, y: ry)
                     }
 
                     let mappedBadges = Self.mapSoMBadgesToImageTopLeft(
                         somBadges,
                         logicalBounds: raw.logicalBounds,
-                        encodedSize: baseEncodedSize
+                        encodedSize: targetEncodedSize
                     )
                     let hasOverlays = !extraBoxes.isEmpty || retryMarkerInImage != nil || !mappedBadges.isEmpty
                     let finalRedacted = baseRedactedCount + extraBoxes.count
@@ -1065,12 +1074,14 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                     if hasOverlays {
                         // Single-pass merged CGContext for privacy masks, Set-of-Mark badges, and retry crosshair
                         let overlaid = Self.renderOverlays(
-                            on: baseCG,
+                            on: encodeBaseCG,
                             blockedRects: extraBoxes,
                             retryCrosshairTopLeft: retryMarkerInImage,
                             somBadgesTopLeft: mappedBadges
                         )
                         finalJPEG = Self.encodeJPEG(overlaid, quality: jpegQuality)
+                    } else if needsDownscale {
+                        finalJPEG = Self.encodeJPEG(encodeBaseCG, quality: jpegQuality)
                     } else if let hitJPEG = cachedJPEG {
                         finalJPEG = hitJPEG
                     } else {
@@ -1080,7 +1091,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                     }
 
                     if let finalJPEG {
-                        if !wasCacheHit || (!hasOverlays && matReusable?.jpegData == nil) {
+                        if !wasCacheHit || (!hasOverlays && !needsDownscale && matReusable?.jpegData == nil) {
                             let mat = MaterializedFrame(
                                 cgImage: baseCG,
                                 jpegData: cachedJPEG,
@@ -1107,8 +1118,8 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                            raw.logicalBounds.contains(cursor),
                            raw.logicalBounds.width > 0,
                            raw.logicalBounds.height > 0 {
-                            let ix = (cursor.x - raw.logicalBounds.origin.x) * (baseEncodedSize.width / raw.logicalBounds.width)
-                            let iy = (cursor.y - raw.logicalBounds.origin.y) * (baseEncodedSize.height / raw.logicalBounds.height)
+                            let ix = (cursor.x - raw.logicalBounds.origin.x) * (targetEncodedSize.width / raw.logicalBounds.width)
+                            let iy = (cursor.y - raw.logicalBounds.origin.y) * (targetEncodedSize.height / raw.logicalBounds.height)
                             cursorInImage = CGPoint(x: ix, y: iy)
                         }
 
@@ -1118,7 +1129,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                         return CapturedFrame(
                             jpegData: finalJPEG,
                             logicalBounds: raw.logicalBounds,
-                            encodedSize: baseEncodedSize,
+                            encodedSize: targetEncodedSize,
                             dHash: baseDHash,
                             captureMs: ms,
                             isWindowCrop: false,
@@ -1246,10 +1257,12 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         let encodedSize = CGSize(width: cgImage.width, height: cgImage.height)
 
         var baseRedactedCount = 0
+        var coldObservations: [VNRecognizedTextObservation]? = nil
         if privacyShieldEnabled {
             let redacted = PrivacyRedactor.redactImageWithObservations(cgImage)
             cgImage = redacted.image
             baseRedactedCount = redacted.redactedCount
+            coldObservations = redacted.observations
         }
         let baseRedactedImage = cgImage
         let hash = Self.computeDHash(baseRedactedImage)
@@ -1298,7 +1311,8 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 logicalBounds: logicalBounds,
                 encodedSize: encodedSize,
                 dHash: hash,
-                redactedCount: baseRedactedCount
+                redactedCount: baseRedactedCount,
+                ocrObservations: coldObservations
             )
         }
 
@@ -1361,21 +1375,24 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             if let m = latestMaterialized,
                m.dHash == frame.dHash,
                m.logicalBounds == frame.logicalBounds,
-               m.encodedSize == frame.encodedSize {
+               m.encodedSize.width >= frame.encodedSize.width {
                 return (m.cgImage, m.redactedCount)
             }
             if let c = lastCapturedCache,
                c.dHash == frame.dHash,
                c.logicalBounds == frame.logicalBounds,
-               c.encodedSize == frame.encodedSize {
+               c.encodedSize.width >= frame.encodedSize.width {
                 return (c.cgImage, c.redactedCount)
             }
             return nil
         }
         guard let cached else { return nil }
+        let matchedBase = (CGFloat(cached.cgImage.width) > frame.encodedSize.width + 0.5)
+            ? Self.downscaleImage(cached.cgImage, maxWidth: Int(frame.encodedSize.width.rounded()))
+            : cached.cgImage
 
         let overlaid = Self.renderOverlays(
-            on: cached.cgImage,
+            on: matchedBase,
             blockedRects: extraBoxes,
             retryCrosshairTopLeft: retryMarker,
             somBadgesTopLeft: mappedBadges
@@ -1499,6 +1516,154 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             }
             prevHash = currHash
         }
+    }
+
+    /// Brief post-scroll settle wait so macOS smooth-scroll momentum finishes before grabbing a screenshot
+    /// (does NOT require seeing a new change first, so already-still screens return quickly).
+    public func waitForScrollSettle(
+        windowFrame: CGRect? = nil,
+        cursorGlobalPoint: CGPoint? = nil,
+        maxWaitMs: UInt64 = 380
+    ) async {
+        let targetPoint: CGPoint? = {
+            if let wf = windowFrame, wf.width > 0, wf.height > 0 {
+                return CGPoint(x: wf.midX, y: wf.midY)
+            }
+            return cursorGlobalPoint
+        }()
+        let initial: (hasRing: Bool, bounds: CGRect) = lock.withLock {
+            (liveStream != nil, liveDisplayBounds)
+        }
+        let ringMatches = initial.hasRing
+            && !initial.bounds.isEmpty
+            && (targetPoint == nil || initial.bounds.contains(targetPoint!))
+
+        guard ringMatches else {
+            try? await Task.sleep(nanoseconds: min(140, maxWaitMs) * 1_000_000)
+            return
+        }
+
+        beginSettleHighFPS()
+        defer { endSettleHighFPS() }
+
+        let initialDelay: UInt64 = min(100, maxWaitMs)
+        try? await Task.sleep(nanoseconds: initialDelay * 1_000_000)
+        guard !Task.isCancelled else { return }
+
+        var elapsed = initialDelay
+        var snap: (hash: UInt64, seq: UInt64) = lock.withLock { (latestRawHash, rawFrameSeq) }
+        var lastSeq = snap.seq
+        var stableHash = snap.hash
+        var idleMs: UInt64 = 0
+        let pollMs: UInt64 = 50
+
+        while elapsed < maxWaitMs && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: pollMs * 1_000_000)
+            elapsed += pollMs
+            snap = lock.withLock { (latestRawHash, rawFrameSeq) }
+            if snap.seq == lastSeq {
+                // ScreenCaptureKit stops delivering frames once the display stops scrolling
+                idleMs += pollMs
+                if idleMs >= 140 {
+                    return
+                }
+                continue
+            }
+            idleMs = 0
+            lastSeq = snap.seq
+            if stableHash != 0 && (snap.hash ^ stableHash).nonzeroBitCount <= 2 {
+                return
+            }
+            stableHash = snap.hash
+        }
+    }
+
+    /// Returns global top-left logical OCR text-line boxes for `frame` by reusing cached Vision observations
+    /// (~0.2 ms when Privacy Shield already ran OCR on that exact frame, or one fast ANE pass otherwise).
+    /// Returns `[]` if the cached image no longer matches `frame` (never snaps against a mismatched live frame).
+    public func textLineRects(for frame: CapturedFrame, privacyShieldEnabled: Bool = true) -> [OCRHit] {
+        guard frame.logicalBounds.width > 0, frame.logicalBounds.height > 0 else { return [] }
+        let matched: (cgImage: CGImage, observations: [VNRecognizedTextObservation]?)? = lock.withLock {
+            if let m = latestMaterialized,
+               m.dHash == frame.dHash,
+               m.logicalBounds == frame.logicalBounds {
+                return (m.cgImage, m.ocrObservations)
+            }
+            if let c = lastCapturedCache,
+               c.dHash == frame.dHash,
+               c.logicalBounds == frame.logicalBounds {
+                return (c.cgImage, c.ocrObservations)
+            }
+            return nil
+        }
+        guard let matched else { return [] }
+
+        let observations: [VNRecognizedTextObservation]
+        if let cachedObs = matched.observations {
+            observations = cachedObs
+        } else {
+            var fresh: [VNRecognizedTextObservation] = []
+            let req = VNRecognizeTextRequest { request, _ in
+                if let results = request.results as? [VNRecognizedTextObservation] {
+                    fresh = results
+                }
+            }
+            req.recognitionLevel = .fast
+            req.usesLanguageCorrection = false
+            let handler = VNImageRequestHandler(cgImage: matched.cgImage, options: [:])
+            try? handler.perform([req])
+            observations = fresh
+        }
+        guard !observations.isEmpty else { return [] }
+
+        var hits: [OCRHit] = []
+        hits.reserveCapacity(observations.count)
+        let bounds = frame.logicalBounds
+        for obs in observations {
+            guard let top = obs.topCandidates(1).first else { continue }
+            let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            if privacyShieldEnabled && PrivacyRedactor.containsSecret(text) { continue }
+            let bb = obs.boundingBox
+            let x = bounds.origin.x + bb.origin.x * bounds.width
+            let y = bounds.origin.y + (1.0 - bb.origin.y - bb.height) * bounds.height
+            let w = bb.width * bounds.width
+            let h = bb.height * bounds.height
+            guard w >= 6, h >= 6 else { continue }
+            let rect = CGRect(x: x, y: y, width: w, height: h)
+            hits.append(OCRHit(text: text, center: CGPoint(x: rect.midX, y: rect.midY), frame: rect, confidence: top.confidence))
+        }
+        return hits
+    }
+
+    private static func downscaleImage(_ image: CGImage, maxWidth: Int) -> CGImage {
+        guard maxWidth >= 320, image.width > maxWidth else { return image }
+        let scale = CGFloat(maxWidth) / CGFloat(image.width)
+        let newW = max(320, Int((CGFloat(image.width) * scale).rounded()))
+        let newH = max(200, Int((CGFloat(image.height) * scale).rounded()))
+        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let fallbackCS = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: nil,
+            width: newW,
+            height: newH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) ?? CGContext(
+            data: nil,
+            width: newW,
+            height: newH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: fallbackCS,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )
+        guard let ctx else { return image }
+        ctx.interpolationQuality = .medium
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: newW, height: newH))
+        return ctx.makeImage() ?? image
     }
 
     public func currentRingHash() -> UInt64 {

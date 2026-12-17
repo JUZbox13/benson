@@ -57,6 +57,14 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         _ payload: LLMRequestPayload,
         onActionReady: @escaping @Sendable (ActionStep) -> Void
     ) async throws -> LLMResponseResult {
+        try await executePlanStreaming(payload, onActionReady: onActionReady, onSayDelta: { _ in })
+    }
+
+    public func executePlanStreaming(
+        _ payload: LLMRequestPayload,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMResponseResult {
         guard !payload.apiKey.isEmpty else { throw LLMClientError.missingAPIKey }
 
         let clock = ContinuousClock()
@@ -69,7 +77,8 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                 effortOverride: effort,
                 start: start,
                 clock: clock,
-                onActionReady: onActionReady
+                onActionReady: onActionReady,
+                onSayDelta: onSayDelta
             )
         } catch LLMClientError.httpError(400, _) where effort == "max" {
             return try await streamMessagesRequest(
@@ -77,7 +86,8 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                 effortOverride: "high",
                 start: start,
                 clock: clock,
-                onActionReady: onActionReady
+                onActionReady: onActionReady,
+                onSayDelta: onSayDelta
             )
         }
     }
@@ -87,7 +97,8 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         effortOverride: String,
         start: ContinuousClock.Instant,
         clock: ContinuousClock,
-        onActionReady: @escaping @Sendable (ActionStep) -> Void
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponseResult {
         var body = buildRequestBody(payload, effortOverride: effortOverride)
         body["stream"] = true
@@ -110,6 +121,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
 
         var sseDecoder = SSELineDecoder()
         var scanner = StreamingActionScanner()
+        var sayScanner = StreamingSayScanner()
         var toolJSONBuffer = ""
         var activeToolBlockIndex: Int? = nil
         var textBuffer = ""
@@ -153,6 +165,10 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                             toolJSONBuffer += partial
                             for step in scanner.feed(partial) {
                                 onActionReady(step)
+                            }
+                            let sayDelta = sayScanner.feed(partial)
+                            if !sayDelta.isEmpty {
+                                onSayDelta(sayDelta)
                             }
                         }
                     } else if deltaType == "text_delta", let txt = delta["text"] as? String {

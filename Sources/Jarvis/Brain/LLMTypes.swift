@@ -409,6 +409,11 @@ public protocol JarvisLLMClient: Sendable {
         _ payload: LLMRequestPayload,
         onActionReady: @escaping @Sendable (ActionStep) -> Void
     ) async throws -> LLMResponseResult
+    func executePlanStreaming(
+        _ payload: LLMRequestPayload,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMResponseResult
 }
 
 public extension JarvisLLMClient {
@@ -417,6 +422,14 @@ public extension JarvisLLMClient {
         onActionReady: @escaping @Sendable (ActionStep) -> Void
     ) async throws -> LLMResponseResult {
         try await executePlan(payload)
+    }
+
+    func executePlanStreaming(
+        _ payload: LLMRequestPayload,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMResponseResult {
+        try await executePlanStreaming(payload, onActionReady: onActionReady)
     }
 }
 
@@ -555,6 +568,197 @@ public struct StreamingActionScanner: Sendable {
             }
         }
         return ready
+    }
+}
+
+/// Incremental Unicode-scalar JSON scanner that extracts decoded text deltas strictly from the
+/// top-level `"say"` string field of a streamed `execute_batch` tool-call payload (ignoring nested
+/// keys inside `"actions"`/`"annotate"` and string values equal to `"say"`).
+public struct StreamingSayScanner: Sendable {
+    private enum Phase: Sendable {
+        case scanningRoot
+        case readingKey
+        case awaitingSayColon
+        case awaitingSayString
+        case capturingSayString
+        case finished
+    }
+
+    private var phase: Phase = .scanningRoot
+    private var rootBraceDepth = 0
+    private var rootBracketDepth = 0
+    private var expectingKey = false
+    private var inString = false
+    private var escaped = false
+    private var currentKey = ""
+    private var unicodeDigitsRemaining = 0
+    private var unicodeAccumulator: UInt32 = 0
+    private var pendingHighSurrogate: UInt16? = nil
+
+    public init() {}
+
+    public mutating func feed(_ chunk: String) -> String {
+        guard phase != .finished, !chunk.isEmpty else { return "" }
+        var out = ""
+        out.unicodeScalars.reserveCapacity(chunk.unicodeScalars.count)
+
+        for sc in chunk.unicodeScalars {
+            switch phase {
+            case .finished:
+                return out
+
+            case .scanningRoot:
+                if inString {
+                    if escaped {
+                        escaped = false
+                    } else if sc == "\\" {
+                        escaped = true
+                    } else if sc == "\"" {
+                        inString = false
+                    }
+                    continue
+                }
+                if sc == "{" {
+                    rootBraceDepth += 1
+                    if rootBraceDepth == 1 {
+                        expectingKey = true
+                    }
+                } else if sc == "}" {
+                    rootBraceDepth = max(0, rootBraceDepth - 1)
+                } else if sc == "[" {
+                    rootBracketDepth += 1
+                } else if sc == "]" {
+                    rootBracketDepth = max(0, rootBracketDepth - 1)
+                } else if sc == ":" && rootBraceDepth == 1 && rootBracketDepth == 0 {
+                    expectingKey = false
+                } else if sc == "," && rootBraceDepth == 1 && rootBracketDepth == 0 {
+                    expectingKey = true
+                } else if sc == "\"" {
+                    if rootBraceDepth == 1 && rootBracketDepth == 0 && expectingKey {
+                        currentKey = ""
+                        escaped = false
+                        phase = .readingKey
+                    } else {
+                        inString = true
+                        escaped = false
+                    }
+                }
+
+            case .readingKey:
+                if escaped {
+                    currentKey.unicodeScalars.append(sc)
+                    escaped = false
+                } else if sc == "\\" {
+                    escaped = true
+                } else if sc == "\"" {
+                    phase = (currentKey == "say") ? .awaitingSayColon : .scanningRoot
+                } else {
+                    currentKey.unicodeScalars.append(sc)
+                }
+
+            case .awaitingSayColon:
+                if Self.isJSONWhitespace(sc) { continue }
+                if sc == ":" {
+                    expectingKey = false
+                    phase = .awaitingSayString
+                } else {
+                    if sc == "," { expectingKey = true }
+                    if sc == "}" { rootBraceDepth = max(0, rootBraceDepth - 1) }
+                    phase = .scanningRoot
+                }
+
+            case .awaitingSayString:
+                if Self.isJSONWhitespace(sc) { continue }
+                if sc == "\"" {
+                    escaped = false
+                    unicodeDigitsRemaining = 0
+                    unicodeAccumulator = 0
+                    pendingHighSurrogate = nil
+                    phase = .capturingSayString
+                } else {
+                    // e.g. `"say": null`
+                    phase = .finished
+                    return out
+                }
+
+            case .capturingSayString:
+                if unicodeDigitsRemaining > 0 {
+                    if let digit = Self.hexValue(sc) {
+                        unicodeAccumulator = (unicodeAccumulator << 4) | digit
+                        unicodeDigitsRemaining -= 1
+                        if unicodeDigitsRemaining == 0 {
+                            let codeUnit = UInt16(truncatingIfNeeded: unicodeAccumulator)
+                            if let hi = pendingHighSurrogate {
+                                pendingHighSurrogate = nil
+                                if (0xDC00...0xDFFF).contains(codeUnit) {
+                                    let combined = 0x10000 + ((UInt32(hi) - 0xD800) << 10) + (UInt32(codeUnit) - 0xDC00)
+                                    if let scalar = UnicodeScalar(combined) {
+                                        out.unicodeScalars.append(scalar)
+                                    }
+                                } else if (0xD800...0xDBFF).contains(codeUnit) {
+                                    pendingHighSurrogate = codeUnit
+                                } else if let scalar = UnicodeScalar(UInt32(codeUnit)) {
+                                    out.unicodeScalars.append(scalar)
+                                }
+                            } else if (0xD800...0xDBFF).contains(codeUnit) {
+                                pendingHighSurrogate = codeUnit
+                            } else if !(0xDC00...0xDFFF).contains(codeUnit),
+                                      let scalar = UnicodeScalar(UInt32(codeUnit)) {
+                                out.unicodeScalars.append(scalar)
+                            }
+                        }
+                    } else {
+                        unicodeDigitsRemaining = 0
+                        unicodeAccumulator = 0
+                        pendingHighSurrogate = nil
+                    }
+                    continue
+                }
+
+                if escaped {
+                    escaped = false
+                    if sc == "u" {
+                        unicodeDigitsRemaining = 4
+                        unicodeAccumulator = 0
+                        continue
+                    }
+                    pendingHighSurrogate = nil
+                    switch sc {
+                    case "\"": out.append("\"")
+                    case "\\": out.append("\\")
+                    case "/": out.append("/")
+                    case "n": out.append("\n")
+                    case "r": out.append("\r")
+                    case "t": out.append("\t")
+                    case "b": out.append("\u{08}")
+                    case "f": out.append("\u{0C}")
+                    default: out.unicodeScalars.append(sc)
+                    }
+                } else if sc == "\\" {
+                    escaped = true
+                } else if sc == "\"" {
+                    pendingHighSurrogate = nil
+                    phase = .finished
+                    return out
+                } else {
+                    pendingHighSurrogate = nil
+                    out.unicodeScalars.append(sc)
+                }
+            }
+        }
+        return out
+    }
+
+    private static func isJSONWhitespace(_ sc: UnicodeScalar) -> Bool {
+        sc == " " || sc == "\t" || sc == "\n" || sc == "\r"
+    }
+
+    private static func hexValue(_ sc: UnicodeScalar) -> UInt32? {
+        let v = sc.value
+        if v >= 0x30 && v <= 0x39 { return v - 0x30 }       // 0-9
+        if v >= 0x41 && v <= 0x46 { return v - 0x41 + 10 }  // A-F
+        if v >= 0x61 && v <= 0x66 { return v - 0x61 + 10 }  // a-f
+        return nil
     }
 }
 

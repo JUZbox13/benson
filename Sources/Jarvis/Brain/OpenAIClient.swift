@@ -55,6 +55,14 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         _ payload: LLMRequestPayload,
         onActionReady: @escaping @Sendable (ActionStep) -> Void
     ) async throws -> LLMResponseResult {
+        try await executePlanStreaming(payload, onActionReady: onActionReady, onSayDelta: { _ in })
+    }
+
+    public func executePlanStreaming(
+        _ payload: LLMRequestPayload,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMResponseResult {
         guard !payload.apiKey.isEmpty else { throw LLMClientError.missingAPIKey }
 
         let clock = ContinuousClock()
@@ -67,7 +75,8 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 effortOverride: effort,
                 start: start,
                 clock: clock,
-                onActionReady: onActionReady
+                onActionReady: onActionReady,
+                onSayDelta: onSayDelta
             )
         } catch LLMClientError.httpError(400, _) where effort == "xhigh" || effort == "none" {
             let fallback = effort == "xhigh" ? "high" : "low"
@@ -76,7 +85,8 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 effortOverride: fallback,
                 start: start,
                 clock: clock,
-                onActionReady: onActionReady
+                onActionReady: onActionReady,
+                onSayDelta: onSayDelta
             )
         }
     }
@@ -86,7 +96,8 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         effortOverride: String,
         start: ContinuousClock.Instant,
         clock: ContinuousClock,
-        onActionReady: @escaping @Sendable (ActionStep) -> Void
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponseResult {
         var body = buildRequestBody(payload, effortOverride: effortOverride)
         body["stream"] = true
@@ -108,6 +119,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
 
         var sseDecoder = SSELineDecoder()
         var scanner = StreamingActionScanner()
+        var sayScanner = StreamingSayScanner()
         var argBuffer = ""
         var activeItemID: String? = nil
         var textBuffer = ""
@@ -129,6 +141,10 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
                     argBuffer += delta
                     for step in scanner.feed(delta) {
                         onActionReady(step)
+                    }
+                    let sayDelta = sayScanner.feed(delta)
+                    if !sayDelta.isEmpty {
+                        onSayDelta(sayDelta)
                     }
                 }
             case "response.function_call_arguments.done":

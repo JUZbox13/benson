@@ -405,6 +405,8 @@ public final class AppState: ObservableObject {
     @Published public var replyAnchorPoint: CGPoint? = nil
     /// True when the screen region behind the reply card is dark (inverts to crisp white card with black text).
     @Published public var replyUseLightSurface: Bool = false
+    /// True while `replyText` is actively receiving live SSE deltas (prevents resetting the typewriter reveal).
+    @Published public var isReplyStreaming: Bool = false
     @Published public var drawings: [HUDDrawing] = []
 
     /// Backwards-compatible accessors routed to isolated `CursorOverlayState` (60 Hz glides never invalidate `AppState`!).
@@ -823,6 +825,27 @@ public final class AppState: ObservableObject {
         )
     }
 
+    /// Incrementally update the reply card while SSE tokens stream in (no TTS, no auto-hide until finalized).
+    public func updateStreamingReply(_ text: String, anchor: CGPoint? = nil) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if replyText == nil || !isReplyStreaming {
+            if let rect = Self.replySamplingRect(for: anchor),
+               let luma = ScreenVisionEngine.shared.regionLuminance(in: rect) {
+                self.replyUseLightSurface = Self.shouldUseLightReplyCard(backgroundLuminance: luma)
+            } else {
+                self.replyUseLightSurface = (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+            }
+        }
+        replyHideTask?.cancel()
+        replyHideTask = nil
+        self.replyAnchorPoint = anchor
+        self.isReplyStreaming = true
+        if self.replyText != trimmed {
+            self.replyText = trimmed
+        }
+    }
+
     public func showReply(
         _ text: String,
         autoHideAfter seconds: Double? = 6.0,
@@ -838,6 +861,7 @@ public final class AppState: ObservableObject {
             self.replyUseLightSurface = (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
         }
         self.replyAnchorPoint = anchor
+        self.isReplyStreaming = false
         self.replyText = trimmed
         if speak && voiceReplyChoice != .off {
             DarianTTSPlayer.shared.speak(trimmed, voice: voiceReplyChoice)
@@ -862,6 +886,7 @@ public final class AppState: ObservableObject {
 
     public func dismissReply() {
         replyHideTask?.cancel()
+        isReplyStreaming = false
         replyText = nil
         replyAnchorPoint = nil
         DarianTTSPlayer.shared.stop()

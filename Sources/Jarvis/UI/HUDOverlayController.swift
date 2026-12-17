@@ -498,17 +498,25 @@ public struct HUDCanvasView: View {
             if appState.pendingConfirmation == nil, let reply = appState.replyText, !reply.isEmpty {
                 if let anchor = appState.replyAnchorPoint, cgScreenFrame.contains(anchor) {
                     let pos = contextualReplyPosition(for: anchor)
-                    TypewriterReplyCardView(fullText: reply, useLightSurface: appState.replyUseLightSurface)
-                        .position(x: pos.x, y: pos.y)
-                        .transition(.scale(scale: 0.94).combined(with: .opacity))
+                    TypewriterReplyCardView(
+                        fullText: reply,
+                        useLightSurface: appState.replyUseLightSurface,
+                        isStreaming: appState.isReplyStreaming
+                    )
+                    .position(x: pos.x, y: pos.y)
+                    .transition(.scale(scale: 0.94).combined(with: .opacity))
                 } else if Self.shouldShowBottomCenterFallback(
                     anchor: appState.replyAnchorPoint,
                     allScreenFrames: allCGScreenFrames,
                     isPrimaryScreen: showReplyPill
                 ) {
                     VStack {
-                        TypewriterReplyCardView(fullText: reply, useLightSurface: appState.replyUseLightSurface)
-                            .padding(.top, topReplyOffset)
+                        TypewriterReplyCardView(
+                            fullText: reply,
+                            useLightSurface: appState.replyUseLightSurface,
+                            isStreaming: appState.isReplyStreaming
+                        )
+                        .padding(.top, topReplyOffset)
                         Spacer()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -518,7 +526,7 @@ public struct HUDCanvasView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .ignoresSafeArea()
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.replyText)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.replyText != nil)
     }
 
     private func drawingRectLocal(for item: HUDDrawing) -> CGRect {
@@ -603,11 +611,13 @@ public struct HUDCanvasView: View {
 private struct TypewriterReplyCardView: View {
     let fullText: String
     let useLightSurface: Bool
+    var isStreaming: Bool = false
 
     @State private var revealedCount: Int = 0
+    @State private var lastFullText: String = ""
 
     private var visibleText: String {
-        guard revealedCount < fullText.count else { return fullText }
+        guard !isStreaming, revealedCount < fullText.count else { return fullText }
         return String(fullText.prefix(max(1, revealedCount)))
     }
 
@@ -696,8 +706,21 @@ private struct TypewriterReplyCardView: View {
             let total = fullText.count
             guard total > 0 else {
                 revealedCount = 0
+                lastFullText = ""
                 return
             }
+            if isStreaming {
+                revealedCount = total
+                lastFullText = fullText
+                return
+            }
+            // When finalizing a previously streamed reply, keep all text revealed instead of restarting from 2 chars
+            if !lastFullText.isEmpty && (fullText.hasPrefix(lastFullText) || lastFullText.hasPrefix(fullText)) {
+                revealedCount = total
+                lastFullText = fullText
+                return
+            }
+            lastFullText = fullText
             // Start cleanly with first 2 chars so card opens with substance, then stream at ~200 chars/sec (2 chars / 10ms)
             revealedCount = min(total, 2)
             while revealedCount < total {

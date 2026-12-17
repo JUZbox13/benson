@@ -612,8 +612,8 @@ public struct SettingsView: View {
     private var advancedDisclosure: some View {
         DisclosureGroup("Advanced & Activity Log", isExpanded: $showAdvanced) {
             VStack(alignment: .leading, spacing: 10) {
-                // Optional Local / Custom Open-Source Model Endpoint (Ollama / LM Studio / MLX / OpenRouter)
-                Toggle("Use Local / Custom Endpoint (Ollama, MLX, OpenRouter)", isOn: Binding(
+                // Optional Local / Custom Model Endpoint (Vercel AI Gateway / Ollama / LM Studio / MLX / OpenRouter)
+                Toggle("Use Local / Custom Endpoint (Vercel, Ollama, OpenRouter)", isOn: Binding(
                     get: { appState.providerChoice == .custom },
                     set: { appState.providerChoice = $0 ? .custom : .anthropic }
                 ))
@@ -637,6 +637,15 @@ public struct SettingsView: View {
                             }
                             .controlSize(.mini)
                             .disabled(isDetectingOllama)
+                        }
+                        HStack(spacing: 5) {
+                            presetChip(
+                                "Vercel DeepSeek 1k/s",
+                                url: "https://ai-gateway.vercel.sh/v1",
+                                model: "deepseek/deepseek-v4.1-flash-1017-ultrafast"
+                            )
+                            .help("Vercel AI Gateway · deepseek-v4.1-flash-1017-ultrafast (~1,000 tok/s, requires Vercel AI Gateway API key)")
+                            Spacer()
                         }
                         if !ollamaDetectedModels.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -674,7 +683,7 @@ public struct SettingsView: View {
                         }
                         keyRow(
                             label: "API Key",
-                            placeholder: "Optional for localhost Ollama / MLX",
+                            placeholder: "Required for cloud; optional for localhost",
                             field: .customKey,
                             isSaved: appState.hasCustomKey,
                             input: $customKeyInput,

@@ -126,6 +126,14 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         _ payload: LLMRequestPayload,
         onActionReady: @escaping @Sendable (ActionStep) -> Void
     ) async throws -> LLMResponseResult {
+        try await executePlanStreaming(payload, onActionReady: onActionReady, onSayDelta: { _ in })
+    }
+
+    public func executePlanStreaming(
+        _ payload: LLMRequestPayload,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMResponseResult {
         guard let endpointURL = Self.resolvedEndpointURL(from: payload.customBaseURL) else {
             throw LLMClientError.invalidEndpoint(payload.customBaseURL ?? "(empty)")
         }
@@ -182,6 +190,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
 
         var sseDecoder = SSELineDecoder()
         var scanner = StreamingActionScanner()
+        var sayScanner = StreamingSayScanner()
         var argBuffer = ""
         var textBuffer = ""
         var usage: LLMTokenUsage?
@@ -211,6 +220,10 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                             argBuffer += argChunk
                             for step in scanner.feed(argChunk) {
                                 onActionReady(step)
+                            }
+                            let sayDelta = sayScanner.feed(argChunk)
+                            if !sayDelta.isEmpty {
+                                onSayDelta(sayDelta)
                             }
                         }
                     }

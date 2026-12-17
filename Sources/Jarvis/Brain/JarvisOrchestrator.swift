@@ -20,10 +20,58 @@ private struct PrewarmedPerception: Sendable {
     let preferWindowCrop: Bool
     let privacyEnabled: Bool
     let retinaCropCenter: CGPoint?
+    let maxWidth: Int
     let ringHash: UInt64
     let desktop: DesktopContextSnapshot
     let cdpInfo: String?
     let frame: CapturedFrame?
+}
+
+/// Thread-safe accumulator & anti-flicker throttle for live streamed `say` deltas from SSE tool calls.
+private final class LiveSayStreamGate: @unchecked Sendable {
+    private struct State {
+        var buffer: String = ""
+        var blocked: Bool = false
+        var published: Bool = false
+        var lastEmitAt: CFAbsoluteTime = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    init(initiallyAllowed: Bool) {
+        lock.withLock { $0.blocked = !initiallyAllowed }
+    }
+
+    func block() {
+        lock.withLock { $0.blocked = true }
+    }
+
+    var isBlocked: Bool {
+        lock.withLock { $0.blocked }
+    }
+
+    var didPublish: Bool {
+        lock.withLock { $0.published }
+    }
+
+    func append(_ delta: String) -> String? {
+        guard !delta.isEmpty else { return nil }
+        let now = CFAbsoluteTimeGetCurrent()
+        return lock.withLock { s in
+            guard !s.blocked else { return nil }
+            s.buffer += delta
+            if !s.published {
+                guard JarvisOrchestrator.shouldPublishStreamingSay(s.buffer) else { return nil }
+                s.published = true
+                s.lastEmitAt = now
+                return s.buffer
+            }
+            // Throttle UI refreshes to ~28 Hz while streaming long replies
+            guard (now - s.lastEmitAt) >= 0.035 else { return nil }
+            s.lastEmitAt = now
+            return s.buffer
+        }
+    }
 }
 
 /// Thread-safe SSE action bridge for speculative Turn-1 drafts: buffers streamed actions while speculative
@@ -198,6 +246,8 @@ public final class JarvisOrchestrator {
 
     /// Serial chain for instant 0ms live voice scrolling ("scroll down ... more ... more ... up").
     private var liveScrollChain: Task<Void, Never>?
+    private var liveScrollToken: UUID?
+    private var lastLiveScrollEndedAt: CFAbsoluteTime = 0
 
     private static let liveDictationBlockedApps: Set<String> = [
         "terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "hyper", "wezterm",
@@ -410,7 +460,9 @@ public final class JarvisOrchestrator {
         }()
 
         let prev = liveScrollChain
-        liveScrollChain = Task { @MainActor in
+        let scrollToken = UUID()
+        liveScrollToken = scrollToken
+        liveScrollChain = Task { @MainActor [weak self] in
             await prev?.value
             guard !Task.isCancelled else { return }
             if !state.drawings.isEmpty {
@@ -420,6 +472,11 @@ public final class JarvisOrchestrator {
                 InputInjector.shared.scrollSmooth(totalPixelsY: pixels, steps: ticks)
             }.value
             ScreenVisionEngine.shared.invalidateBufferedFrame()
+            if let self, self.liveScrollToken == scrollToken {
+                self.liveScrollChain = nil
+                self.liveScrollToken = nil
+                self.lastLiveScrollEndedAt = CFAbsoluteTimeGetCurrent()
+            }
         }
     }
 
@@ -437,6 +494,7 @@ public final class JarvisOrchestrator {
 
     public func startSpeculativeDraft(_ draftCommand: String, fromOpenSession: Bool) {
         guard activeTask == nil else { return }
+        guard liveScrollChain == nil, (CFAbsoluteTimeGetCurrent() - lastLiveScrollEndedAt) >= 0.75 else { return }
         let trimmed = draftCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !Self.looksLikeFastPathCandidate(trimmed),
@@ -477,6 +535,13 @@ public final class JarvisOrchestrator {
         let shellAllowed = state.enableShellAndAppleScript
         let bgMode = state.backgroundModeEnabled
         let retinaCenter: CGPoint? = (!preferWindowCrop && Self.looksLikeCursorThisCommand(trimmed)) ? cursorPt : nil
+        let shotMaxWidth = Self.recommendedScreenshotMaxWidth(
+            command: trimmed,
+            frontmostAppName: frontName,
+            isRetryOrRecovery: false,
+            hasRetinaCrop: retinaCenter != nil,
+            isWindowCrop: preferWindowCrop
+        )
 
         let wakeWord = state.wakeWord
         let jevKey = fromOpenSession ? KeychainStore.load(.jev) : nil
@@ -509,7 +574,8 @@ public final class JarvisOrchestrator {
                     retinaCropCenter: retinaCenter,
                     privacyShieldEnabled: privacyEnabled,
                     excludedAppNames: excludedApps,
-                    secureFieldGlobalRects: []
+                    secureFieldGlobalRects: [],
+                    maxWidth: shotMaxWidth
                 )
             }()
 
@@ -542,7 +608,8 @@ public final class JarvisOrchestrator {
                     somBadges: somBadges,
                     privacyShieldEnabled: privacyEnabled,
                     excludedAppNames: excludedApps,
-                    secureFieldGlobalRects: desktop.secureFieldRects
+                    secureFieldGlobalRects: desktop.secureFieldRects,
+                    maxWidth: shotMaxWidth
                 )
             } else if let existingFrame = frame, ((privacyEnabled && !desktop.secureFieldRects.isEmpty) || !somBadges.isEmpty) {
                 // B10 + C2: Fast ~5 ms in-memory mask & Set-of-Mark badge overlay instead of a ~150 ms double capture
@@ -566,7 +633,8 @@ public final class JarvisOrchestrator {
                         somBadges: somBadges,
                         privacyShieldEnabled: privacyEnabled,
                         excludedAppNames: excludedApps,
-                        secureFieldGlobalRects: desktop.secureFieldRects
+                        secureFieldGlobalRects: desktop.secureFieldRects,
+                        maxWidth: shotMaxWidth
                     )
                 }
             }
@@ -669,6 +737,7 @@ public final class JarvisOrchestrator {
     public func warmTurn1Perception(partialCommand: String = "") {
         guard activeTask == nil else { return }
         let now = CFAbsoluteTimeGetCurrent()
+        guard liveScrollChain == nil, (now - lastLiveScrollEndedAt) >= 0.75 else { return }
         if (now - lastWarmPerceptionStart) < 0.45 { return }
         lastWarmPerceptionStart = now
 
@@ -690,6 +759,15 @@ public final class JarvisOrchestrator {
             ? cursorPt
             : nil
         let axCap = wantsVision ? 28 : 90
+        let shotMaxWidth = trimmedPartial.isEmpty
+            ? 1280
+            : Self.recommendedScreenshotMaxWidth(
+                command: trimmedPartial,
+                frontmostAppName: frontName,
+                isRetryOrRecovery: false,
+                hasRetinaCrop: retinaCenter != nil,
+                isWindowCrop: preferWindowCrop
+            )
         let ringHash = ScreenVisionEngine.shared.currentRingHash()
 
         warmPerceptionTask?.cancel()
@@ -709,7 +787,8 @@ public final class JarvisOrchestrator {
                     retinaCropCenter: retinaCenter,
                     privacyShieldEnabled: privacyEnabled,
                     excludedAppNames: excludedApps,
-                    secureFieldGlobalRects: []
+                    secureFieldGlobalRects: [],
+                    maxWidth: shotMaxWidth
                 )
             }()
 
@@ -729,7 +808,8 @@ public final class JarvisOrchestrator {
                     retinaCropCenter: retinaCenter,
                     privacyShieldEnabled: privacyEnabled,
                     excludedAppNames: excludedApps,
-                    secureFieldGlobalRects: desktop.secureFieldRects
+                    secureFieldGlobalRects: desktop.secureFieldRects,
+                    maxWidth: shotMaxWidth
                 )
             } else if let existingFrame = frame, privacyEnabled, !desktop.secureFieldRects.isEmpty {
                 if let masked = await Self.applyMasksOffMain(
@@ -750,7 +830,8 @@ public final class JarvisOrchestrator {
                         retinaCropCenter: retinaCenter,
                         privacyShieldEnabled: privacyEnabled,
                         excludedAppNames: excludedApps,
-                        secureFieldGlobalRects: desktop.secureFieldRects
+                        secureFieldGlobalRects: desktop.secureFieldRects,
+                        maxWidth: shotMaxWidth
                     )
                 }
             }
@@ -761,6 +842,7 @@ public final class JarvisOrchestrator {
                 preferWindowCrop: preferWindowCrop,
                 privacyEnabled: privacyEnabled,
                 retinaCropCenter: retinaCenter,
+                maxWidth: shotMaxWidth,
                 ringHash: ringHash,
                 desktop: desktop,
                 cdpInfo: cdpInfo,
@@ -838,13 +920,19 @@ public final class JarvisOrchestrator {
         AppState.shared.hideUndoChip()
 
         // Stop any in-flight live scroll before consuming warm/speculative perception so Turn 1 never sees a mid-scroll frame!
+        let nowMono = CFAbsoluteTimeGetCurrent()
         let cancelledLiveScroll = (liveScrollChain != nil)
         if cancelledLiveScroll {
             liveScrollChain?.cancel()
             liveScrollChain = nil
+            liveScrollToken = nil
+            lastLiveScrollEndedAt = nowMono
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
+        }
+        let recentlyScrolled = cancelledLiveScroll || (nowMono - lastLiveScrollEndedAt) < 0.75
+        if recentlyScrolled {
             cancelSpeculativeDraft()
             cancelWarmPerception()
-            ScreenVisionEngine.shared.invalidateBufferedFrame()
         }
 
         // Keep matching speculative draft alive if the user finalized the exact same words!
@@ -900,7 +988,8 @@ public final class JarvisOrchestrator {
                 fromOpenSession: fromOpenSession,
                 commandWAV: commandWAV,
                 matchingDraft: matchingDraft,
-                warmPerceptionTask: pendingWarmPerception
+                warmPerceptionTask: pendingWarmPerception,
+                shouldSettleScroll: recentlyScrolled
             )
         }
     }
@@ -1040,6 +1129,7 @@ public final class JarvisOrchestrator {
         liveDictationChain = nil
         liveScrollChain?.cancel()
         liveScrollChain = nil
+        liveScrollToken = nil
         isLiveDictationActive = false
         cancelActiveWork()
         DarianTTSPlayer.shared.stop()
@@ -1074,6 +1164,7 @@ public final class JarvisOrchestrator {
         liveDictationChain = nil
         liveScrollChain?.cancel()
         liveScrollChain = nil
+        liveScrollToken = nil
         isLiveDictationActive = false
         cancelActiveWork()
         DarianTTSPlayer.shared.stop()
@@ -1138,7 +1229,8 @@ public final class JarvisOrchestrator {
         fromOpenSession: Bool = false,
         commandWAV: Data? = nil,
         matchingDraft: ActiveSpeculativeDraft? = nil,
-        warmPerceptionTask: Task<PrewarmedPerception?, Never>? = nil
+        warmPerceptionTask: Task<PrewarmedPerception?, Never>? = nil,
+        shouldSettleScroll: Bool = false
     ) async {
         let clock = ContinuousClock()
         let start = clock.now
@@ -1304,6 +1396,7 @@ public final class JarvisOrchestrator {
             var streamHitSecureInput = false
             var streamROIUnchanged = false
             var streamLastClickPt: CGPoint? = nil
+            var didStreamSay = false
             var preActionHash = ScreenVisionEngine.shared.currentRingHash()
 
             var promotedDraftOutcome: SpeculativeDraftOutcome? = nil
@@ -1413,6 +1506,26 @@ public final class JarvisOrchestrator {
                     return nil
                 }()
                 let retinaSize: CGSize? = explicitZoom?.size
+                let shotMaxWidth = Self.recommendedScreenshotMaxWidth(
+                    command: command,
+                    frontmostAppName: frontName,
+                    isRetryOrRecovery: unchangedScreenStreak >= 1 || needsRepetitionRecovery || isObserveStallRecovery,
+                    hasRetinaCrop: retinaCenter != nil || explicitZoom != nil,
+                    isWindowCrop: effectivePreferWindowCrop
+                )
+
+                // Wait briefly for macOS smooth-scroll momentum to settle right after live scrolling
+                // (only on visual Turn 1, never delaying Tier-0 local commands like repeated "scroll down"!).
+                if turn == 1 && shouldSettleScroll && preVision {
+                    let settleWin = await Self.focusedWindowHintOffMain(for: frontPID)?.frame
+                    ScreenVisionEngine.shared.invalidateBufferedFrame()
+                    await ScreenVisionEngine.shared.waitForScrollSettle(
+                        windowFrame: settleWin,
+                        cursorGlobalPoint: cursorPt,
+                        maxWaitMs: 380
+                    )
+                    guard isTaskStillCurrent(taskID) else { return }
+                }
 
                 let geminiDecisionKey = (turn == 1 && fromOpenSession) ? KeychainStore.load(.geminiDecision) : nil
                 let jevDecisionKey = (turn == 1 && fromOpenSession) ? KeychainStore.load(.jev) : nil
@@ -1459,6 +1572,7 @@ public final class JarvisOrchestrator {
                         let visionOK = !preVision || warm.frame != nil
                         if retryMarkerPt == nil,
                            warm.preferWindowCrop == preferWindowCrop,
+                           warm.maxWidth >= shotMaxWidth,
                            retinaMatches,
                            visionOK,
                            hashOK {
@@ -1499,7 +1613,8 @@ public final class JarvisOrchestrator {
                         retinaCropSize: retinaSize,
                         privacyShieldEnabled: privacyEnabled,
                         excludedAppNames: excludedApps,
-                        secureFieldGlobalRects: []
+                        secureFieldGlobalRects: [],
+                        maxWidth: shotMaxWidth
                     )
                 }()
 
@@ -1549,7 +1664,8 @@ public final class JarvisOrchestrator {
                         somBadges: somBadges,
                         privacyShieldEnabled: privacyEnabled,
                         excludedAppNames: excludedApps,
-                        secureFieldGlobalRects: desktop.secureFieldRects
+                        secureFieldGlobalRects: desktop.secureFieldRects,
+                        maxWidth: shotMaxWidth
                     )
                 } else if let existingFrame = captured, ((privacyEnabled && !desktop.secureFieldRects.isEmpty) || !somBadges.isEmpty) {
                     if let masked = await Self.applyMasksOffMain(
@@ -1713,10 +1829,15 @@ public final class JarvisOrchestrator {
                     reasoningEffort: effectiveEffort
                 )
 
-                // SSE Streaming Tool-Call Execution: start Action #1 the instant its closing `}` streams in!
+                // SSE Streaming Tool-Call Execution: start Action #1 the instant its closing `}` streams in,
+                // and stream non-annotate `say` text live once it passes the anti-flicker gate!
                 // Capture preActionHash BEFORE any streamed action runs so settle detection compares true pre vs post!
                 preActionHash = ScreenVisionEngine.shared.currentRingHash()
                 let allowMidStreamExec = (!fromOpenSession || turn >= 2 || hasDecisionTriage)
+                let sayGate = LiveSayStreamGate(
+                    initiallyAllowed: allowMidStreamExec && !Self.looksLikeAnnotateCommand(command)
+                )
+                let streamReplyAnchor: CGPoint? = (turn == 1 && Self.looksLikeCursorThisCommand(command)) ? cursorPt : nil
                 let streamRunner = LiveStreamBatchRunner(
                     orchestrator: self,
                     taskID: taskID,
@@ -1727,11 +1848,32 @@ public final class JarvisOrchestrator {
                 activeStreamRunner = streamRunner
 
                 do {
-                    llmResult = try await route.client.executePlanStreaming(payload) { step in
-                        guard allowMidStreamExec else { return }
-                        streamRunner.yield(step)
-                    }
+                    llmResult = try await route.client.executePlanStreaming(
+                        payload,
+                        onActionReady: { step in
+                            if step.op != "annotate" && step.op != "draw" {
+                                sayGate.block()
+                            }
+                            guard allowMidStreamExec else { return }
+                            streamRunner.yield(step)
+                        },
+                        onSayDelta: { delta in
+                            guard let snapshot = sayGate.append(delta) else { return }
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isTaskStillCurrent(taskID), !sayGate.isBlocked else { return }
+                                if AppState.shared.pendingConfirmation == nil {
+                                    AppState.shared.updateStreamingReply(snapshot, anchor: streamReplyAnchor)
+                                }
+                            }
+                        }
+                    )
+                    sayGate.block()
+                    didStreamSay = sayGate.didPublish
                 } catch {
+                    sayGate.block()
+                    if sayGate.didPublish {
+                        state.dismissReply()
+                    }
                     await streamRunner.cancelAndStop()
                     if activeStreamRunner === streamRunner { activeStreamRunner = nil }
                     InputInjector.shared.setAgentActing(false)
@@ -1756,7 +1898,10 @@ public final class JarvisOrchestrator {
 
                 await streamRunner.finish()
                 if activeStreamRunner === streamRunner { activeStreamRunner = nil }
-                guard isTaskStillCurrent(taskID) else { return }
+                guard isTaskStillCurrent(taskID) else {
+                    if didStreamSay { state.dismissReply() }
+                    return
+                }
 
                 streamExecutedCount = streamRunner.executedCount
                 streamResults = streamRunner.results
@@ -1783,6 +1928,7 @@ public final class JarvisOrchestrator {
 
             // 1. User was talking to someone else or speaking hypothetically ABOUT Jarvis -> ignore cleanly & drop from memory!
             if plan.ignore {
+                if didStreamSay { state.dismissReply() }
                 if sessionMessages.count > prevSessionCount {
                     sessionMessages.removeLast(sessionMessages.count - prevSessionCount)
                     state.sessionTurnCount = sessionMessages.count
@@ -1795,6 +1941,7 @@ public final class JarvisOrchestrator {
 
             // 2. User directly told Jarvis to stop listening -> go fully dormant until wake word!
             if plan.sleep_listening {
+                if didStreamSay { state.dismissReply() }
                 if sessionMessages.count > prevSessionCount {
                     sessionMessages.removeLast(sessionMessages.count - prevSessionCount)
                     state.sessionTurnCount = sessionMessages.count
@@ -1829,21 +1976,26 @@ public final class JarvisOrchestrator {
 
             // Escalation handoffs ONLY when no actions were planned (never drop planned open-session Turn-1 actions!)
             if plan.need_screenshot && frame == nil && plan.actions.isEmpty && streamExecutedCount == 0 {
+                if didStreamSay { state.dismissReply() }
                 forceScreenshot = true
                 lastStepResults = ["Capturing requested screenshot..."]
                 continue
             }
             if plan.escalate_deep && !forceDeep && plan.actions.isEmpty && streamExecutedCount == 0 {
+                if didStreamSay { state.dismissReply() }
                 forceDeep = true
                 lastStepResults = ["Escalated to deeper reasoning model."]
                 continue
             }
 
-            // Render clamped Skydive-style on-screen drawings immediately (replacing stale previous annotations)
+            // Render clamped Skydive-style on-screen drawings immediately (replacing stale previous annotations),
+            // optionally snapping box/highlight edges to matching cached Apple Vision OCR text clusters.
             if let planAnns = plan.annotate, !planAnns.isEmpty {
                 state.clearEphemeralDrawings()
                 let mapped = mapDrawings(planAnns, frame: lastFrame)
-                state.addDrawings(mapped, defaultFadeSeconds: 8.0)
+                let snapped = await snapDrawingsToOCR(mapped, frame: lastFrame, privacyEnabled: privacyEnabled)
+                guard isTaskStillCurrent(taskID) else { return }
+                state.addDrawings(snapped, defaultFadeSeconds: 8.0)
             }
 
             // Execute any actions NOT already executed during SSE streaming
@@ -1967,6 +2119,7 @@ public final class JarvisOrchestrator {
             )
 
             if !steeringQueue.isEmpty {
+                if didStreamSay { state.dismissReply() }
                 forceScreenshot = true
                 continue
             }
@@ -2001,8 +2154,14 @@ public final class JarvisOrchestrator {
                         return nil
                     }()
                     state.showReply(say, anchor: replyAnchor)
+                } else if didStreamSay {
+                    state.dismissReply()
                 }
                 return
+            }
+
+            if didStreamSay {
+                state.dismissReply()
             }
 
             let appIsVisual = Self.visualFirstApps.contains(desktop.appName.lowercased())
@@ -3215,7 +3374,9 @@ public final class JarvisOrchestrator {
                 color: a.color,
                 persist: a.persist
             )
-            state.addDrawings(mapDrawings([ann], frame: frame), defaultFadeSeconds: 8.0)
+            let mapped = mapDrawings([ann], frame: frame)
+            let snapped = await snapDrawingsToOCR(mapped, frame: frame, privacyEnabled: privacyOn)
+            state.addDrawings(snapped, defaultFadeSeconds: 8.0)
             return ("drew \(ann.kind) on screen", nil, false, false)
 
         case "ax_menu":
@@ -4083,7 +4244,8 @@ public final class JarvisOrchestrator {
         somBadges: [SoMBadge] = [],
         privacyShieldEnabled: Bool,
         excludedAppNames: Set<String>,
-        secureFieldGlobalRects: [CGRect]
+        secureFieldGlobalRects: [CGRect],
+        maxWidth: Int = 1280
     ) async -> CapturedFrame? {
         guard needed else { return nil }
         return try? await ScreenVisionEngine.shared.captureActiveContext(
@@ -4099,7 +4261,7 @@ public final class JarvisOrchestrator {
             privacyShieldEnabled: privacyShieldEnabled,
             excludedAppNames: excludedAppNames,
             secureFieldGlobalRects: secureFieldGlobalRects,
-            maxWidth: 1280,
+            maxWidth: maxWidth,
             jpegQuality: 0.65
         )
     }
@@ -4408,6 +4570,198 @@ public final class JarvisOrchestrator {
             parts.append(shotLine)
         }
         return parts.joined(separator: "\n\n")
+    }
+
+    /// Dense IDE / spreadsheet / design apps where small UI text benefits from full 1280px even on Turn 1.
+    private nonisolated static let highDetailApps: Set<String> = [
+        "visual studio code", "code", "vs code", "cursor", "xcode", "figma",
+        "adobe photoshop", "numbers", "microsoft excel", "terminal", "iterm",
+        "iterm2", "warp", "ghostty", "linear", "notion", "obsidian"
+    ]
+
+    public nonisolated static func looksLikeAnnotateCommand(_ command: String) -> Bool {
+        let low = command.lowercased()
+        let cues = [
+            "annotate", "draw", "circle", "highlight", "box", "arrow",
+            "underline", "point to", "point out", "mark ", "label "
+        ]
+        return cues.contains { low.contains($0) }
+    }
+
+    /// Chooses screenshot `maxWidth`: `1024` for routine turns (~36% fewer image tokens),
+    /// keeping full `1280` for annotations, retries, explicit zoom/cursor crops, and dense IDE/design apps.
+    public nonisolated static func recommendedScreenshotMaxWidth(
+        command: String,
+        frontmostAppName: String,
+        isRetryOrRecovery: Bool,
+        hasRetinaCrop: Bool,
+        isWindowCrop: Bool
+    ) -> Int {
+        if isRetryOrRecovery || hasRetinaCrop || isWindowCrop {
+            return 1280
+        }
+        if looksLikeAnnotateCommand(command) {
+            return 1280
+        }
+        let low = command.lowercased()
+        let detailCues = ["tiny", "small text", "fine print", "exact pixel", "read every", "zoom"]
+        if detailCues.contains(where: { low.contains($0) }) {
+            return 1280
+        }
+        if highDetailApps.contains(frontmostAppName.lowercased()) {
+            return 1280
+        }
+        return 1024
+    }
+
+    /// Strict anti-flicker gate for live streamed `say` deltas: prevents flashing short action acknowledgements
+    /// ("Done.", "Opened YouTube.") before `actions` finish streaming, while showing real answers right away.
+    public nonisolated static func shouldPublishStreamingSay(_ accumulated: String) -> Bool {
+        let trimmed = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 28 else {
+            return trimmed.count >= 12 && trimmed.contains("?")
+        }
+        if trimmed.count >= 60 || trimmed.contains("?") {
+            return true
+        }
+        let low = trimmed.lowercased()
+        let trivialPrefixes = [
+            "done", "ok", "okay", "sure", "got it", "here you go",
+            "opening ", "opened ", "clicking ", "clicked ", "scrolling ", "scrolled ",
+            "typing ", "typed ", "closing ", "closed ", "switching ", "switched ",
+            "navigating ", "navigated ", "searching ", "i've ", "i have ", "i just ",
+            "i'll ", "i will ", "let me "
+        ]
+        return !trivialPrefixes.contains { low.hasPrefix($0) }
+    }
+
+    /// Geometry-first OCR box snapper with strict sanity guards: hugs multi-line text blocks/headings cleanly,
+    /// rejects distant sidebar gutters (>90pt horizontal gap), and returns `proposed` untouched for images,
+    /// icons, diagrams, or any case where snapping would wildly shrink, bloat, or shift the box.
+    public nonisolated static func snapAnnotationRect(
+        _ proposed: CGRect,
+        ocrLines: [OCRHit],
+        kind: HUDDrawing.Kind
+    ) -> CGRect {
+        guard kind == .box || kind == .highlight else { return proposed }
+        guard proposed.width >= 20, proposed.height >= 12, !ocrLines.isEmpty else { return proposed }
+
+        let yMin = proposed.minY - 12
+        let yMax = proposed.maxY + 12
+        let candidates = ocrLines.filter { hit in
+            let r = hit.frame
+            guard r.width >= 6, r.height >= 6 else { return false }
+            guard r.midY >= yMin && r.midY <= yMax else { return false }
+            let overlapX = min(r.maxX, proposed.maxX) - max(r.minX, proposed.minX)
+            guard overlapX > 0 else { return false }
+            return overlapX >= r.width * 0.35 || overlapX >= proposed.width * 0.35
+        }
+        guard !candidates.isEmpty else { return proposed }
+
+        // Group horizontally contiguous text columns (splitting across gutters > 90pt such as article sidebars)
+        let sortedByX = candidates.sorted { $0.frame.minX < $1.frame.minX }
+        struct ColumnCluster {
+            var minX: CGFloat
+            var maxX: CGFloat
+            var rects: [CGRect]
+            var overlapArea: CGFloat
+        }
+        var clusters: [ColumnCluster] = []
+        for hit in sortedByX {
+            let r = hit.frame
+            let inter = r.intersection(proposed)
+            let area = inter.isNull ? 0 : (inter.width * inter.height)
+            if var last = clusters.last, r.minX <= last.maxX + 90 {
+                last.maxX = max(last.maxX, r.maxX)
+                last.rects.append(r)
+                last.overlapArea += area
+                clusters[clusters.count - 1] = last
+            } else {
+                clusters.append(ColumnCluster(minX: r.minX, maxX: r.maxX, rects: [r], overlapArea: area))
+            }
+        }
+        guard let best = clusters.max(by: { $0.overlapArea < $1.overlapArea }),
+              let firstRect = best.rects.first else {
+            return proposed
+        }
+
+        var union = firstRect
+        var lineAreaSum: CGFloat = 0
+        for r in best.rects {
+            union = union.union(r)
+            lineAreaSum += r.width * r.height
+        }
+
+        let proposedArea = proposed.width * proposed.height
+        guard proposedArea > 0, (lineAreaSum / proposedArea) >= 0.22 else {
+            return proposed
+        }
+        if kind == .box && (union.height / proposed.height) < 0.35 {
+            return proposed
+        }
+
+        let padX: CGFloat = (kind == .box) ? -10 : -5
+        let padY: CGFloat = (kind == .box) ? -6 : -3
+        let snapped = union.insetBy(dx: padX, dy: padY)
+        guard snapped.width >= 16, snapped.height >= 12 else { return proposed }
+
+        let wRatio = snapped.width / proposed.width
+        let hRatio = snapped.height / proposed.height
+        let areaRatio = (snapped.width * snapped.height) / proposedArea
+        guard (0.50...1.40).contains(wRatio),
+              (0.45...1.45).contains(hRatio),
+              (0.38...1.60).contains(areaRatio) else {
+            return proposed
+        }
+
+        let maxShiftX = max(80.0, proposed.width * 0.22)
+        let maxShiftY = max(40.0, proposed.height * 0.25)
+        guard abs(snapped.midX - proposed.midX) <= maxShiftX,
+              abs(snapped.midY - proposed.midY) <= maxShiftY else {
+            return proposed
+        }
+        return snapped
+    }
+
+    private func snapDrawingsToOCR(
+        _ drawings: [HUDDrawing],
+        frame: CapturedFrame?,
+        privacyEnabled: Bool
+    ) async -> [HUDDrawing] {
+        guard let frame,
+              drawings.contains(where: { $0.kind == .box || $0.kind == .highlight }) else {
+            return drawings
+        }
+        let lines = await Task.detached(priority: .userInitiated) {
+            ScreenVisionEngine.shared.textLineRects(for: frame, privacyShieldEnabled: privacyEnabled)
+        }.value
+        guard !lines.isEmpty else { return drawings }
+
+        let clipBounds = (frame.logicalBounds.width > 24 && frame.logicalBounds.height > 24)
+            ? frame.logicalBounds.insetBy(dx: 8, dy: 8)
+            : frame.logicalBounds
+
+        return drawings.map { item in
+            guard item.kind == .box || item.kind == .highlight else { return item }
+            let proposed = CGRect(x: item.x, y: item.y, width: item.width, height: item.height)
+            let snappedRaw = Self.snapAnnotationRect(proposed, ocrLines: lines, kind: item.kind)
+            guard snappedRaw != proposed else { return item }
+            let snapped = clipBounds.isEmpty ? snappedRaw : snappedRaw.intersection(clipBounds)
+            guard !snapped.isNull, snapped.width >= 16, snapped.height >= 12 else { return item }
+            return HUDDrawing(
+                id: item.id,
+                kind: item.kind,
+                x: Double(snapped.origin.x),
+                y: Double(snapped.origin.y),
+                endX: item.endX != nil ? Double(snapped.maxX) : nil,
+                endY: item.endY != nil ? Double(snapped.maxY) : nil,
+                width: Double(snapped.width),
+                height: Double(snapped.height),
+                label: item.label,
+                colorHex: item.colorHex,
+                persist: item.persist
+            )
+        }
     }
 
     /// Suppresses redundant "I opened X / Done / Clicked Y" confirmations after visible UI actions,

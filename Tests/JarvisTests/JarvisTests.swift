@@ -2379,4 +2379,92 @@ final class JarvisTests: XCTestCase {
         XCTAssertEqual(ReasoningEffortLevel.lowest.openAIValue(modelID: "gpt-6.1-luna", tier: .vision), "low")
         XCTAssertEqual(ReasoningEffortLevel.max.openAIValue(modelID: "gpt-6.1-luna", tier: .vision), "high")
     }
+
+    func testStreamingSayAdaptiveResOCRSnapAndVercelPreset() throws {
+        // 1. StreamingSayScanner: extracts decoded top-level `say` across arbitrary chunk splits, ignores nested/value `"say"`
+        var scanner = StreamingSayScanner()
+        let raw = #"{"actions":[{"op":"type_text","text":"say","say":"nested"}],"key":"say","say":"Line 1\n\"hi\" \uD83D\uDE80","done":true}"#
+        var collected = ""
+        var idx = raw.startIndex
+        while idx < raw.endIndex {
+            let next = raw.index(idx, offsetBy: 3, limitedBy: raw.endIndex) ?? raw.endIndex
+            collected += scanner.feed(String(raw[idx..<next]))
+            idx = next
+        }
+        XCTAssertEqual(collected, "Line 1\n\"hi\" 🚀")
+
+        var nullScanner = StreamingSayScanner()
+        XCTAssertEqual(nullScanner.feed(#"{"say": null, "done": true}"#), "")
+
+        // 2. Anti-flicker streaming gate blocks short action chatter, allows real explanations & questions
+        XCTAssertFalse(JarvisOrchestrator.shouldPublishStreamingSay("Done."))
+        XCTAssertFalse(JarvisOrchestrator.shouldPublishStreamingSay("Opened Safari and loaded YouTube."))
+        XCTAssertTrue(JarvisOrchestrator.shouldPublishStreamingSay("Which Alfred do you mean?"))
+        XCTAssertTrue(JarvisOrchestrator.shouldPublishStreamingSay("Skydive is OpenAI's native macOS desktop agent that responds to voice."))
+
+        // 3. Adaptive screenshot resolution: 1024 for routine turns, 1280 for annotate/retry/zoom/IDE apps
+        XCTAssertEqual(
+            JarvisOrchestrator.recommendedScreenshotMaxWidth(
+                command: "open the latest video",
+                frontmostAppName: "Brave Browser",
+                isRetryOrRecovery: false,
+                hasRetinaCrop: false,
+                isWindowCrop: false
+            ),
+            1024
+        )
+        XCTAssertEqual(
+            JarvisOrchestrator.recommendedScreenshotMaxWidth(
+                command: "annotate and explain this page",
+                frontmostAppName: "Brave Browser",
+                isRetryOrRecovery: false,
+                hasRetinaCrop: false,
+                isWindowCrop: false
+            ),
+            1280
+        )
+        XCTAssertEqual(
+            JarvisOrchestrator.recommendedScreenshotMaxWidth(
+                command: "click submit",
+                frontmostAppName: "Brave Browser",
+                isRetryOrRecovery: true,
+                hasRetinaCrop: false,
+                isWindowCrop: false
+            ),
+            1280
+        )
+        XCTAssertEqual(
+            JarvisOrchestrator.recommendedScreenshotMaxWidth(
+                command: "what is on line 40",
+                frontmostAppName: "Visual Studio Code",
+                isRetryOrRecovery: false,
+                hasRetinaCrop: false,
+                isWindowCrop: false
+            ),
+            1280
+        )
+
+        // 4. OCR-snapped annotations: hugs body paragraph, rejects distant sidebar gutter, leaves low-text image untouched
+        let sidebar = OCRHit(text: "Limitations", center: CGPoint(x: 110, y: 260), frame: CGRect(x: 70, y: 252, width: 80, height: 16), confidence: 0.95)
+        let line1 = OCRHit(text: "Skydive speed lets you work fast", center: CGPoint(x: 620, y: 240), frame: CGRect(x: 420, y: 230, width: 400, height: 20), confidence: 0.98)
+        let line2 = OCRHit(text: "while it handles the execution.", center: CGPoint(x: 610, y: 270), frame: CGRect(x: 420, y: 260, width: 380, height: 20), confidence: 0.98)
+        let line3 = OCRHit(text: "Jump in anytime to steer it.", center: CGPoint(x: 590, y: 300), frame: CGRect(x: 420, y: 290, width: 340, height: 20), confidence: 0.98)
+        let proposedParagraph = CGRect(x: 380, y: 215, width: 470, height: 110)
+        let snapped = JarvisOrchestrator.snapAnnotationRect(proposedParagraph, ocrLines: [sidebar, line1, line2, line3], kind: .box)
+        XCTAssertEqual(snapped.minX, 410, accuracy: 0.5)
+        XCTAssertEqual(snapped.minY, 224, accuracy: 0.5)
+        XCTAssertEqual(snapped.maxX, 830, accuracy: 0.5)
+        XCTAssertEqual(snapped.maxY, 316, accuracy: 0.5)
+
+        // Hero image with tiny caption must stay untouched (low OCR coverage)
+        let heroBox = CGRect(x: 350, y: 500, width: 600, height: 340)
+        let tinyCaption = OCRHit(text: "OpenAI", center: CGPoint(x: 460, y: 670), frame: CGRect(x: 420, y: 660, width: 80, height: 20), confidence: 0.99)
+        XCTAssertEqual(JarvisOrchestrator.snapAnnotationRect(heroBox, ocrLines: [tinyCaption], kind: .box), heroBox)
+
+        // 5. Vercel AI Gateway preset URL resolves & passes HTTPS security check
+        let vercelURL = try XCTUnwrap(CustomOpenAIClient.resolvedEndpointURL(from: "https://ai-gateway.vercel.sh/v1"))
+        XCTAssertEqual(vercelURL.absoluteString, "https://ai-gateway.vercel.sh/v1/chat/completions")
+        XCTAssertNoThrow(try CustomOpenAIClient.validateEndpointSecurity(vercelURL))
+        XCTAssertFalse(CustomOpenAIClient.isLocalEndpoint(vercelURL))
+    }
 }
