@@ -1829,7 +1829,7 @@ public final class JarvisOrchestrator {
             // Render clamped Skydive-style on-screen drawings immediately
             if let planAnns = plan.annotate, !planAnns.isEmpty {
                 let mapped = mapDrawings(planAnns, frame: lastFrame)
-                state.addDrawings(mapped)
+                state.addDrawings(mapped, defaultFadeSeconds: 8.0)
             }
 
             // Execute any actions NOT already executed during SSE streaming
@@ -3183,6 +3183,25 @@ public final class JarvisOrchestrator {
             state.clearDrawings()
             return ("cleared drawings", nil, false, false)
 
+        case "annotate", "draw":
+            guard let x = a.x, let y = a.y else {
+                return ("missing x/y — put drawings in top-level `annotate: [{kind,x,y,...}]`", nil, true, false)
+            }
+            let ann = PlanAnnotation(
+                kind: a.kind ?? "circle",
+                x: x,
+                y: y,
+                end_x: a.end_x,
+                end_y: a.end_y,
+                width: a.width,
+                height: a.height,
+                label: a.label ?? a.text,
+                color: a.color,
+                persist: a.persist
+            )
+            state.addDrawings(mapDrawings([ann], frame: frame), defaultFadeSeconds: 8.0)
+            return ("drew \(ann.kind) on screen", nil, false, false)
+
         case "ax_menu":
             guard let target = a.target ?? a.label, !target.isEmpty else { return ("missing menu target", nil, true, false) }
             let r = await Task.detached(priority: .high) {
@@ -3517,7 +3536,7 @@ public final class JarvisOrchestrator {
             return (steeringQueue.isEmpty ? "waited \(clamped)ms" : "woke early for live user steering", nil, false, false)
 
         default:
-            return ("unknown op \(a.op)", nil, true, false)
+            return ("unknown op '\(a.op)' (use top-level 'annotate' array to draw on screen)", nil, true, false)
         }
     }
 

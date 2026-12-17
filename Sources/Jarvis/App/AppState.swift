@@ -581,6 +581,7 @@ public final class AppState: ObservableObject {
     @Published public var hasGeminiDecisionKey: Bool = false
 
     private var replyHideTask: Task<Void, Never>?
+    private var drawingFadeTask: Task<Void, Never>?
     private var cursorHideTask: Task<Void, Never>?
     private var undoChipHideTask: Task<Void, Never>?
     private var logFlushTask: Task<Void, Never>?
@@ -844,6 +845,10 @@ public final class AppState: ObservableObject {
         replyHideTask?.cancel()
         if let seconds {
             let readTime = max(seconds, min(14.0, Double(trimmed.count) * 0.045 + 2.5))
+            // Keep any active non-persistent annotations visible for the full duration of the reply card
+            if drawings.contains(where: { !$0.persist }) {
+                scheduleEphemeralDrawingFade(after: readTime + 1.0)
+            }
             replyHideTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(readTime * 1_000_000_000))
                 guard !Task.isCancelled, let self else { return }
@@ -862,20 +867,26 @@ public final class AppState: ObservableObject {
         DarianTTSPlayer.shared.stop()
     }
 
-    public func addDrawings(_ items: [HUDDrawing], defaultFadeSeconds: Double = 3.5) {
+    public func addDrawings(_ items: [HUDDrawing], defaultFadeSeconds: Double = 8.0) {
         guard !items.isEmpty else { return }
         drawings.append(contentsOf: items)
+        if items.contains(where: { !$0.persist }) {
+            scheduleEphemeralDrawingFade(after: defaultFadeSeconds)
+        }
+    }
 
-        let ephemeralIds = Set(items.filter { !$0.persist }.map(\.id))
-        guard !ephemeralIds.isEmpty else { return }
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(defaultFadeSeconds * 1_000_000_000))
-            guard let self else { return }
-            self.drawings.removeAll { ephemeralIds.contains($0.id) }
+    private func scheduleEphemeralDrawingFade(after seconds: Double) {
+        drawingFadeTask?.cancel()
+        drawingFadeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(1.0, seconds) * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.drawings.removeAll { !$0.persist }
         }
     }
 
     public func clearDrawings() {
+        drawingFadeTask?.cancel()
+        drawingFadeTask = nil
         drawings.removeAll()
     }
 
