@@ -259,6 +259,46 @@ public final class HUDOverlayController {
         syncReplyPanelFromCurrentState(appState: appState)
     }
 
+    /// Synchronously determines whether a reply card body will exceed `maxBodyHeight` at `maxCardWidth`,
+    /// avoiding async `GeometryReader`/`PreferenceKey` loops that can lock short cards at the max height.
+    public static func shouldScrollReplyBody(
+        text: String,
+        maxCardWidth: CGFloat = 350,
+        maxBodyHeight: CGFloat = 280
+    ) -> Bool {
+        guard !text.isEmpty else { return false }
+        let isCompactSingleLine = text.count <= 44 && !text.contains("\n")
+        if isCompactSingleLine { return false }
+
+        let lines = text.components(separatedBy: "\n")
+        let hasStructuredHeader = text.contains("\n") && lines.count >= 2 && !(lines.first?.isEmpty ?? true)
+        let innerWidth = max(1, maxCardWidth - 32)
+        let constraint = CGSize(width: innerWidth, height: .greatestFiniteMagnitude)
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 2.5
+        style.lineBreakMode = .byWordWrapping
+
+        if hasStructuredHeader {
+            let headerFont = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+            let bodyFont = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+            let headerHeight = ceil(headerFont.ascender - headerFont.descender + headerFont.leading)
+            let bodyText = lines.dropFirst().joined(separator: "\n")
+            let bodyHeight: CGFloat
+            if bodyText.isEmpty {
+                bodyHeight = 0
+            } else {
+                let attr = NSAttributedString(string: bodyText, attributes: [.font: bodyFont, .paragraphStyle: style])
+                bodyHeight = ceil(attr.boundingRect(with: constraint, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height)
+            }
+            return (headerHeight + 4 + bodyHeight) > maxBodyHeight
+        } else {
+            let font = NSFont.systemFont(ofSize: 13.8, weight: .medium)
+            let attr = NSAttributedString(string: text, attributes: [.font: font, .paragraphStyle: style])
+            let height = ceil(attr.boundingRect(with: constraint, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height)
+            return height > maxBodyHeight
+        }
+    }
+
     /// Converts a screen-local top-left center coordinate into an AppKit global bottom-left `NSRect`
     /// padded symmetrically by `shadowPad` so the card's drop shadow is never clipped by the panel bounds.
     public nonisolated static func replyPanelAppKitFrame(
@@ -920,16 +960,6 @@ private struct ReplyCardSizePreferenceKey: PreferenceKey {
     }
 }
 
-private struct ReplyBodyHeightPreferenceKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        let next = nextValue()
-        if next > 0 {
-            value = next
-        }
-    }
-}
-
 /// Hosts `TypewriterReplyCardView` inside a fixed maximum layout proposal so short replies hug tightly
 /// and long replies can grow cleanly, reporting the card's actual rendered size back via `PreferenceKey`.
 private struct HUDReplyPanelView: View {
@@ -949,6 +979,7 @@ private struct HUDReplyPanelView: View {
                     onDismiss: { appState.dismissReply() },
                     onHoverChanged: onHoverChanged
                 )
+                .fixedSize(horizontal: false, vertical: true)
                 .background(
                     GeometryReader { proxy in
                         Color.clear.preference(key: ReplyCardSizePreferenceKey.self, value: proxy.size)
@@ -984,7 +1015,6 @@ private struct TypewriterReplyCardView: View {
     @State private var isHovered: Bool = false
     @State private var didCopy: Bool = false
     @State private var copyResetTask: Task<Void, Never>?
-    @State private var measuredContentHeight: CGFloat = 0
 
     private var visibleText: String {
         guard !isStreaming, revealedCount < fullText.count else { return fullText }
@@ -1063,7 +1093,11 @@ private struct TypewriterReplyCardView: View {
         let fullLines = fullText.components(separatedBy: "\n")
         let hasStructuredHeader = fullText.contains("\n") && fullLines.count >= 2 && !(fullLines.first?.isEmpty ?? true)
         let cornerRadius: CGFloat = isCompactSingleLine ? 20 : 18
-        let needsScroll = measuredContentHeight > Self.maxBodyHeight
+        let needsScroll = HUDOverlayController.shouldScrollReplyBody(
+            text: fullText,
+            maxCardWidth: 350,
+            maxBodyHeight: Self.maxBodyHeight
+        )
 
         Group {
             if needsScroll {
@@ -1074,25 +1108,7 @@ private struct TypewriterReplyCardView: View {
                 .frame(height: Self.maxBodyHeight)
             } else {
                 measuredTypewriterBlock(hasStructuredHeader: hasStructuredHeader)
-                    .frame(maxHeight: Self.maxBodyHeight, alignment: .top)
-                    .clipped()
-            }
-        }
-        .background(
-            replyTextContent(fullText, hasStructuredHeader: hasStructuredHeader)
-                .fixedSize(horizontal: false, vertical: true)
-                .hidden()
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear.preference(key: ReplyBodyHeightPreferenceKey.self, value: proxy.size.height)
-                    }
-                )
-        )
-        .onPreferenceChange(ReplyBodyHeightPreferenceKey.self) { height in
-            Task { @MainActor in
-                if abs(height - measuredContentHeight) > 0.5 {
-                    measuredContentHeight = height
-                }
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, isCompactSingleLine ? 14 : 16)

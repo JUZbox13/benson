@@ -4472,35 +4472,39 @@ public final class JarvisOrchestrator {
         ]
         guard seekCues.contains(where: { work.contains($0) }) else { return nil }
 
+        func hasPercent(_ n: String) -> Bool {
+            padded.contains(" \(n)%") || padded.contains(" \(n) percent")
+        }
+
         if work.contains("halfway") || work.contains("half way") || work.contains("middle of the video")
-            || work.contains("middle of this video") || work.contains("50%") || work.contains("50 percent")
+            || work.contains("middle of this video") || hasPercent("50")
             || work.contains("fifty percent") {
             return "5"
         }
         if work.contains("restart the video") || work.contains("restart video") || work.contains("restart this video")
             || work.contains("start of the video") || work.contains("start of this video")
             || work.contains("beginning of the video") || work.contains("beginning of this video")
-            || work.contains("0%") || work.contains("0 percent") || work.contains("zero percent") {
+            || hasPercent("0") || work.contains("zero percent") {
             return "0"
         }
-        if work.contains("three quarters") || work.contains("three-quarters") || work.contains("75%") || work.contains("75 percent") {
+        if work.contains("three quarters") || work.contains("three-quarters") || hasPercent("75") {
             return "7"
         }
-        if (work.contains("quarter") || work.contains("25%") || work.contains("25 percent"))
+        if (work.contains("quarter") || hasPercent("25"))
             && (work.contains("video") || work.contains("way through")) {
             return "2"
         }
-        let exactTens: [(patterns: [String], digit: String)] = [
-            (["10%", "10 percent", "ten percent"], "1"),
-            (["20%", "20 percent", "twenty percent"], "2"),
-            (["30%", "30 percent", "thirty percent"], "3"),
-            (["40%", "40 percent", "forty percent"], "4"),
-            (["60%", "60 percent", "sixty percent"], "6"),
-            (["70%", "70 percent", "seventy percent"], "7"),
-            (["80%", "80 percent", "eighty percent"], "8"),
-            (["90%", "90 percent", "ninety percent"], "9")
+        let exactTens: [(num: String, word: String, digit: String)] = [
+            ("10", "ten percent", "1"),
+            ("20", "twenty percent", "2"),
+            ("30", "thirty percent", "3"),
+            ("40", "forty percent", "4"),
+            ("60", "sixty percent", "6"),
+            ("70", "seventy percent", "7"),
+            ("80", "eighty percent", "8"),
+            ("90", "ninety percent", "9")
         ]
-        for entry in exactTens where entry.patterns.contains(where: { work.contains($0) }) {
+        for entry in exactTens where hasPercent(entry.num) || work.contains(entry.word) {
             return entry.digit
         }
         return nil

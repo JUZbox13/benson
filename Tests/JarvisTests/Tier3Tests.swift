@@ -371,4 +371,14 @@ final class Tier3Tests: XCTestCase {
             capturedViaWakeWord: false
         ))
     }
+
+    @MainActor
+    func testReplyCardShouldScrollBodyOnlyForTallReplies() {
+        XCTAssertFalse(HUDOverlayController.shouldScrollReplyBody(text: ""))
+        XCTAssertFalse(HUDOverlayController.shouldScrollReplyBody(text: "You're welcome."))
+        XCTAssertFalse(HUDOverlayController.shouldScrollReplyBody(text: "Summary\nTwo short lines fit comfortably without scrolling."))
+        let longBody = Array(repeating: "This is a detailed explanation sentence meant to wrap cleanly across many lines inside the reply card.", count: 10).joined(separator: " ")
+        XCTAssertTrue(HUDOverlayController.shouldScrollReplyBody(text: longBody))
+        XCTAssertTrue(HUDOverlayController.shouldScrollReplyBody(text: "Header\n" + longBody))
+    }
 }
