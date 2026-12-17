@@ -7,7 +7,8 @@ final class Tier2Tests: XCTestCase {
 
     private func fetchMCPToolNames() async throws -> [String] {
         let reqData = try XCTUnwrap(#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#.data(using: .utf8))
-        let respData = try XCTUnwrap(await JarvisMCPServer.handleJSONRPCRequest(reqData))
+        let rawResp = await JarvisMCPServer.handleJSONRPCRequest(reqData)
+        let respData = try XCTUnwrap(rawResp)
         let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: respData) as? [String: Any])
         let result = try XCTUnwrap(obj["result"] as? [String: Any])
         let tools = try XCTUnwrap(result["tools"] as? [[String: Any]])
@@ -21,7 +22,8 @@ final class Tier2Tests: XCTestCase {
     ) async throws -> (isError: Bool, text: String) {
         let payload = #"{"jsonrpc":"2.0","id":\#(id),"method":"tools/call","params":{"name":"\#(name)","arguments":\#(argumentsJSON)}}"#
         let reqData = try XCTUnwrap(payload.data(using: .utf8))
-        let respData = try XCTUnwrap(await JarvisMCPServer.handleJSONRPCRequest(reqData))
+        let rawResp = await JarvisMCPServer.handleJSONRPCRequest(reqData)
+        let respData = try XCTUnwrap(rawResp)
         let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: respData) as? [String: Any])
         let result = try XCTUnwrap(obj["result"] as? [String: Any])
         let isError = (result["isError"] as? Bool) ?? false
