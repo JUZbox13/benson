@@ -407,7 +407,7 @@ public struct SettingsView: View {
             } else {
                 Picker("Provider", selection: $appState.providerChoice) {
                     Text("Anthropic (Recommended)").tag(LLMProviderChoice.anthropic)
-                    Text("OpenAI (Experimental)").tag(LLMProviderChoice.openAI)
+                    Text("OpenAI").tag(LLMProviderChoice.openAI)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -425,14 +425,11 @@ public struct SettingsView: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(Color.primary.opacity(0.07), in: Capsule())
-                        Text("Experimental")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.orange)
                         Spacer()
                     }
-                    Text("Tuned for Claude Haiku 5.5; OpenAI may miss more clicks.")
+                    Text("Benson is tuned best for Claude Haiku 5.5.")
                         .font(.caption2)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.secondary)
                     keyRow(
                         label: "OpenAI",
                         placeholder: "sk-...",

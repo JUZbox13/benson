@@ -555,7 +555,7 @@ private struct OnboardingRootView: View {
         VStack(alignment: .leading, spacing: 0) {
             stepHeader(
                 title: "Connect a model",
-                subtitle: "Tuned for Claude Haiku 5.5. OpenAI and local models are experimental."
+                subtitle: "Tuned best for Claude Haiku 5.5. Local models are experimental."
             )
             .padding(.top, 22)
 
@@ -606,7 +606,7 @@ private struct OnboardingRootView: View {
                 let placeholder = provider == .anthropic ? "sk-ant-api03-..." : "sk-proj-..."
                 let modelHint = provider == .anthropic
                     ? "Recommended. Benson is tuned for Claude Haiku 5.5."
-                    : "Experimental. Uses GPT-6 Luna; Benson is tuned for Claude Haiku 5.5 and may miss more clicks on OpenAI."
+                    : "Uses GPT-6 Luna. Benson is tuned best for Claude Haiku 5.5."
                 VStack(alignment: .leading, spacing: 8) {
                     Text("\(provider.rawValue) API key")
                         .font(.system(size: 12, weight: .medium))
@@ -653,7 +653,7 @@ private struct OnboardingRootView: View {
 
                     Text(modelHint)
                         .font(.system(size: 12))
-                        .foregroundStyle(provider == .openAI ? Color.orange : p.textTertiary)
+                        .foregroundStyle(p.textTertiary)
                         .padding(.top, 2)
                 }
                 .padding(.top, 22)

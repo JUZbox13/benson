@@ -274,9 +274,10 @@ public final class InputInjector: @unchecked Sendable {
 
     /// Registers the Notch Command Bar hotkey via Carbon `RegisterEventHotKey` so it works globally
     /// without requiring macOS Input Monitoring permission and consumes the keystroke cleanly.
-    private func registerCarbonNotchHotKey(_ hotkey: NotchBarHotkey) {
+    private func registerCarbonNotchHotKey(_: NotchBarHotkey) {
         let work: @Sendable () -> Void = { [weak self] in
             guard let self else { return }
+            let latestHotkey = self.tapState.withLock { $0.notchHotkey }
             self.lifecycleLock.lock()
             if let existing = self.carbonNotchHotKeyRef {
                 UnregisterEventHotKey(existing)
@@ -322,7 +323,13 @@ public final class InputInjector: @unchecked Sendable {
                 }
             }
 
-            let spec = Self.carbonHotKeySpec(for: hotkey)
+            guard self.carbonHotKeyHandler != nil else {
+                self.lifecycleLock.unlock()
+                self.tapState.withLock { $0.carbonNotchHotkeyActive = false }
+                return
+            }
+
+            let spec = Self.carbonHotKeySpec(for: latestHotkey)
             let hkID = EventHotKeyID(signature: Self.carbonHotKeySignature, id: Self.carbonNotchHotKeyID)
             var ref: EventHotKeyRef?
             let regStatus = RegisterEventHotKey(
