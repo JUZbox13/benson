@@ -1740,6 +1740,10 @@ public final class JarvisOrchestrator {
         var observeOnlyStreak: Int = 0
         var needsRepetitionRecovery: Bool = false
         var isObserveStallRecovery: Bool = false
+        var recoveryBumpCount: Int = 0
+        var boostTurnsRemaining: Int = 0
+        var consecutiveFailedTurns: Int = 0
+        var wasStuckTurn: Bool = false
         var turn = 0
         let maxTurns = 30
         var lastUnsentSay: String? = nil
@@ -1881,11 +1885,27 @@ public final class JarvisOrchestrator {
                 frame = reuse.frame
                 lastFrame = reuse.frame
 
+                let stuckNow = needsRepetitionRecovery || unchangedScreenStreak >= 2 || consecutiveFailedTurns >= 2
+                if needsRepetitionRecovery || (stuckNow && !wasStuckTurn) {
+                    recoveryBumpCount += 1
+                }
+                if stuckNow {
+                    boostTurnsRemaining = Swift.max(boostTurnsRemaining, 2)
+                }
+                let activeRecovery = stuckNow || boostTurnsRemaining > 0
                 let effectiveEffort = Self.effectiveEffortForTurn(
                     configured: state.reasoningEffort,
-                    repetitionRecovery: needsRepetitionRecovery,
-                    autoEffortBump: state.autoEffortBump
+                    repetitionRecovery: activeRecovery,
+                    autoEffortBump: state.autoEffortBump,
+                    unchangedStreak: unchangedScreenStreak,
+                    recoveryCount: recoveryBumpCount
                 )
+                if state.autoEffortBump && effectiveEffort != state.reasoningEffort
+                    && (needsRepetitionRecovery || unchangedScreenStreak == 3 || (stuckNow && !wasStuckTurn)) {
+                    state.appendLog("Auto-boost effort: \(effectiveEffort.displayName) (stuck recovery)")
+                }
+                if boostTurnsRemaining > 0 { boostTurnsRemaining -= 1 }
+                wasStuckTurn = stuckNow
                 needsRepetitionRecovery = false
                 isObserveStallRecovery = false
 
@@ -2323,7 +2343,7 @@ public final class JarvisOrchestrator {
                     }
                 }
 
-                // Safe recovery: inject 1-turn hint and bump ONLY this single turn's effort (.low -> .medium)
+                // Safe recovery: inject hint on repetition and temporarily boost effort (Medium, then High if still stuck) without switching models
                 let repetitionHint: String?
                 if needsRepetitionRecovery {
                     repetitionHint = isObserveStallRecovery
@@ -2332,19 +2352,29 @@ public final class JarvisOrchestrator {
                 } else {
                     repetitionHint = nil
                 }
+                let stuckNow = needsRepetitionRecovery || unchangedScreenStreak >= 2 || consecutiveFailedTurns >= 2
+                if needsRepetitionRecovery || (stuckNow && !wasStuckTurn) {
+                    recoveryBumpCount += 1
+                }
+                if stuckNow {
+                    boostTurnsRemaining = Swift.max(boostTurnsRemaining, 2)
+                }
+                let activeRecovery = stuckNow || boostTurnsRemaining > 0
                 let effectiveEffort = Self.effectiveEffortForTurn(
                     configured: state.reasoningEffort,
-                    repetitionRecovery: needsRepetitionRecovery,
-                    autoEffortBump: state.autoEffortBump
+                    repetitionRecovery: activeRecovery,
+                    autoEffortBump: state.autoEffortBump,
+                    unchangedStreak: unchangedScreenStreak,
+                    recoveryCount: recoveryBumpCount
                 )
-                if needsRepetitionRecovery && state.autoEffortBump {
-                    state.appendLog("Repetition breaker: 1-turn recovery bump to \(effectiveEffort.displayName)")
-                    needsRepetitionRecovery = false
-                    isObserveStallRecovery = false
-                } else if needsRepetitionRecovery {
-                    needsRepetitionRecovery = false
-                    isObserveStallRecovery = false
+                if state.autoEffortBump && effectiveEffort != state.reasoningEffort
+                    && (needsRepetitionRecovery || unchangedScreenStreak == 3 || (stuckNow && !wasStuckTurn)) {
+                    state.appendLog("Auto-boost effort: \(effectiveEffort.displayName) (stuck recovery)")
                 }
+                if boostTurnsRemaining > 0 { boostTurnsRemaining -= 1 }
+                wasStuckTurn = stuckNow
+                needsRepetitionRecovery = false
+                isObserveStallRecovery = false
 
                 var extraUntrusted: [String] = []
                 if turn == 1 {
@@ -2889,6 +2919,8 @@ public final class JarvisOrchestrator {
                 lastSingleClickPoint = nil
                 repeatActionStreak = 0
             }
+
+            consecutiveFailedTurns = anyActionFailed ? (consecutiveFailedTurns + 1) : 0
 
             // Observe-Before-Done Guard:
             // - ALWAYS observe next turn after output-producing tools (`web_search`, `fetch_url`, `cdp_eval`, `shell`, `applescript`),
@@ -6339,14 +6371,24 @@ public final class JarvisOrchestrator {
         }.joined(separator: "|")
     }
 
-    /// Safe 1-turn recovery effort bump: ONLY bumps `.lowest`/`.low` -> `.medium` on a repetition recovery turn
-    /// (when `autoEffortBump` is enabled), leaving user-chosen higher levels untouched and auto-returning next turn!
+    /// Safe recovery effort bump (stays on the same model when `autoEffortBump` is enabled):
+    /// bumps `.lowest`/`.low` -> `.medium` on first stall (repetition or `unchangedStreak >= 2`),
+    /// and steps up to `.high` when stuck repeatedly (`recoveryCount >= 2` or `unchangedStreak >= 3`),
+    /// leaving higher user-chosen levels untouched.
     public nonisolated static func effectiveEffortForTurn(
         configured: ReasoningEffortLevel,
         repetitionRecovery: Bool,
-        autoEffortBump: Bool = true
+        autoEffortBump: Bool = true,
+        unchangedStreak: Int = 0,
+        recoveryCount: Int = 0
     ) -> ReasoningEffortLevel {
-        guard repetitionRecovery, autoEffortBump else { return configured }
+        guard autoEffortBump, repetitionRecovery || unchangedStreak >= 2 else { return configured }
+        if recoveryCount >= 2 || unchangedStreak >= 3 {
+            switch configured {
+            case .lowest, .low, .medium: return .high
+            case .high, .max: return configured
+            }
+        }
         switch configured {
         case .lowest, .low: return .medium
         case .medium, .high, .max: return configured

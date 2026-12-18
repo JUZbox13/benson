@@ -266,4 +266,13 @@ final class Tier2Tests: XCTestCase {
         XCTAssertTrue(JarvisOrchestrator.looksLikeClarificationOrWait("Let me know which option to open."))
         XCTAssertFalse(JarvisOrchestrator.looksLikeClarificationOrWait("Opened YouTube."))
     }
+
+    func testV052EffectiveEffortAutoBoost() {
+        XCTAssertEqual(JarvisOrchestrator.effectiveEffortForTurn(configured: .lowest, repetitionRecovery: false), .lowest)
+        XCTAssertEqual(JarvisOrchestrator.effectiveEffortForTurn(configured: .lowest, repetitionRecovery: false, unchangedStreak: 2), .medium)
+        XCTAssertEqual(JarvisOrchestrator.effectiveEffortForTurn(configured: .lowest, repetitionRecovery: true, recoveryCount: 2), .high)
+        XCTAssertEqual(JarvisOrchestrator.effectiveEffortForTurn(configured: .medium, repetitionRecovery: false, unchangedStreak: 3), .high)
+        XCTAssertEqual(JarvisOrchestrator.effectiveEffortForTurn(configured: .max, repetitionRecovery: true, unchangedStreak: 4, recoveryCount: 3), .max)
+        XCTAssertEqual(JarvisOrchestrator.effectiveEffortForTurn(configured: .lowest, repetitionRecovery: true, autoEffortBump: false, unchangedStreak: 4, recoveryCount: 3), .lowest)
+    }
 }
