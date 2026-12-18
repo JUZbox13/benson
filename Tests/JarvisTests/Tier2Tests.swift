@@ -275,4 +275,23 @@ final class Tier2Tests: XCTestCase {
         XCTAssertEqual(JarvisOrchestrator.effectiveEffortForTurn(configured: .max, repetitionRecovery: true, unchangedStreak: 4, recoveryCount: 3), .max)
         XCTAssertEqual(JarvisOrchestrator.effectiveEffortForTurn(configured: .lowest, repetitionRecovery: true, autoEffortBump: false, unchangedStreak: 4, recoveryCount: 3), .lowest)
     }
+
+    func testV053UnanchoredReplyAvoidsFocusedArea() {
+        let screen = CGSize(width: 1512, height: 982)
+        let card = CGSize(width: 350, height: 160)
+        let centered = HUDCanvasView.unanchoredReplyCenter(avoidRectLocal: nil, cardSize: card, screenSize: screen, notchHeight: 32, desiredTop: 120)
+        XCTAssertEqual(centered.x, screen.width * 0.5, accuracy: 0.5)
+
+        let composeModal = CGRect(x: 455, y: 155, width: 600, height: 335)
+        let dodgedRight = HUDCanvasView.unanchoredReplyCenter(avoidRectLocal: composeModal, cardSize: card, screenSize: screen, notchHeight: 32, desiredTop: 120)
+        XCTAssertGreaterThan(dodgedRight.x - card.width * 0.5, composeModal.maxX)
+
+        let rightModal = CGRect(x: 760, y: 155, width: 700, height: 360)
+        let dodgedLeft = HUDCanvasView.unanchoredReplyCenter(avoidRectLocal: rightModal, cardSize: card, screenSize: screen, notchHeight: 32, desiredTop: 120)
+        XCTAssertLessThan(dodgedLeft.x + card.width * 0.5, rightModal.minX)
+
+        let fullPage = CGRect(x: 0, y: 80, width: 1512, height: 880)
+        let staysCentered = HUDCanvasView.unanchoredReplyCenter(avoidRectLocal: fullPage, cardSize: card, screenSize: screen, notchHeight: 32, desiredTop: 120)
+        XCTAssertEqual(staysCentered.x, screen.width * 0.5, accuracy: 0.5)
+    }
 }

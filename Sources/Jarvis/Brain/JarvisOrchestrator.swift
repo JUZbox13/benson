@@ -1725,6 +1725,7 @@ public final class JarvisOrchestrator {
         var forceDeep = shouldStartWithDeep(command: command)
         var lastFrame: CapturedFrame?
         var lastClickGlobalPoint: CGPoint?
+        var lastActionGlobalPoint: CGPoint? = nil
         var lastClickROIUnchanged = false
         var lastSingleClickPoint: (op: String, pt: CGPoint)? = nil
         var pendingEscalationReuse: (desktop: DesktopContextSnapshot, cdpInfo: String?, frame: CapturedFrame?)? = nil
@@ -2449,6 +2450,9 @@ public final class JarvisOrchestrator {
                 // Capture preActionHash BEFORE any streamed action runs so settle detection compares true pre vs post!
                 preActionHash = ScreenVisionEngine.shared.currentRingHash()
                 let streamReplyAnchor: CGPoint? = (turn == 1 && Self.looksLikeCursorThisCommand(command)) ? cursorPt : nil
+                let streamReplyAvoidRect: CGRect? = streamReplyAnchor == nil
+                    ? Self.resolveReplyAvoidRect(focusedLive: nil, desktop: desktop, lastPoint: lastActionGlobalPoint)
+                    : nil
                 let streamRunner = LiveStreamBatchRunner(
                     orchestrator: self,
                     taskID: taskID,
@@ -2480,7 +2484,7 @@ public final class JarvisOrchestrator {
                                     Task { @MainActor [weak self] in
                                         guard let self, self.isTaskStillCurrent(taskID), !sayGate.isBlocked else { return }
                                         if AppState.shared.pendingConfirmation == nil {
-                                            AppState.shared.updateStreamingReply(snapshot, anchor: streamReplyAnchor)
+                                            AppState.shared.updateStreamingReply(snapshot, anchor: streamReplyAnchor, avoidRect: streamReplyAvoidRect)
                                         }
                                     }
                                 }
@@ -2543,7 +2547,7 @@ public final class JarvisOrchestrator {
                     state.phase = .thinking
                     StatusPillController.shared.syncNow(appState: state)
                     if let bufferedSay = sayGate.resumeAfterTriage(), state.pendingConfirmation == nil {
-                        state.updateStreamingReply(bufferedSay, anchor: streamReplyAnchor)
+                        state.updateStreamingReply(bufferedSay, anchor: streamReplyAnchor, avoidRect: streamReplyAvoidRect)
                     }
                     specBridge.promote { step in
                         streamRunner.yield(step)
@@ -2605,7 +2609,7 @@ public final class JarvisOrchestrator {
                                 Task { @MainActor [weak self] in
                                     guard let self, self.isTaskStillCurrent(taskID), !sayGate.isBlocked else { return }
                                     if AppState.shared.pendingConfirmation == nil {
-                                        AppState.shared.updateStreamingReply(snapshot, anchor: streamReplyAnchor)
+                                        AppState.shared.updateStreamingReply(snapshot, anchor: streamReplyAnchor, avoidRect: streamReplyAvoidRect)
                                     }
                                 }
                             }
@@ -2844,6 +2848,9 @@ public final class JarvisOrchestrator {
                 return
             }
 
+            if let pt = lastClickGlobalPoint {
+                lastActionGlobalPoint = pt
+            }
             // Typing, keys, hotkeys, scrolling, or navigation are NOT missed clicks — reset coarse-dHash click streak
             // so typing short text in a narrow chat box never falsely tells the model "screen pixels did not change"!
             let nonClickStateMutatingOps: Set<String> = [
@@ -2982,8 +2989,18 @@ public final class JarvisOrchestrator {
                         }
                         return nil
                     }()
+                    let replyAvoidRect: CGRect? = replyAnchor == nil
+                        ? Self.resolveReplyAvoidRect(
+                            focusedLive: AccessibilityEngine.shared.focusedElementFrame(
+                                excludedAppNames: state.excludedAppNameSet(),
+                                privacyShieldEnabled: privacyEnabled
+                            ),
+                            desktop: desktop,
+                            lastPoint: lastActionGlobalPoint
+                        )
+                        : nil
                     let hideAfter: Double = Self.looksLikeClarificationOrWait(say) ? 20.0 : 6.0
-                    state.showReply(say, autoHideAfter: hideAfter, anchor: replyAnchor)
+                    state.showReply(say, autoHideAfter: hideAfter, anchor: replyAnchor, avoidRect: replyAvoidRect)
                 } else {
                     if let say = plan.say?.trimmingCharacters(in: .whitespacesAndNewlines), !say.isEmpty {
                         state.appendLog("Jarvis (hidden): \(Self.trimDrawingLabel(say, maxLength: 120))")
@@ -3055,9 +3072,40 @@ public final class JarvisOrchestrator {
                 let safeFallback = state.enablePrivacyShield ? PrivacyRedactor.redactText(fallback) : fallback
                 sessionMessages.append(ConversationMessage(role: .assistant, text: "Replied: \(safeFallback)"))
                 state.appendLog("Jarvis: \(fallback)")
-                state.showReply(fallback, autoHideAfter: 16.0)
+                let fallbackAvoid = Self.resolveReplyAvoidRect(
+                    focusedLive: AccessibilityEngine.shared.focusedElementFrame(
+                        excludedAppNames: state.excludedAppNameSet(),
+                        privacyShieldEnabled: state.enablePrivacyShield
+                    ),
+                    desktop: nil,
+                    lastPoint: lastActionGlobalPoint
+                )
+                state.showReply(fallback, autoHideAfter: 16.0, avoidRect: fallbackAvoid)
             }
         }
+    }
+
+    private nonisolated static func resolveReplyAvoidRect(
+        focusedLive: CGRect?,
+        desktop: DesktopContextSnapshot?,
+        lastPoint: CGPoint?
+    ) -> CGRect? {
+        let screenW = max(1, desktop?.screenSize.width ?? 1440)
+        let screenH = max(1, desktop?.screenSize.height ?? 900)
+        func isCompact(_ r: CGRect) -> Bool {
+            r.width >= 16 && r.height >= 12 && !(r.width > screenW * 0.72 && r.height > screenH * 0.72)
+        }
+        if let focusedLive, isCompact(focusedLive) {
+            return focusedLive
+        }
+        if let el = desktop?.elements.first(where: \.isFocused) {
+            let r = CGRect(x: CGFloat(el.x), y: CGFloat(el.y), width: CGFloat(el.w), height: CGFloat(el.h))
+            if isCompact(r) { return r }
+        }
+        if let pt = lastPoint, pt.x.isFinite, pt.y.isFinite {
+            return CGRect(x: pt.x - 100, y: pt.y - 60, width: 200, height: 120)
+        }
+        return nil
     }
 
     // MARK: - Rolling Session Compaction & Screenshot Pruning (Testable)

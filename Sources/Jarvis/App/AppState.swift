@@ -432,6 +432,8 @@ public final class AppState: ObservableObject {
     @Published public var replyText: String? = nil
     /// Optional global macOS top-left coordinate to anchor the reply card beside a drawing or target.
     @Published public var replyAnchorPoint: CGPoint? = nil
+    /// Optional global macOS top-left rect (focused input, modal, or last target) the unanchored reply card should avoid covering.
+    @Published public var replyAvoidRect: CGRect? = nil
     /// True when the screen region behind the reply card is dark (inverts to crisp white card with black text).
     @Published public var replyUseLightSurface: Bool = false
     /// True while `replyText` is actively receiving live SSE deltas (prevents resetting the typewriter reveal).
@@ -944,7 +946,7 @@ public final class AppState: ObservableObject {
     }
 
     /// Incrementally update the reply card while SSE tokens stream in (no TTS, no auto-hide until finalized).
-    public func updateStreamingReply(_ text: String, anchor: CGPoint? = nil) {
+    public func updateStreamingReply(_ text: String, anchor: CGPoint? = nil, avoidRect: CGRect? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if replyText == nil || !isReplyStreaming {
@@ -954,6 +956,9 @@ public final class AppState: ObservableObject {
             } else {
                 self.replyUseLightSurface = (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
             }
+            self.replyAvoidRect = avoidRect
+        } else if let avoidRect {
+            self.replyAvoidRect = avoidRect
         }
         replyHideTask?.cancel()
         replyHideTask = nil
@@ -1003,6 +1008,7 @@ public final class AppState: ObservableObject {
             if self.pendingConfirmation == nil && !self.isReplyHoverPaused {
                 self.replyText = nil
                 self.replyAnchorPoint = nil
+                self.replyAvoidRect = nil
                 self.replyActionLabel = nil
                 self.replyAction = nil
             }
@@ -1138,6 +1144,7 @@ public final class AppState: ObservableObject {
         autoHideAfter seconds: Double? = 6.0,
         speak: Bool = true,
         anchor: CGPoint? = nil,
+        avoidRect: CGRect? = nil,
         actionLabel: String? = nil,
         action: (@MainActor () -> Void)? = nil
     ) {
@@ -1152,6 +1159,7 @@ public final class AppState: ObservableObject {
         let cleanedActionLabel = actionLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasValidAction = (cleanedActionLabel?.isEmpty == false) && action != nil
         self.replyAnchorPoint = anchor
+        self.replyAvoidRect = avoidRect
         self.replyActionLabel = hasValidAction ? cleanedActionLabel : nil
         self.replyAction = hasValidAction ? action : nil
         self.isReplyStreaming = false
@@ -1189,6 +1197,7 @@ public final class AppState: ObservableObject {
         isReplyStreaming = false
         replyText = nil
         replyAnchorPoint = nil
+        replyAvoidRect = nil
         replyActionLabel = nil
         replyAction = nil
         DarianTTSPlayer.shared.stop()

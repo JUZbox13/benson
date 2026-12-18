@@ -94,8 +94,10 @@ public final class HUDOverlayController {
         // so text-only replies never wake a full-screen 5K backing store or block clicks elsewhere.
         appState.$drawings
             .combineLatest(appState.$replyText, appState.$replyAnchorPoint, appState.$pendingConfirmation)
+            .combineLatest(appState.$replyAvoidRect)
             .combineLatest(GuideModeController.shared.$activeSteps, GuideModeController.shared.$currentStepIndex)
-            .sink { [weak self] replyState, steps, stepIdx in
+            .sink { [weak self] combinedReply, steps, stepIdx in
+                let (replyState, replyAvoidRect) = combinedReply
                 let (drawings, replyText, replyAnchor, pendingConfirm) = replyState
                 let guideActive = !steps.isEmpty && stepIdx >= 0 && stepIdx < steps.count
                 self?.syncReplyPanel(
@@ -103,6 +105,7 @@ public final class HUDOverlayController {
                     drawings: drawings,
                     replyText: replyText,
                     replyAnchor: replyAnchor,
+                    replyAvoidRect: replyAvoidRect,
                     pendingConfirm: pendingConfirm,
                     guideActive: guideActive
                 )
@@ -464,6 +467,7 @@ public final class HUDOverlayController {
             drawings: appState.drawings,
             replyText: appState.replyText,
             replyAnchor: appState.replyAnchorPoint,
+            replyAvoidRect: appState.replyAvoidRect,
             pendingConfirm: appState.pendingConfirmation,
             guideActive: GuideModeController.shared.isActive
         )
@@ -503,6 +507,7 @@ public final class HUDOverlayController {
         drawings: [HUDDrawing],
         replyText: String?,
         replyAnchor: CGPoint?,
+        replyAvoidRect: CGRect? = nil,
         pendingConfirm: PendingConfirmation?,
         guideActive: Bool
     ) {
@@ -514,6 +519,10 @@ public final class HUDOverlayController {
                let match = panels.first(where: { $0.cgFrame.contains(anchor) }) {
                 targetEntry = match
                 isAnchoredOnTarget = true
+            } else if replyAnchor == nil,
+                      let avoid = replyAvoidRect,
+                      let match = panels.first(where: { $0.cgFrame.intersects(avoid) }) {
+                targetEntry = match
             } else if HUDCanvasView.shouldShowBottomCenterFallback(
                 anchor: replyAnchor,
                 allScreenFrames: panels.map(\.cgFrame),
@@ -578,10 +587,22 @@ public final class HUDOverlayController {
                 statusWidgetActive: statusActive,
                 hasBackgroundPiP: appState.backgroundPiPThumbnail != nil
             )
-            let minTop = max(entry.notchHeight, 26) + 20
-            let maxTop = max(minTop, entry.cgFrame.height - HUDCanvasView.replyBottomSafe - cardSize.height)
-            let localTop = min(desiredTop, maxTop)
-            localCenter = CGPoint(x: entry.cgFrame.width * 0.5, y: localTop + cardSize.height * 0.5)
+            let avoidLocal: CGRect? = replyAvoidRect.flatMap { rect in
+                let local = CGRect(
+                    x: rect.minX - entry.cgFrame.minX,
+                    y: rect.minY - entry.cgFrame.minY,
+                    width: rect.width,
+                    height: rect.height
+                )
+                return local.intersects(CGRect(origin: .zero, size: entry.cgFrame.size)) ? local : nil
+            }
+            localCenter = HUDCanvasView.unanchoredReplyCenter(
+                avoidRectLocal: avoidLocal,
+                cardSize: cardSize,
+                screenSize: entry.cgFrame.size,
+                notchHeight: entry.notchHeight,
+                desiredTop: desiredTop
+            )
         }
 
         let primaryH = primaryScreenHeight > 0
@@ -1215,6 +1236,81 @@ public struct HUDCanvasView: View {
         let clampedX = min(max(preferredX, minX), maxX)
         let clampedY = min(max(anchorLocal.y, minY), maxY)
         return CGPoint(x: clampedX, y: clampedY)
+    }
+
+    /// Picks a screen-local center for an unanchored reply card: keeps top-center below the status pill
+    /// when clear, otherwise shifts beside or away from `avoidRectLocal` (focused input, modal, or last target).
+    public nonisolated static func unanchoredReplyCenter(
+        avoidRectLocal: CGRect?,
+        cardSize: CGSize,
+        screenSize: CGSize,
+        notchHeight: CGFloat,
+        desiredTop: CGFloat
+    ) -> CGPoint {
+        let w = max(1, screenSize.width)
+        let h = max(1, screenSize.height)
+        let sidePad: CGFloat = 16
+        let edgeTop = max(notchHeight, 26) + 20
+        let effectiveW = cardSize.width > 0 ? cardSize.width : 350
+        let effectiveH = cardSize.height > 0 ? cardSize.height : 96
+        let halfW = effectiveW * 0.5
+        let halfH = effectiveH * 0.5
+        let minX = min(w * 0.5, halfW + sidePad)
+        let maxX = max(w * 0.5, w - halfW - sidePad)
+        let maxTop = max(edgeTop, h - replyBottomSafe - effectiveH)
+        let centerMinY = min(desiredTop, maxTop) + halfH
+        let cornerMinY = min(max(edgeTop + 56, desiredTop), maxTop) + halfH
+        let maxY = max(edgeTop + halfH, h - replyBottomSafe - halfH)
+
+        let topCenter = CGPoint(x: w * 0.5, y: centerMinY)
+        guard let rawAvoid = avoidRectLocal, !rawAvoid.isNull, !rawAvoid.isEmpty else {
+            return topCenter
+        }
+        // Ignore full-page containers (e.g. AXWebArea / whole editor window) so the entire screen isn't treated as blocked.
+        if rawAvoid.width > w * 0.72 && rawAvoid.height > h * 0.72 {
+            return topCenter
+        }
+        // Pad above and horizontally so a card stays clear of labels, toolbars, and modal headers.
+        let avoid = CGRect(
+            x: rawAvoid.minX - 48,
+            y: rawAvoid.minY - 96,
+            width: rawAvoid.width + 96,
+            height: rawAvoid.height + 144
+        )
+
+        func cardRect(at c: CGPoint) -> CGRect {
+            CGRect(x: c.x - halfW, y: c.y - halfH, width: effectiveW, height: effectiveH)
+        }
+        if !cardRect(at: topCenter).intersects(avoid) {
+            return topCenter
+        }
+
+        let midY = min(max(rawAvoid.midY, cornerMinY), maxY)
+        let candidates: [CGPoint] = [
+            CGPoint(x: maxX, y: midY),           // right of active region
+            CGPoint(x: minX, y: midY),           // left of active region
+            CGPoint(x: maxX, y: cornerMinY),     // top-right
+            CGPoint(x: minX, y: cornerMinY),     // top-left
+            CGPoint(x: maxX, y: maxY),           // bottom-right
+            CGPoint(x: minX, y: maxY),           // bottom-left
+            CGPoint(x: w * 0.5, y: maxY),        // bottom-center
+            topCenter
+        ]
+
+        var best = topCenter
+        var bestArea = CGFloat.greatestFiniteMagnitude
+        for cand in candidates {
+            let inter = cardRect(at: cand).intersection(avoid)
+            let area = inter.isNull ? 0 : (inter.width * inter.height)
+            if area <= 0.5 {
+                return cand
+            }
+            if area < bestArea {
+                bestArea = area
+                best = cand
+            }
+        }
+        return best
     }
 
     private var drawingsForThisScreen: [HUDDrawing] {
