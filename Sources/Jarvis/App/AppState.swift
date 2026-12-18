@@ -666,6 +666,9 @@ public final class AppState: ObservableObject {
     @Published public var customModelID: String {
         didSet { UserDefaults.standard.set(customModelID, forKey: "jarvis.custom.modelID") }
     }
+    @Published public var customCoordinateSpace: CoordinateSpace {
+        didSet { UserDefaults.standard.set(customCoordinateSpace.rawValue, forKey: "jarvis.custom.coordinateSpace") }
+    }
 
     // Keychain presence flags (actual secrets stay strictly in Keychain)
     @Published public var hasOpenAIKey: Bool = false
@@ -737,6 +740,7 @@ public final class AppState: ObservableObject {
         self.anthropicDeepModel = "claude-haiku-5-5"
         self.customBaseURL = defaults.string(forKey: "jarvis.custom.baseURL") ?? "https://openrouter.ai/api/v1"
         self.customModelID = defaults.string(forKey: "jarvis.custom.modelID") ?? "anthropic/claude-haiku-5-5"
+        self.customCoordinateSpace = CoordinateSpace(rawValue: defaults.string(forKey: "jarvis.custom.coordinateSpace") ?? "") ?? .auto
 
         let hasV2 = ParakeetLocalSTT.isModelDownloaded(.englishV2)
         let hasUltra = ParakeetLocalSTT.isModelDownloaded(.multilingualUltra)

@@ -178,6 +178,63 @@ public struct CapturedFrame: Sendable {
             Double(logicalBounds.height / encodedSize.height)
         )
     }
+
+    public func toLogicalPoint(modelX: Double, modelY: Double, space: CoordinateSpace) -> CGPoint {
+        guard encodedSize.width > 0, encodedSize.height > 0 else {
+            return toLogicalPoint(imageX: modelX, imageY: modelY)
+        }
+        switch space {
+        case .normalized1000:
+            return toLogicalPoint(
+                imageX: (modelX / 1000.0) * Double(encodedSize.width),
+                imageY: (modelY / 1000.0) * Double(encodedSize.height)
+            )
+        case .normalized1:
+            return toLogicalPoint(
+                imageX: modelX * Double(encodedSize.width),
+                imageY: modelY * Double(encodedSize.height)
+            )
+        case .auto, .pixels:
+            return toLogicalPoint(imageX: modelX, imageY: modelY)
+        }
+    }
+
+    public func toModelPoint(imagePoint: CGPoint, space: CoordinateSpace) -> CGPoint {
+        guard encodedSize.width > 0, encodedSize.height > 0 else { return imagePoint }
+        switch space {
+        case .normalized1000:
+            return CGPoint(
+                x: (imagePoint.x / encodedSize.width) * 1000.0,
+                y: (imagePoint.y / encodedSize.height) * 1000.0
+            )
+        case .normalized1:
+            return CGPoint(
+                x: imagePoint.x / encodedSize.width,
+                y: imagePoint.y / encodedSize.height
+            )
+        case .auto, .pixels:
+            return imagePoint
+        }
+    }
+
+    public func modelScaleFactors(space: CoordinateSpace) -> (sx: Double, sy: Double) {
+        switch space {
+        case .normalized1000:
+            return (Double(logicalBounds.width) / 1000.0, Double(logicalBounds.height) / 1000.0)
+        case .normalized1:
+            return (Double(logicalBounds.width), Double(logicalBounds.height))
+        case .auto, .pixels:
+            return scaleFactors()
+        }
+    }
+
+    public func promptCoordinateSize(space: CoordinateSpace) -> CGSize {
+        switch space {
+        case .normalized1000: return CGSize(width: 1000, height: 1000)
+        case .normalized1: return CGSize(width: 1, height: 1)
+        case .auto, .pixels: return encodedSize
+        }
+    }
 }
 
 public struct OCRHit: Sendable {

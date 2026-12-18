@@ -306,6 +306,7 @@ public final class JarvisOrchestrator {
     private struct ActiveSpeculativeDraft {
         let normalizedCmd: String
         let fromOpenSession: Bool
+        let coordinateSpace: CoordinateSpace
         let bridge: SpeculativeStreamBridge
         let perceptionTask: Task<SpeculativePerceptionBundle?, Never>
         let llmTask: Task<SpeculativeDraftOutcome?, Never>
@@ -947,7 +948,8 @@ public final class JarvisOrchestrator {
                 backgroundMode: bgMode,
                 privacyEnabled: privacyEnabled,
                 extraUntrustedContext: extraUntrusted,
-                memorySnippet: memorySnippet
+                memorySnippet: memorySnippet,
+                coordinateSpace: route.coordinateSpace
             )
 
             return SpeculativePerceptionBundle(
@@ -1004,6 +1006,7 @@ public final class JarvisOrchestrator {
         speculativeDraft = ActiveSpeculativeDraft(
             normalizedCmd: norm,
             fromOpenSession: fromOpenSession,
+            coordinateSpace: route.coordinateSpace,
             bridge: bridge,
             perceptionTask: perceptionTask,
             llmTask: llmTask
@@ -1559,12 +1562,13 @@ public final class JarvisOrchestrator {
         frame: CapturedFrame?,
         privacyEnabled: Bool,
         excludedApps: Set<String>,
-        taskID: UUID
+        taskID: UUID,
+        coordinateSpace: CoordinateSpace = .pixels
     ) async {
         guard !planAnns.isEmpty else { return }
         let state = AppState.shared
         state.clearEphemeralDrawings()
-        let pairs = mapDrawingPairs(planAnns, frame: frame)
+        let pairs = mapDrawingPairs(planAnns, frame: frame, coordinateSpace: coordinateSpace)
         let snapped = await snapDrawingsToOCR(pairs, frame: frame, privacyEnabled: privacyEnabled, excludedApps: excludedApps)
         guard isTaskStillCurrent(taskID) else { return }
         state.addDrawings(snapped, defaultFadeSeconds: 8.0)
@@ -1727,6 +1731,7 @@ public final class JarvisOrchestrator {
         var lastClickGlobalPoint: CGPoint?
         var lastActionGlobalPoint: CGPoint? = nil
         var lastClickROIUnchanged = false
+        var roiUnchangedDoneRetries = 0
         var lastSingleClickPoint: (op: String, pt: CGPoint)? = nil
         var pendingEscalationReuse: (desktop: DesktopContextSnapshot, cdpInfo: String?, frame: CapturedFrame?)? = nil
         var lastTurnEligibleForUnchangedSkip = false
@@ -1792,7 +1797,11 @@ public final class JarvisOrchestrator {
 
             var promotedDraftOutcome: SpeculativeDraftOutcome? = nil
             if turn == 1, let draft = matchingDraft {
-                if let perception = await draft.perceptionTask.value {
+                if draft.coordinateSpace != route.coordinateSpace {
+                    draft.bridge.cancel()
+                    draft.perceptionTask.cancel()
+                    draft.llmTask.cancel()
+                } else if let perception = await draft.perceptionTask.value {
                     guard isTaskStillCurrent(taskID) else {
                         draft.bridge.cancel()
                         draft.llmTask.cancel()
@@ -1810,7 +1819,8 @@ public final class JarvisOrchestrator {
                             taskID: taskID,
                             frame: perception.frame,
                             initialFrontmostApp: perception.desktop.appName,
-                            initialFrontmostBundleID: perception.desktop.bundleID
+                            initialFrontmostBundleID: perception.desktop.bundleID,
+                            coordinateSpace: route.coordinateSpace
                         )
                         activeStreamRunner = runner
                         draftStreamRunner = runner
@@ -1929,7 +1939,8 @@ public final class JarvisOrchestrator {
                     repetitionHint: nil,
                     shellAllowed: state.enableShellAndAppleScript,
                     backgroundMode: state.backgroundModeEnabled,
-                    privacyEnabled: privacyEnabled
+                    privacyEnabled: privacyEnabled,
+                    coordinateSpace: route.coordinateSpace
                 )
 
                 sessionMessages.append(ConversationMessage(
@@ -1959,7 +1970,8 @@ public final class JarvisOrchestrator {
                     taskID: taskID,
                     frame: lastFrame,
                     initialFrontmostApp: desktop.appName,
-                    initialFrontmostBundleID: desktop.bundleID
+                    initialFrontmostBundleID: desktop.bundleID,
+                    coordinateSpace: route.coordinateSpace
                 )
                 activeStreamRunner = streamRunner
                 do {
@@ -2420,7 +2432,8 @@ public final class JarvisOrchestrator {
                     backgroundMode: state.backgroundModeEnabled,
                     privacyEnabled: privacyEnabled,
                     extraUntrustedContext: extraUntrusted,
-                    memorySnippet: memorySnippet
+                    memorySnippet: memorySnippet,
+                    coordinateSpace: route.coordinateSpace
                 )
 
                 let prevSessionSnapshot: [ConversationMessage]? = speculativeTriageEnabled ? sessionMessages : nil
@@ -2458,7 +2471,8 @@ public final class JarvisOrchestrator {
                     taskID: taskID,
                     frame: lastFrame,
                     initialFrontmostApp: desktop.appName,
-                    initialFrontmostBundleID: desktop.bundleID
+                    initialFrontmostBundleID: desktop.bundleID,
+                    coordinateSpace: route.coordinateSpace
                 )
                 activeStreamRunner = streamRunner
 
@@ -2717,7 +2731,7 @@ public final class JarvisOrchestrator {
                 var parts = [a.op]
                 if let id = a.id { parts.append("#\(id)") }
                 if let x = a.x, let y = a.y, x.isFinite, y.isFinite {
-                    parts.append("(\(Int(x.rounded())),\(Int(y.rounded())))")
+                    parts.append(Self.formatModelPoint(CGPoint(x: x, y: y), space: route.coordinateSpace))
                 }
                 if let key = a.key, !key.isEmpty { parts.append(key) }
                 if let keys = a.keys, !keys.isEmpty { parts.append(keys.joined(separator: "+")) }
@@ -2773,7 +2787,8 @@ public final class JarvisOrchestrator {
                         frame: lastFrame,
                         privacyEnabled: privacyEnabled,
                         excludedApps: excludedApps,
-                        taskID: taskID
+                        taskID: taskID,
+                        coordinateSpace: route.coordinateSpace
                     )
                     guard isTaskStillCurrent(taskID) else { return }
                 }
@@ -2809,7 +2824,8 @@ public final class JarvisOrchestrator {
                     taskID: taskID,
                     frame: lastFrame,
                     initialFrontmostApp: desktop.appName,
-                    initialFrontmostBundleID: desktop.bundleID
+                    initialFrontmostBundleID: desktop.bundleID,
+                    coordinateSpace: route.coordinateSpace
                 )
                 guard isTaskStillCurrent(taskID) else { return }
                 combinedResults.append(contentsOf: batch.results)
@@ -2828,7 +2844,8 @@ public final class JarvisOrchestrator {
                     frame: lastFrame,
                     privacyEnabled: privacyEnabled,
                     excludedApps: excludedApps,
-                    taskID: taskID
+                    taskID: taskID,
+                    coordinateSpace: route.coordinateSpace
                 )
                 guard isTaskStillCurrent(taskID) else { return }
             }
@@ -2859,6 +2876,7 @@ public final class JarvisOrchestrator {
             if plan.actions.contains(where: { nonClickStateMutatingOps.contains($0.op) }) {
                 lastClickGlobalPoint = nil
                 lastClickROIUnchanged = false
+                roiUnchangedDoneRetries = 0
                 unchangedScreenStreak = 0
             }
 
@@ -2882,7 +2900,7 @@ public final class JarvisOrchestrator {
                       let x = only.x, let y = only.y, x.isFinite, y.isFinite else {
                     return nil
                 }
-                let pt = lastFrame?.toLogicalPoint(imageX: x, imageY: y) ?? CGPoint(x: x, y: y)
+                let pt = lastFrame?.toLogicalPoint(modelX: x, modelY: y, space: route.coordinateSpace) ?? CGPoint(x: x, y: y)
                 return (only.op, pt)
             }()
             let sig = Self.actionSignature(for: plan.actions)
@@ -2942,8 +2960,18 @@ public final class JarvisOrchestrator {
                 planDone: plan.done,
                 reusedExistingTab: reusedExistingTab,
                 turn: turn,
-                maxTurns: maxTurns
+                maxTurns: maxTurns,
+                roiUnchanged: roiUnchangedAny,
+                canRetryUnchangedClick: roiUnchangedDoneRetries < 1
             )
+            let forcedByUnchangedClickOnly = plan.done && roiUnchangedAny && !ranHover && !anyActionFailed
+                && !plan.actions.contains { Self.observeRequiredOps.contains($0.op) }
+                && !(ranNavigationOrSearch && (isMultiPartGoal || !plan.done) && !(reusedExistingTab && !isMultiPartGoal))
+            if mustObserveNext && forcedByUnchangedClickOnly {
+                roiUnchangedDoneRetries += 1
+            } else if !roiUnchangedAny {
+                roiUnchangedDoneRetries = 0
+            }
 
             if !steeringQueue.isEmpty {
                 if didStreamSay { state.dismissReply() }
@@ -3056,7 +3084,7 @@ public final class JarvisOrchestrator {
                         maxWaitMs: 280
                     )
                 }
-                forceScreenshot = plan.need_screenshot || anyActionFailed || appIsVisual
+                forceScreenshot = plan.need_screenshot || anyActionFailed || appIsVisual || roiUnchangedAny
             }
         }
 
@@ -4312,20 +4340,35 @@ public final class JarvisOrchestrator {
         return nil
     }
 
-    private nonisolated static func pointerLogicalPoint(for action: ActionStep, frame: CapturedFrame?) -> CGPoint? {
+    public nonisolated static func formatModelPoint(_ point: CGPoint, space: CoordinateSpace) -> String {
+        if space == .normalized1 {
+            return String(format: "(%.3f,%.3f)", Double(point.x), Double(point.y))
+        }
+        return "(\(Int(point.x.rounded())),\(Int(point.y.rounded())))"
+    }
+
+    private nonisolated static func pointerLogicalPoint(
+        for action: ActionStep,
+        frame: CapturedFrame?,
+        coordinateSpace: CoordinateSpace = .pixels
+    ) -> CGPoint? {
         guard action.op == "click" || action.op == "double_click" || action.op == "right_click" || action.op == "hover" || action.op == "drag",
               let x = action.x, let y = action.y, x.isFinite, y.isFinite else {
             return nil
         }
-        return frame?.toLogicalPoint(imageX: x, imageY: y) ?? CGPoint(x: x, y: y)
+        return frame?.toLogicalPoint(modelX: x, modelY: y, space: coordinateSpace) ?? CGPoint(x: x, y: y)
     }
 
-    private nonisolated static func dragEndLogicalPoint(for action: ActionStep, frame: CapturedFrame?) -> CGPoint? {
+    private nonisolated static func dragEndLogicalPoint(
+        for action: ActionStep,
+        frame: CapturedFrame?,
+        coordinateSpace: CoordinateSpace = .pixels
+    ) -> CGPoint? {
         guard action.op == "drag",
               let ex = action.end_x, let ey = action.end_y, ex.isFinite, ey.isFinite else {
             return nil
         }
-        return frame?.toLogicalPoint(imageX: ex, imageY: ey) ?? CGPoint(x: ex, y: ey)
+        return frame?.toLogicalPoint(modelX: ex, modelY: ey, space: coordinateSpace) ?? CGPoint(x: ex, y: ey)
     }
 
     private func shouldSkipTypeAfterClick(
@@ -4367,6 +4410,7 @@ public final class JarvisOrchestrator {
         private let frame: CapturedFrame?
         private let initialFrontmostApp: String
         private let initialFrontmostBundleID: String
+        private let coordinateSpace: CoordinateSpace
         private let continuation: AsyncStream<ActionStep>.Continuation
         private var drainTask: Task<Void, Never>?
         private var haltedForPostStream = false
@@ -4385,13 +4429,15 @@ public final class JarvisOrchestrator {
             taskID: UUID,
             frame: CapturedFrame?,
             initialFrontmostApp: String,
-            initialFrontmostBundleID: String
+            initialFrontmostBundleID: String,
+            coordinateSpace: CoordinateSpace = .pixels
         ) {
             self.orchestrator = orchestrator
             self.taskID = taskID
             self.frame = frame
             self.initialFrontmostApp = initialFrontmostApp
             self.initialFrontmostBundleID = initialFrontmostBundleID
+            self.coordinateSpace = coordinateSpace
             let (stream, cont) = AsyncStream<ActionStep>.makeStream()
             self.continuation = cont
             self.drainTask = Task { @MainActor [weak self] in
@@ -4499,8 +4545,8 @@ public final class JarvisOrchestrator {
                 let shouldClearDrawings = (action.op == "annotate" || action.op == "draw") && !didClearInlineDrawings
 
                 let exec: SingleExecResult
-                if let ptrPt = JarvisOrchestrator.pointerLogicalPoint(for: action, frame: frame) {
-                    let dragEndPt = JarvisOrchestrator.dragEndLogicalPoint(for: action, frame: frame)
+                if let ptrPt = JarvisOrchestrator.pointerLogicalPoint(for: action, frame: frame, coordinateSpace: coordinateSpace) {
+                    let dragEndPt = JarvisOrchestrator.dragEndLogicalPoint(for: action, frame: frame, coordinateSpace: coordinateSpace)
                     if StatusPillController.shared.overlapsActiveConfirmation(ptrPt)
                         || (dragEndPt.map { StatusPillController.shared.overlapsActiveConfirmation($0) } ?? false) {
                         results.append("\(action.op): Blocked pointer action overlapping active confirmation card")
@@ -4521,7 +4567,7 @@ public final class JarvisOrchestrator {
                     }
 
                     let dodged: JarvisOrchestrator.DodgedPointerOutcome = await orchestrator.withOverlayDodge(for: ptrPt, secondPoint: dragEndPt) {
-                        let target = await self.orchestrator.resolveActionTargetForSafety(action, frame: self.frame, alreadyDodged: true)
+                        let target = await self.orchestrator.resolveActionTargetForSafety(action, frame: self.frame, alreadyDodged: true, coordinateSpace: self.coordinateSpace)
                         if let risk = JarvisOrchestrator.evaluateResolvedTargetSafety(
                             for: action,
                             frontmostApp: liveFrontApp,
@@ -4577,7 +4623,8 @@ public final class JarvisOrchestrator {
                             knownTarget: known,
                             allowConfirmation: false,
                             shouldVerifyROI: false,
-                            clearExistingEphemeralDrawings: shouldClearDrawings
+                            clearExistingEphemeralDrawings: shouldClearDrawings,
+                            coordinateSpace: self.coordinateSpace
                         )
                         if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
                         return .executed(res, preROIHash: preROIHash, preFrontPID: stepPreFrontPID)
@@ -4613,7 +4660,7 @@ public final class JarvisOrchestrator {
                     guard !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else { break }
                     if action.op == "hover" { didHover = true }
                 } else {
-                    let target = await orchestrator.resolveActionTargetForSafety(action, frame: frame)
+                    let target = await orchestrator.resolveActionTargetForSafety(action, frame: frame, coordinateSpace: coordinateSpace)
                     if JarvisOrchestrator.evaluateResolvedTargetSafety(
                         for: action,
                         frontmostApp: liveFrontApp,
@@ -4663,7 +4710,8 @@ public final class JarvisOrchestrator {
                         expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                         allowConfirmation: false,
                         shouldVerifyROI: shouldVerifyROI,
-                        clearExistingEphemeralDrawings: shouldClearDrawings
+                        clearExistingEphemeralDrawings: shouldClearDrawings,
+                        coordinateSpace: coordinateSpace
                     )
                     if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
 
@@ -4726,7 +4774,8 @@ public final class JarvisOrchestrator {
     private func resolveActionTargetForSafety(
         _ action: ActionStep,
         frame: CapturedFrame?,
-        alreadyDodged: Bool = false
+        alreadyDodged: Bool = false,
+        coordinateSpace: CoordinateSpace = .pixels
     ) async -> ResolvedSafetyTarget {
         if (action.op == "ax_press" || action.op == "ax_set_value"), let id = action.id,
            let node = AccessibilityEngine.shared.cachedNode(id: id) {
@@ -4748,7 +4797,7 @@ public final class JarvisOrchestrator {
                 rect: rect ?? liveHit?.frame
             )
         }
-        if let pt = Self.pointerLogicalPoint(for: action, frame: frame) {
+        if let pt = Self.pointerLogicalPoint(for: action, frame: frame, coordinateSpace: coordinateSpace) {
             let hit: (appName: String, bundleID: String, title: String, role: String, pid: pid_t, frame: CGRect?)?
             if alreadyDodged {
                 hit = await Self.hitTestElementDetailedOffMain(at: pt)
@@ -4797,7 +4846,8 @@ public final class JarvisOrchestrator {
         taskID: UUID,
         frame: CapturedFrame?,
         initialFrontmostApp: String,
-        initialFrontmostBundleID: String
+        initialFrontmostBundleID: String,
+        coordinateSpace: CoordinateSpace = .pixels
     ) async -> (results: [String], didNavOrSearch: Bool, didHover: Bool, anyActionFailed: Bool, hitSecureInput: Bool, roiUnchanged: Bool, lastClickPoint: CGPoint?) {
         var log: [String] = []
         var didNavOrSearch = false
@@ -4875,8 +4925,8 @@ public final class JarvisOrchestrator {
             let shouldClearDrawings = (action.op == "annotate" || action.op == "draw") && !didClearInlineDrawings
 
             let exec: SingleExecResult
-            if let ptrPt = Self.pointerLogicalPoint(for: action, frame: frame) {
-                let dragEndPt = Self.dragEndLogicalPoint(for: action, frame: frame)
+            if let ptrPt = Self.pointerLogicalPoint(for: action, frame: frame, coordinateSpace: coordinateSpace) {
+                let dragEndPt = Self.dragEndLogicalPoint(for: action, frame: frame, coordinateSpace: coordinateSpace)
                 if StatusPillController.shared.overlapsActiveConfirmation(ptrPt)
                     || (dragEndPt.map { StatusPillController.shared.overlapsActiveConfirmation($0) } ?? false) {
                     log.append("\(action.op): Blocked pointer action overlapping active confirmation card")
@@ -4889,7 +4939,7 @@ public final class JarvisOrchestrator {
                 StatusPillController.shared.syncNow(appState: state)
 
                 let dodged: DodgedPointerOutcome = await withOverlayDodge(for: ptrPt, secondPoint: dragEndPt) {
-                    let target = await self.resolveActionTargetForSafety(action, frame: frame, alreadyDodged: true)
+                    let target = await self.resolveActionTargetForSafety(action, frame: frame, alreadyDodged: true, coordinateSpace: coordinateSpace)
                     if let risk = Self.evaluateResolvedTargetSafety(
                         for: action,
                         frontmostApp: liveFrontApp,
@@ -4943,7 +4993,8 @@ public final class JarvisOrchestrator {
                         knownTarget: known,
                         allowConfirmation: true,
                         shouldVerifyROI: false,
-                        clearExistingEphemeralDrawings: shouldClearDrawings
+                        clearExistingEphemeralDrawings: shouldClearDrawings,
+                        coordinateSpace: coordinateSpace
                     )
                     if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
                     return .executed(res, preROIHash: preROIHash, preFrontPID: stepPreFrontPID)
@@ -4995,7 +5046,8 @@ public final class JarvisOrchestrator {
                             knownTarget: known,
                             allowConfirmation: true,
                             shouldVerifyROI: false,
-                            clearExistingEphemeralDrawings: shouldClearDrawings
+                            clearExistingEphemeralDrawings: shouldClearDrawings,
+                            coordinateSpace: self.coordinateSpace
                         )
                         if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
                         return (res, roi)
@@ -5044,7 +5096,7 @@ public final class JarvisOrchestrator {
                 }
                 if action.op == "hover" { didHover = true }
             } else {
-                let target = await resolveActionTargetForSafety(action, frame: frame)
+                let target = await resolveActionTargetForSafety(action, frame: frame, coordinateSpace: coordinateSpace)
                 if let risk = Self.evaluateResolvedTargetSafety(
                     for: action,
                     frontmostApp: liveFrontApp,
@@ -5098,7 +5150,8 @@ public final class JarvisOrchestrator {
                     expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                     allowConfirmation: true,
                     shouldVerifyROI: shouldVerifyROI,
-                    clearExistingEphemeralDrawings: shouldClearDrawings
+                    clearExistingEphemeralDrawings: shouldClearDrawings,
+                    coordinateSpace: coordinateSpace
                 )
                 if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
 
@@ -5162,24 +5215,26 @@ public final class JarvisOrchestrator {
         expectedAXTitle: String? = nil,
         allowConfirmation: Bool = true,
         shouldVerifyROI: Bool = false,
-        clearExistingEphemeralDrawings: Bool = true
+        clearExistingEphemeralDrawings: Bool = true,
+        coordinateSpace: CoordinateSpace = .pixels
     ) async -> SingleExecResult {
         let state = AppState.shared
         let privacyOn = state.enablePrivacyShield
 
         func mapPoint(_ x: Double, _ y: Double) -> CGPoint {
             if let frame {
-                return frame.toLogicalPoint(imageX: x, imageY: y)
+                return frame.toLogicalPoint(modelX: x, modelY: y, space: coordinateSpace)
             }
             return CGPoint(x: x, y: y)
         }
 
         func formatFeedbackPoint(_ logical: CGPoint, submittedX: Double?, submittedY: Double?) -> String {
-            if let img = frame?.toImagePoint(logicalPoint: logical), img.x.isFinite, img.y.isFinite {
-                return "(\(Int(img.x.rounded())),\(Int(img.y.rounded())))"
+            if let frame, let img = frame.toImagePoint(logicalPoint: logical), img.x.isFinite, img.y.isFinite {
+                let modelPt = frame.toModelPoint(imagePoint: img, space: coordinateSpace)
+                return Self.formatModelPoint(modelPt, space: coordinateSpace)
             }
             if let sx = submittedX, let sy = submittedY, sx.isFinite, sy.isFinite {
-                return "(\(Int(sx.rounded())),\(Int(sy.rounded())))"
+                return Self.formatModelPoint(CGPoint(x: sx, y: sy), space: coordinateSpace)
             }
             return "(\(Int(logical.x.rounded())),\(Int(logical.y.rounded())))"
         }
@@ -5192,9 +5247,13 @@ public final class JarvisOrchestrator {
             } else {
                 center = InputInjector.shared.currentMouseLocation()
             }
-            let size: CGSize? = (a.width != nil || a.height != nil)
-                ? CGSize(width: min(max(a.width ?? 640, 240), 1200), height: min(max(a.height ?? 640, 200), 900))
-                : nil
+            let size: CGSize? = {
+                guard a.width != nil || a.height != nil else { return nil }
+                let (msx, msy) = frame?.modelScaleFactors(space: coordinateSpace) ?? (1.0, 1.0)
+                let rw: Double = a.width.map { (coordinateSpace == .normalized1 && $0 <= 1.0) ? ($0 * msx) : $0 } ?? 640
+                let rh: Double = a.height.map { (coordinateSpace == .normalized1 && $0 <= 1.0) ? ($0 * msy) : $0 } ?? 640
+                return CGSize(width: min(max(rw, 240), 1200), height: min(max(rh, 200), 900))
+            }()
             pendingZoomRequest = (center, size)
             return SingleExecResult("zooming 1:1 Retina crop around \(formatFeedbackPoint(center, submittedX: a.x, submittedY: a.y))")
 
@@ -5236,7 +5295,7 @@ public final class JarvisOrchestrator {
             if clearExistingEphemeralDrawings {
                 state.clearEphemeralDrawings()
             }
-            let pairs = mapDrawingPairs([ann], frame: frame)
+            let pairs = mapDrawingPairs([ann], frame: frame, coordinateSpace: coordinateSpace)
             let snapped = await snapDrawingsToOCR(pairs, frame: frame, privacyEnabled: privacyOn, excludedApps: excludedApps)
             if let taskID, !isTaskStillCurrent(taskID) {
                 return SingleExecResult("Canceled.")
@@ -5273,11 +5332,12 @@ public final class JarvisOrchestrator {
                 return SingleExecResult("missing guide steps", failed: true)
             }
             let (sx, sy) = frame?.scaleFactors() ?? (1.0, 1.0)
+            let (msx, msy) = frame?.modelScaleFactors(space: coordinateSpace) ?? (1.0, 1.0)
             let items: [GuideModeController.StepItem] = rawSteps.prefix(12).compactMap { spec in
                 guard spec.x.isFinite, spec.y.isFinite else { return nil }
                 let pt = mapPoint(spec.x, spec.y)
-                let w = min(max((spec.width ?? 64) * sx, 36), 600)
-                let h = min(max((spec.height ?? 44) * sy, 28), 400)
+                let w = min(max(spec.width.map { $0 * msx } ?? (64 * sx), 36), 600)
+                let h = min(max(spec.height.map { $0 * msy } ?? (44 * sy), 28), 400)
                 let rect = CGRect(x: pt.x - w * 0.5, y: pt.y - h * 0.5, width: w, height: h)
                 let safeLabel = String(PrivacyRedactor.redactText(spec.label).prefix(80))
                 return GuideModeController.StepItem(rect: rect, label: safeLabel)
@@ -5804,6 +5864,7 @@ public final class JarvisOrchestrator {
         let fastModel: String
         let visionModel: String
         let deepModel: String
+        let coordinateSpace: CoordinateSpace
 
         func modelID(for tier: ModelTier) -> String {
             switch tier {
@@ -5850,7 +5911,8 @@ public final class JarvisOrchestrator {
                 client: AnthropicClient.shared,
                 fastModel: "claude-haiku-5-5",
                 visionModel: "claude-haiku-5-5",
-                deepModel: state.useDeepEscalation ? "claude-sonnet-5-5" : "claude-haiku-5-5"
+                deepModel: state.useDeepEscalation ? "claude-sonnet-5-5" : "claude-haiku-5-5",
+                coordinateSpace: .pixels
             )
         }
         let openAIRoute: ProviderRoute? = oaKey.map {
@@ -5861,7 +5923,8 @@ public final class JarvisOrchestrator {
                 client: OpenAIClient.shared,
                 fastModel: "gpt-6-luna",
                 visionModel: "gpt-6-luna",
-                deepModel: state.useDeepEscalation ? "gpt-6.1-sol" : "gpt-6-luna"
+                deepModel: state.useDeepEscalation ? "gpt-6.1-sol" : "gpt-6-luna",
+                coordinateSpace: .pixels
             )
         }
         let customRoute: ProviderRoute? = {
@@ -5881,7 +5944,8 @@ public final class JarvisOrchestrator {
                 client: CustomOpenAIClient.shared,
                 fastModel: m,
                 visionModel: m,
-                deepModel: m
+                deepModel: m,
+                coordinateSpace: state.customCoordinateSpace.resolved(modelID: m, baseURL: state.customBaseURL)
             )
         }()
 
@@ -5895,16 +5959,21 @@ public final class JarvisOrchestrator {
 
     /// Maps and clamps model-generated drawings (max 16 items, finite coords, bounded sizes & labels),
     /// preserving the originating `PlanAnnotation` spec for 3-tier semantic grounding.
-    private func mapDrawingPairs(_ items: [PlanAnnotation], frame: CapturedFrame?) -> [(spec: PlanAnnotation, drawing: HUDDrawing)] {
+    private func mapDrawingPairs(
+        _ items: [PlanAnnotation],
+        frame: CapturedFrame?,
+        coordinateSpace: CoordinateSpace = .pixels
+    ) -> [(spec: PlanAnnotation, drawing: HUDDrawing)] {
         let (sx, sy) = frame?.scaleFactors() ?? (1.0, 1.0)
+        let (msx, msy) = frame?.modelScaleFactors(space: coordinateSpace) ?? (1.0, 1.0)
         return items.prefix(16).compactMap { item in
             guard item.x.isFinite, item.y.isFinite else { return nil }
-            let pt = frame?.toLogicalPoint(imageX: item.x, imageY: item.y) ?? CGPoint(x: item.x, y: item.y)
+            let pt = frame?.toLogicalPoint(modelX: item.x, modelY: item.y, space: coordinateSpace) ?? CGPoint(x: item.x, y: item.y)
             guard pt.x.isFinite, pt.y.isFinite else { return nil }
 
             let endPt: CGPoint? = {
                 guard let ex = item.end_x, let ey = item.end_y, ex.isFinite, ey.isFinite else { return nil }
-                let mapped = frame?.toLogicalPoint(imageX: ex, imageY: ey) ?? CGPoint(x: ex, y: ey)
+                let mapped = frame?.toLogicalPoint(modelX: ex, modelY: ey, space: coordinateSpace) ?? CGPoint(x: ex, y: ey)
                 return (mapped.x.isFinite && mapped.y.isFinite) ? mapped : nil
             }()
 
@@ -5913,8 +5982,8 @@ public final class JarvisOrchestrator {
             var originY = Double(pt.y)
             var outEndX = endPt.map { Double($0.x) }
             var outEndY = endPt.map { Double($0.y) }
-            var rawW = (item.width ?? (kind == .underline ? 80 : 48)) * sx
-            var rawH = (item.height ?? (kind == .underline ? 0 : 48)) * sy
+            var rawW = item.width.map { $0 * msx } ?? ((kind == .underline ? 80 : 48) * sx)
+            var rawH = item.height.map { $0 * msy } ?? ((kind == .underline ? 0 : 48) * sy)
 
             if let endPt {
                 let minX = min(Double(pt.x), Double(endPt.x))
@@ -6311,13 +6380,23 @@ public final class JarvisOrchestrator {
         planDone: Bool,
         reusedExistingTab: Bool,
         turn: Int,
-        maxTurns: Int
+        maxTurns: Int,
+        roiUnchanged: Bool = false,
+        canRetryUnchangedClick: Bool = true
     ) -> Bool {
         guard turn < maxTurns else { return false }
         let ranOutputProducingTool = actions.contains { observeRequiredOps.contains($0.op) }
+        let nonClickMutatingOps: Set<String> = [
+            "type_text", "ax_set_value", "replace_selection", "key", "hotkey", "open_app", "open_url", "scroll"
+        ]
+        let retryMissedFinalClick = roiUnchanged
+            && canRetryUnchangedClick
+            && actions.contains { $0.op == "click" || $0.op == "double_click" }
+            && !actions.contains { nonClickMutatingOps.contains($0.op) }
         return ranHover
             || anyActionFailed
             || ranOutputProducingTool
+            || retryMissedFinalClick
             || (ranNavigationOrSearch && (isMultiPartGoal || !planDone) && !(reusedExistingTab && !isMultiPartGoal))
     }
 
@@ -6765,7 +6844,8 @@ public final class JarvisOrchestrator {
         backgroundMode: Bool,
         privacyEnabled: Bool,
         extraUntrustedContext: [String] = [],
-        memorySnippet: String? = nil
+        memorySnippet: String? = nil,
+        coordinateSpace: CoordinateSpace = .pixels
     ) -> String {
         var parts: [String] = []
         if let command {
@@ -6783,7 +6863,8 @@ public final class JarvisOrchestrator {
         // B5: Emit static environment metadata on Turn 1 only; keep Turn 2+ lean (cursor only) for prompt-cache & token efficiency.
         let cursorPart: String
         if let frame, let cImg = frame.cursorInImage {
-            cursorPart = "CURSOR IN IMAGE: (\(Int(cImg.x)),\(Int(cImg.y)))"
+            let cModel = frame.toModelPoint(imagePoint: cImg, space: coordinateSpace)
+            cursorPart = "CURSOR IN IMAGE: \(Self.formatModelPoint(cModel, space: coordinateSpace))"
         } else if frame == nil {
             cursorPart = "CURSOR GLOBAL: (\(Int(cursorGlobal.x)),\(Int(cursorGlobal.y)))"
         } else {
@@ -6823,7 +6904,7 @@ public final class JarvisOrchestrator {
         untrusted.append(desktop.compactPromptSummary(
             redactSecrets: privacyEnabled,
             imageLogicalBounds: frame?.logicalBounds,
-            imageEncodedSize: frame?.encodedSize
+            imageEncodedSize: frame?.promptCoordinateSize(space: coordinateSpace)
         ))
         if let cdpSummary {
             untrusted.append(privacyEnabled ? PrivacyRedactor.redactText(cdpSummary) : cdpSummary)
@@ -6839,9 +6920,19 @@ public final class JarvisOrchestrator {
         }
         if frameAttached, let frame {
             let scope = frame.isWindowCrop ? "FOCUSED CROP" : "FULL DISPLAY"
-            var shotLine = "SCREENSHOT ATTACHED (\(scope)): \(Int(frame.encodedSize.width))x\(Int(frame.encodedSize.height)) px (use this exact pixel space for click/hover/drag/zoom/annotate)."
+            let spaceNote: String
+            switch coordinateSpace {
+            case .normalized1000:
+                spaceNote = "IMPORTANT: output normalized 0-1000 coordinates (0=left/top, 1000=right/bottom, x/y order) for click/hover/drag/zoom/annotate."
+            case .normalized1:
+                spaceNote = "IMPORTANT: output normalized 0.0-1.0 coordinates (0=left/top, 1=right/bottom, x/y order) for click/hover/drag/zoom/annotate."
+            case .auto, .pixels:
+                spaceNote = "(use this exact pixel space for click/hover/drag/zoom/annotate)."
+            }
+            var shotLine = "SCREENSHOT ATTACHED (\(scope)): \(Int(frame.encodedSize.width))x\(Int(frame.encodedSize.height)) px \(spaceNote)"
             if let rm = frame.retryMarkerInImage {
-                shotLine += " RED CROSSHAIR AT (\(Int(rm.x)),\(Int(rm.y))) shows your prior click (screen looked unchanged) — verify visually before clicking again or adjust coordinates."
+                let rmModel = frame.toModelPoint(imagePoint: rm, space: coordinateSpace)
+                shotLine += " RED CROSSHAIR AT \(Self.formatModelPoint(rmModel, space: coordinateSpace)) shows your prior click (screen looked unchanged) — verify visually before clicking again or adjust coordinates."
             }
             if frame.redactedCount > 0 {
                 shotLine += " [Privacy Shield locally redacted \(frame.redactedCount) sensitive box(es).]"
@@ -6855,7 +6946,8 @@ public final class JarvisOrchestrator {
     private nonisolated static let highDetailApps: Set<String> = [
         "visual studio code", "code", "vs code", "cursor", "xcode", "figma",
         "adobe photoshop", "numbers", "microsoft excel", "terminal", "iterm",
-        "iterm2", "warp", "ghostty", "linear", "notion", "obsidian"
+        "iterm2", "warp", "ghostty", "linear", "notion", "obsidian",
+        "calendar", "google calendar", "mail", "excalidraw", "freeform", "miro", "canva"
     ]
 
     public nonisolated static func looksLikeAnnotateCommand(_ command: String) -> Bool {
@@ -6883,7 +6975,10 @@ public final class JarvisOrchestrator {
             return 1280
         }
         let low = command.lowercased()
-        let detailCues = ["tiny", "small text", "fine print", "exact pixel", "read every", "zoom"]
+        let detailCues = [
+            "tiny", "small text", "fine print", "exact pixel", "read every", "zoom",
+            "calendar", "date", "schedule", "spreadsheet", "table", "grid", "picker", "dropdown", "canvas"
+        ]
         if detailCues.contains(where: { low.contains($0) }) {
             return 1280
         }

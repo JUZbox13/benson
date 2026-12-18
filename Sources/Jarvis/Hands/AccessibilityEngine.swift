@@ -242,6 +242,13 @@ public struct AXNodeSnapshot: Sendable, Codable {
             if bounds.contains(CGPoint(x: cx, y: cy)) {
                 let sx = encoded.width / bounds.width
                 let sy = encoded.height / bounds.height
+                if encoded.width <= 1.0 && encoded.height <= 1.0 {
+                    let fx = String(format: "%.3f", Double((cx - bounds.origin.x) * sx))
+                    let fy = String(format: "%.3f", Double((cy - bounds.origin.y) * sy))
+                    let fw = String(format: "%.3f", Double(CGFloat(w) * sx))
+                    let fh = String(format: "%.3f", Double(CGFloat(h) * sy))
+                    return "[\(id)] \(role) \"\(safeTitle.prefix(60))\"\(valPart)\(statePart) @(\(fx),\(fy)) \(fw)x\(fh)"
+                }
                 let px = Int(((cx - bounds.origin.x) * sx).rounded())
                 let py = Int(((cy - bounds.origin.y) * sy).rounded())
                 let pw = max(1, Int((CGFloat(w) * sx).rounded()))

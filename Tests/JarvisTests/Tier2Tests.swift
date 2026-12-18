@@ -313,4 +313,76 @@ final class Tier2Tests: XCTestCase {
         XCTAssertTrue(JarvisOrchestrator.looksLikeCursorThisCommand("what is under my cursor on this page"))
         XCTAssertTrue(JarvisOrchestrator.looksLikeCursorThisCommand("annotate what's right here"))
     }
+
+    func testV055CoordinateSpaceAndMissedFinalClickGuard() {
+        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "Qwen/Qwen3.8-27B"), .normalized1000)
+        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "qwen3.5:9b"), .normalized1000)
+        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "Hcompany/Holo3.1-35B-A3B"), .normalized1000)
+        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "GUI-Owl-1.5-4B"), .normalized1000)
+        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "google/gemini-2.5-flash"), .normalized1000)
+        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "moondream3"), .normalized1)
+        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "qwen2.5vl:7b"), .pixels)
+        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "anthropic/claude-haiku-5-5"), .pixels)
+        XCTAssertEqual(CoordinateSpace.pixels.resolved(modelID: "Qwen/Qwen3.8-27B"), .pixels)
+
+        let frame = CapturedFrame(
+            jpegData: Data(),
+            logicalBounds: CGRect(x: 100, y: 50, width: 1500, height: 1000),
+            encodedSize: CGSize(width: 1200, height: 800),
+            dHash: 0,
+            captureMs: 0,
+            isWindowCrop: false,
+            redactedCount: 0,
+            cursorInImage: nil
+        )
+        let p1000 = frame.toLogicalPoint(modelX: 500, modelY: 250, space: .normalized1000)
+        XCTAssertEqual(p1000.x, 850, accuracy: 0.5)
+        XCTAssertEqual(p1000.y, 300, accuracy: 0.5)
+        let p1 = frame.toLogicalPoint(modelX: 0.5, modelY: 0.25, space: .normalized1)
+        XCTAssertEqual(p1.x, 850, accuracy: 0.5)
+        XCTAssertEqual(p1.y, 300, accuracy: 0.5)
+        let m1000 = frame.toModelPoint(imagePoint: CGPoint(x: 600, y: 200), space: .normalized1000)
+        XCTAssertEqual(m1000.x, 500, accuracy: 0.5)
+        XCTAssertEqual(m1000.y, 250, accuracy: 0.5)
+
+        let qwenPayload = LLMRequestPayload(
+            systemPrompt: "sys",
+            messages: [ConversationMessage(role: .user, text: "hi")],
+            tier: .vision,
+            modelID: "Qwen/Qwen3.8-27B",
+            apiKey: "",
+            customBaseURL: "http://localhost:8000/v1",
+            reasoningEffort: .lowest
+        )
+        let body = CustomOpenAIClient.shared.buildRequestBody(qwenPayload, isLocal: true)
+        let kwargs = body["chat_template_kwargs"] as? [String: Any]
+        XCTAssertEqual(kwargs?["enable_thinking"] as? Bool, false)
+
+        let click = [ActionStep(op: "click", x: 100, y: 200)]
+        XCTAssertTrue(JarvisOrchestrator.shouldForceObserveNext(
+            actions: click, ranHover: false, ranNavigationOrSearch: false, anyActionFailed: false,
+            isMultiPartGoal: false, planDone: true, reusedExistingTab: false, turn: 1, maxTurns: 10,
+            roiUnchanged: true, canRetryUnchangedClick: true
+        ))
+        XCTAssertFalse(JarvisOrchestrator.shouldForceObserveNext(
+            actions: click, ranHover: false, ranNavigationOrSearch: false, anyActionFailed: false,
+            isMultiPartGoal: false, planDone: true, reusedExistingTab: false, turn: 1, maxTurns: 10,
+            roiUnchanged: true, canRetryUnchangedClick: false
+        ))
+        let clickType = [ActionStep(op: "click", x: 100, y: 200), ActionStep(op: "type_text", text: "hi")]
+        XCTAssertFalse(JarvisOrchestrator.shouldForceObserveNext(
+            actions: clickType, ranHover: false, ranNavigationOrSearch: false, anyActionFailed: false,
+            isMultiPartGoal: false, planDone: true, reusedExistingTab: false, turn: 1, maxTurns: 10,
+            roiUnchanged: true, canRetryUnchangedClick: true
+        ))
+
+        XCTAssertEqual(JarvisOrchestrator.recommendedScreenshotMaxWidth(
+            command: "pick a date on the calendar", frontmostAppName: "Brave Browser",
+            isRetryOrRecovery: false, hasRetinaCrop: false, isWindowCrop: false
+        ), 1280)
+        XCTAssertEqual(JarvisOrchestrator.recommendedScreenshotMaxWidth(
+            command: "scroll down", frontmostAppName: "Calendar",
+            isRetryOrRecovery: false, hasRetinaCrop: false, isWindowCrop: false
+        ), 1280)
+    }
 }

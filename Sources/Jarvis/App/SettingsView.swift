@@ -361,12 +361,22 @@ public struct SettingsView: View {
 
     private var customEndpointWarning: String? {
         if isGeminiCustomEndpoint {
-            return "Gemini isn't supported as the main brain yet (it uses 0-1000 coords instead of exact pixels). Use Anthropic Claude Haiku 5.5."
+            return "Experimental · Uses 0-1000 coordinates automatically on Auto (tuned best for Claude Haiku 5.5)."
         }
         if !appState.customModelID.lowercased().contains("haiku-5-5") {
             return "Experimental · Tuned for Claude Haiku 5.5 (on OpenRouter, pick anthropic/claude-haiku-5-5)."
         }
         return nil
+    }
+
+    private var effortNote: String {
+        if appState.providerChoice == .openAI {
+            return "On GPT-6 Luna, Lowest skips thinking (fastest), Low adds a little, and Max equals High."
+        }
+        if appState.providerChoice == .custom {
+            return "Lowest omits the reasoning setting. Low to High send it; Max sends High."
+        }
+        return "On Anthropic, Lowest and Low are the same (both use low). Medium is the first step up."
     }
 
     private var apiCard: some View {
@@ -494,19 +504,25 @@ public struct SettingsView: View {
 
             Divider()
 
-            HStack(spacing: 8) {
-                Text("Effort")
-                    .font(.subheadline)
-                    .frame(width: 84, alignment: .leading)
-                Picker("Effort", selection: $appState.reasoningEffort) {
-                    ForEach(ReasoningEffortLevel.allCases) { level in
-                        Text(level.shortLabel).tag(level)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("Effort")
+                        .font(.subheadline)
+                        .frame(width: 84, alignment: .leading)
+                    Picker("Effort", selection: $appState.reasoningEffort) {
+                        ForEach(ReasoningEffortLevel.allCases) { level in
+                            Text(level.shortLabel).tag(level)
+                        }
                     }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                Text(effortNote)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .help("Reasoning/effort level (Lowest is fastest & cheapest; also controllable by voice)")
+            .help("How hard the model thinks before acting (also controllable by voice)")
         }
     }
 
@@ -1056,9 +1072,9 @@ public struct SettingsView: View {
                         .foregroundStyle(.orange)
                 }
                 HStack(spacing: 5) {
-                    presetChip("Ollama", url: "http://localhost:11434/v1", model: "qwen2.5vl:7b")
+                    presetChip("Ollama", url: "http://localhost:11434/v1", model: "qwen3.5:9b")
                     presetChip("LM Studio", url: "http://localhost:1234/v1", model: "local-model")
-                    presetChip("MLX", url: "http://localhost:8080/v1", model: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit")
+                    presetChip("MLX", url: "http://localhost:8080/v1", model: "mlx-community/Qwen3.5-4B-4bit")
                     presetChip("OpenRouter", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-haiku-5-5")
                     Spacer()
                     Button {
@@ -1075,6 +1091,8 @@ public struct SettingsView: View {
                     .disabled(isDetectingOllama)
                 }
                 HStack(spacing: 5) {
+                    presetChip("vLLM", url: "http://localhost:8000/v1", model: "Qwen/Qwen3.8-27B")
+                        .help("Local or SSH-tunneled vLLM / SGLang server (e.g. Qwen/Qwen3.8-27B or Hcompany/Holo3.1-35B-A3B)")
                     presetChip(
                         "Vercel DeepSeek 1k/s",
                         url: "https://ai-gateway.vercel.sh/v1",
@@ -1113,9 +1131,32 @@ public struct SettingsView: View {
                 HStack(spacing: 8) {
                     Text("Model ID")
                         .frame(width: 84, alignment: .leading)
-                    TextField("qwen2.5vl:7b", text: $appState.customModelID)
+                    TextField("qwen3.5:9b", text: $appState.customModelID)
                         .textFieldStyle(.roundedBorder)
                         .focused($focusedField, equals: .customModelID)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("Coords")
+                            .frame(width: 84, alignment: .leading)
+                        Picker("Coords", selection: $appState.customCoordinateSpace) {
+                            ForEach(CoordinateSpace.allCases) { space in
+                                Text(space.shortLabel).tag(space)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+                    .help("Click coordinate scale for custom models. Auto picks 0-1000 for Gemini, Qwen3+, Holo, and GUI-Owl; 0-1 for Moondream; exact pixels otherwise.")
+                    if appState.customCoordinateSpace == .auto {
+                        let resolved = appState.customCoordinateSpace.resolved(
+                            modelID: appState.customModelID,
+                            baseURL: appState.customBaseURL
+                        )
+                        Text("Auto currently using: \(resolved.shortLabel)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 keyRow(
                     label: "API Key",

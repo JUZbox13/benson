@@ -10,6 +10,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
     private struct EndpointCapabilities: Sendable {
         var forceToolChoice: Bool = true
         var includeReasoningEffort: Bool = true
+        var includeThinkingToggle: Bool = true
         var supportsStreaming: Bool = true
     }
 
@@ -76,15 +77,17 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             endpointURL: endpointURL,
             forceToolChoice: caps.forceToolChoice,
             includeReasoningEffort: caps.includeReasoningEffort,
+            includeThinkingToggle: caps.includeThinkingToggle,
             isLocal: isLocal
         )
 
         let finalData: Data
-        if (status == 400 || status == 422) && (caps.forceToolChoice || caps.includeReasoningEffort) {
+        if (status == 400 || status == 422) && (caps.forceToolChoice || caps.includeReasoningEffort || caps.includeThinkingToggle) {
             capLock.withLock {
                 var c = capabilities[key] ?? EndpointCapabilities()
                 c.forceToolChoice = false
                 c.includeReasoningEffort = false
+                c.includeThinkingToggle = false
                 capabilities[key] = c
             }
             let retry = try await sendRequest(
@@ -92,6 +95,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 endpointURL: endpointURL,
                 forceToolChoice: false,
                 includeReasoningEffort: false,
+                includeThinkingToggle: false,
                 isLocal: isLocal
             )
             guard (200..<300).contains(retry.status) else {
@@ -157,6 +161,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 payload,
                 forceToolChoice: c.forceToolChoice,
                 includeReasoningEffort: c.includeReasoningEffort,
+                includeThinkingToggle: c.includeThinkingToggle,
                 isLocal: isLocal
             )
             body["stream"] = true
@@ -177,11 +182,12 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         var activeCaps = caps
         let initialReq = try makeStreamingRequest(for: activeCaps)
         var (status, chunkStream) = try await LLMNetworking.streamData(for: initialReq)
-        if (status == 400 || status == 422) && (activeCaps.forceToolChoice || activeCaps.includeReasoningEffort) {
+        if (status == 400 || status == 422) && (activeCaps.forceToolChoice || activeCaps.includeReasoningEffort || activeCaps.includeThinkingToggle) {
             _ = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
             let relaxed = EndpointCapabilities(
                 forceToolChoice: false,
                 includeReasoningEffort: false,
+                includeThinkingToggle: false,
                 supportsStreaming: true
             )
             capLock.withLock {
@@ -198,6 +204,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 capabilities[key] = EndpointCapabilities(
                     forceToolChoice: false,
                     includeReasoningEffort: false,
+                    includeThinkingToggle: false,
                     supportsStreaming: false
                 )
             }
@@ -295,12 +302,14 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         endpointURL: URL,
         forceToolChoice: Bool,
         includeReasoningEffort: Bool,
+        includeThinkingToggle: Bool,
         isLocal: Bool
     ) async throws -> (data: Data, status: Int) {
         let body = buildRequestBody(
             payload,
             forceToolChoice: forceToolChoice,
             includeReasoningEffort: includeReasoningEffort,
+            includeThinkingToggle: includeThinkingToggle,
             isLocal: isLocal
         )
         var req = URLRequest(url: endpointURL)
@@ -322,6 +331,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         _ payload: LLMRequestPayload,
         forceToolChoice: Bool = true,
         includeReasoningEffort: Bool = true,
+        includeThinkingToggle: Bool = true,
         isLocal: Bool = false
     ) -> [String: Any] {
         var apiMessages: [[String: Any]] = [
@@ -385,6 +395,9 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         ]
         if includeReasoningEffort, let effort = payload.reasoningEffort.customOpenAIValue(isLocal: isLocal) {
             body["reasoning_effort"] = effort
+        }
+        if includeThinkingToggle && payload.reasoningEffort == .lowest && CoordinateSpace.supportsThinkingToggle(modelID: payload.modelID) {
+            body["chat_template_kwargs"] = ["enable_thinking": false]
         }
         return body
     }
