@@ -547,7 +547,7 @@ private struct OnboardingRootView: View {
         VStack(alignment: .leading, spacing: 0) {
             stepHeader(
                 title: "Connect a model",
-                subtitle: "Use your own API key, or point Benson at a local model."
+                subtitle: "Tuned for Claude Haiku 5.5. OpenAI and local models are experimental."
             )
             .padding(.top, 22)
 
@@ -581,19 +581,24 @@ private struct OnboardingRootView: View {
             .padding(.top, 24)
 
             if provider == .local {
+                let isGemini = localHostInput.lowercased().contains("googleapis.com")
+                    || localHostInput.lowercased().contains("gemini")
+                    || localModelInput.lowercased().contains("gemini")
                 VStack(alignment: .leading, spacing: 12) {
                     inputField(label: "Endpoint URL", placeholder: "http://localhost:11434/v1", text: $localHostInput, isSecure: false)
                     inputField(label: "Model ID", placeholder: "qwen2.5vl:7b", text: $localModelInput, isSecure: false)
-                    Text("No API key required for localhost endpoints (Ollama, LM Studio, MLX).")
-                        .font(.system(size: 12))
-                        .foregroundStyle(p.textTertiary)
+                    Text(isGemini
+                         ? "Gemini isn't supported as the main brain yet (different click coordinates than Haiku 5.5)."
+                         : "Experimental. No API key needed for localhost (Ollama, LM Studio, MLX). Smaller local models miss clicks more often than Haiku 5.5.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(isGemini ? Color.orange : p.textTertiary)
                 }
                 .padding(.top, 20)
             } else {
                 let placeholder = provider == .anthropic ? "sk-ant-api03-..." : "sk-proj-..."
                 let modelHint = provider == .anthropic
-                    ? "Recommended. Uses Claude Haiku 5.5 by default."
-                    : "Uses GPT-6 Luna by default with prompt caching."
+                    ? "Recommended. Benson is tuned for Claude Haiku 5.5."
+                    : "Experimental. Uses GPT-6 Luna; Benson is tuned for Claude Haiku 5.5 and may miss more clicks on OpenAI."
                 VStack(alignment: .leading, spacing: 8) {
                     Text("\(provider.rawValue) API key")
                         .font(.system(size: 12, weight: .medium))
@@ -640,7 +645,7 @@ private struct OnboardingRootView: View {
 
                     Text(modelHint)
                         .font(.system(size: 12))
-                        .foregroundStyle(p.textTertiary)
+                        .foregroundStyle(provider == .openAI ? Color.orange : p.textTertiary)
                         .padding(.top, 2)
                 }
                 .padding(.top, 22)

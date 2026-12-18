@@ -260,5 +260,10 @@ final class Tier2Tests: XCTestCase {
         XCTAssertEqual(JarvisOrchestrator.trimDrawingLabel(flightLabel), flightLabel)
         let longTrimmed = JarvisOrchestrator.trimDrawingLabel("Recommended flight is KLM at ZAR 14,945 with one short stop", maxLength: 36)
         XCTAssertEqual(longTrimmed, "Recommended flight is KLM at ZAR…")
+
+        XCTAssertTrue(JarvisOrchestrator.looksLikeClarificationOrWait("Which dates should I search?"))
+        XCTAssertTrue(JarvisOrchestrator.looksLikeClarificationOrWait("I am waiting for your dates."))
+        XCTAssertTrue(JarvisOrchestrator.looksLikeClarificationOrWait("Let me know which option to open."))
+        XCTAssertFalse(JarvisOrchestrator.looksLikeClarificationOrWait("Opened YouTube."))
     }
 }

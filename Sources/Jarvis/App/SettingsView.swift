@@ -353,6 +353,22 @@ public struct SettingsView: View {
 
     // MARK: - API Keys (BYOK)
 
+    private var isGeminiCustomEndpoint: Bool {
+        let u = appState.customBaseURL.lowercased()
+        let m = appState.customModelID.lowercased()
+        return u.contains("googleapis.com") || u.contains("gemini") || m.contains("gemini")
+    }
+
+    private var customEndpointWarning: String? {
+        if isGeminiCustomEndpoint {
+            return "Gemini isn't supported as the main brain yet (it uses 0-1000 coords instead of exact pixels). Use Anthropic Claude Haiku 5.5."
+        }
+        if !appState.customModelID.lowercased().contains("haiku-5-5") {
+            return "Experimental · Tuned for Claude Haiku 5.5 (on OpenRouter, pick anthropic/claude-haiku-5-5)."
+        }
+        return nil
+    }
+
     private var apiCard: some View {
         card("Model & API Key (Keychain)") {
             if appState.providerChoice == .custom {
@@ -360,7 +376,7 @@ public struct SettingsView: View {
                     Image(systemName: "server.rack")
                         .foregroundStyle(.blue)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Custom / Local Endpoint")
+                        Text("Custom / Local (Experimental)")
                             .font(.subheadline.weight(.medium))
                         Text(appState.customModelID.isEmpty ? appState.customBaseURL : appState.customModelID)
                             .font(.caption2)
@@ -373,10 +389,15 @@ public struct SettingsView: View {
                     }
                     .controlSize(.mini)
                 }
+                if let warning = customEndpointWarning {
+                    Text(warning)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
             } else {
                 Picker("Provider", selection: $appState.providerChoice) {
                     Text("Anthropic (Recommended)").tag(LLMProviderChoice.anthropic)
-                    Text("OpenAI").tag(LLMProviderChoice.openAI)
+                    Text("OpenAI (Experimental)").tag(LLMProviderChoice.openAI)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -394,8 +415,14 @@ public struct SettingsView: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(Color.primary.opacity(0.07), in: Capsule())
+                        Text("Experimental")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.orange)
                         Spacer()
                     }
+                    Text("Tuned for Claude Haiku 5.5; OpenAI may miss more clicks.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
                     keyRow(
                         label: "OpenAI",
                         placeholder: "sk-...",
@@ -1017,12 +1044,17 @@ public struct SettingsView: View {
     @ViewBuilder
     private var advCustomEndpointSection: some View {
         // Optional Local / Custom Model Endpoint (Vercel AI Gateway / Ollama / LM Studio / MLX / OpenRouter)
-        Toggle("Use Local / Custom Endpoint (Vercel, Ollama, OpenRouter)", isOn: Binding(
+        Toggle("Use Local / Custom Endpoint (Experimental)", isOn: Binding(
             get: { appState.providerChoice == .custom },
             set: { appState.providerChoice = $0 ? .custom : .anthropic }
         ))
         if appState.providerChoice == .custom {
             VStack(alignment: .leading, spacing: 8) {
+                if let warning = customEndpointWarning {
+                    Text(warning)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
                 HStack(spacing: 5) {
                     presetChip("Ollama", url: "http://localhost:11434/v1", model: "qwen2.5vl:7b")
                     presetChip("LM Studio", url: "http://localhost:1234/v1", model: "local-model")

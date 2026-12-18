@@ -1742,6 +1742,7 @@ public final class JarvisOrchestrator {
         var isObserveStallRecovery: Bool = false
         var turn = 0
         let maxTurns = 30
+        var lastUnsentSay: String? = nil
 
         while !Task.isCancelled && isTaskStillCurrent(taskID) && turn < maxTurns {
             turn += 1
@@ -2693,14 +2694,13 @@ public final class JarvisOrchestrator {
                 if let txt = a.text { parts.append("\"\(txt.prefix(30))\"") }
                 return parts.joined(separator: " ")
             }.joined(separator: "; ")
-            let rawMemo = [
-                plan.say.map { "Replied: \($0)" },
-                actionSummary.isEmpty ? nil : "Ran: \(actionSummary)"
-            ].compactMap { $0 }.joined(separator: " | ")
+            let actionsMemo = actionSummary.isEmpty ? "" : "Ran: \(actionSummary)"
+            let rawMemo = actionsMemo.isEmpty ? "Observed screen." : actionsMemo
             let assistantMemo = privacyEnabled ? PrivacyRedactor.redactText(rawMemo) : rawMemo
+            let memoIndex = sessionMessages.count
             sessionMessages.append(ConversationMessage(
                 role: .assistant,
-                text: assistantMemo.isEmpty ? "Observed screen." : assistantMemo
+                text: assistantMemo
             ))
 
             // Escalation handoffs ONLY when no actions were planned (never drop planned open-session Turn-1 actions!)
@@ -2928,7 +2928,16 @@ public final class JarvisOrchestrator {
                     || plan.actions.contains { $0.op == "annotate" || $0.op == "draw" }
                 if let say = plan.say?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !say.isEmpty,
-                   shouldDisplayReply(say, actionsRan: !plan.actions.isEmpty, hasDrawings: drewThisTurn) {
+                   shouldDisplayReply(say, actionsRan: !plan.actions.isEmpty, hasDrawings: drewThisTurn)
+                    || Self.looksLikeClarificationOrWait(say) {
+                    let safeSay = privacyEnabled ? PrivacyRedactor.redactText(say) : say
+                    if memoIndex < sessionMessages.count, sessionMessages[memoIndex].role == .assistant {
+                        let updated = actionsMemo.isEmpty
+                            ? "Replied: \(safeSay)"
+                            : "Replied: \(safeSay) | \(privacyEnabled ? PrivacyRedactor.redactText(actionsMemo) : actionsMemo)"
+                        sessionMessages[memoIndex] = ConversationMessage(role: .assistant, text: updated)
+                    }
+                    lastUnsentSay = nil
                     state.appendLog("Jarvis: \(say)")
                     // Contextual Skydive-style placement: anchor beside a drawing or cursor-targeted element;
                     // otherwise float cleanly at top-center below the status pill.
@@ -2941,11 +2950,21 @@ public final class JarvisOrchestrator {
                         }
                         return nil
                     }()
-                    state.showReply(say, anchor: replyAnchor)
-                } else if didStreamSay {
-                    state.dismissReply()
+                    let hideAfter: Double = Self.looksLikeClarificationOrWait(say) ? 20.0 : 6.0
+                    state.showReply(say, autoHideAfter: hideAfter, anchor: replyAnchor)
+                } else {
+                    if let say = plan.say?.trimmingCharacters(in: .whitespacesAndNewlines), !say.isEmpty {
+                        state.appendLog("Jarvis (hidden): \(Self.trimDrawingLabel(say, maxLength: 120))")
+                    }
+                    if didStreamSay { state.dismissReply() }
                 }
                 return
+            }
+
+            if let say = plan.say?.trimmingCharacters(in: .whitespacesAndNewlines), !say.isEmpty {
+                lastUnsentSay = say
+            } else {
+                lastUnsentSay = nil
             }
 
             if didStreamSay {
@@ -2993,8 +3012,19 @@ public final class JarvisOrchestrator {
         }
 
         if isTaskStillCurrent(taskID) {
+            if !state.isScreenRecording && (state.screenRecordingCountdown ?? 0) == 0 {
+                state.liveStatusText = ""
+            }
             state.phase = .sleeping
             WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
+            if !Task.isCancelled && turn >= maxTurns {
+                SoundCuePlayer.shared.play(.done)
+                let fallback = lastUnsentSay ?? "Stopped after reaching the step limit. Let me know if you want me to keep going."
+                let safeFallback = state.enablePrivacyShield ? PrivacyRedactor.redactText(fallback) : fallback
+                sessionMessages.append(ConversationMessage(role: .assistant, text: "Replied: \(safeFallback)"))
+                state.appendLog("Jarvis: \(fallback)")
+                state.showReply(fallback, autoHideAfter: 16.0)
+            }
         }
     }
 
@@ -5862,6 +5892,16 @@ public final class JarvisOrchestrator {
 
     private func mapDrawings(_ items: [PlanAnnotation], frame: CapturedFrame?) -> [HUDDrawing] {
         mapDrawingPairs(items, frame: frame).map(\.drawing)
+    }
+
+    /// Returns true when a reply asks a clarifying question or indicates Benson is waiting on user input.
+    public nonisolated static func looksLikeClarificationOrWait(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.contains("?") { return true }
+        let low = trimmed.lowercased()
+        let cues = ["waiting", "let me know", "tell me", "what date", "missing", "invalid", "step limit"]
+        return cues.contains { low.contains($0) }
     }
 
     /// Trims a HUD drawing label cleanly at a word boundary so prices/words aren't chopped in half.
