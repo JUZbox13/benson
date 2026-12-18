@@ -1699,6 +1699,9 @@ private struct TypewriterReplyCardView: View {
                             .background(
                                 Circle().fill(useLightSurface ? Color.black.opacity(0.08) : Color.white.opacity(0.14))
                             )
+                            // 28×28 hit target per HIG Accessibility (macOS default); visual stays 22 pt.
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("Copy reply")
@@ -1712,6 +1715,9 @@ private struct TypewriterReplyCardView: View {
                                 .background(
                                     Circle().fill(useLightSurface ? Color.black.opacity(0.08) : Color.white.opacity(0.14))
                                 )
+                                // 28×28 hit target per HIG Accessibility (macOS default); visual stays 22 pt.
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help("Dismiss")

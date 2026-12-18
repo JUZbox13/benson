@@ -215,6 +215,9 @@ private struct BensonOnboardingOrb: View {
         }
         .frame(width: size, height: size)
         .onAppear {
+            // Honor Reduce Motion (HIG "Motion"): the perpetual orbit/breathe loop is
+            // decorative and must not run when the user prefers reduced motion.
+            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
             withAnimation(.linear(duration: 12.0).repeatForever(autoreverses: false)) {
                 orbitAngle = 360
             }
@@ -328,8 +331,13 @@ private struct OnboardingRootView: View {
         previewTask = nil
         previewStage = .idle
         goingForward = next >= step
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.90)) {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            // Reduce Motion: swap steps without the sliding spring (HIG "Motion").
             step = next
+        } else {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.90)) {
+                step = next
+            }
         }
     }
 

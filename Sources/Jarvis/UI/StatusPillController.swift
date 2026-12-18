@@ -788,33 +788,52 @@ private struct SkydiveStatusWidgetView: View {
                         .fill(Color(red: 0.08, green: 0.09, blue: 0.12))
                         .frame(width: 7, height: 7)
                 }
+                // 28×28 hit target per HIG Accessibility (macOS default); visual stays 19 pt.
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .onHover { hovering in isHoveringStop = hovering }
+            .accessibilityLabel(isRecActive ? "Stop screen recording" : "Stop Benson immediately")
             .help(isRecActive ? "Stop screen recording" : "Stop Benson immediately")
         }
         .padding(.leading, 11)
         .padding(.trailing, 5.5)
         .padding(.vertical, 4.5)
-        .background(
-            Capsule()
-                .fill(.ultraThinMaterial)
-                .environment(\.colorScheme, .dark)
-                .overlay(
-                    Capsule()
-                        .fill(Color(red: 0.07, green: 0.08, blue: 0.11).opacity(0.84))
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(
-                            appState.steeringNotedFlash
-                                ? Color(red: 0.30, green: 0.86, blue: 0.54).opacity(0.85)
-                                : Color.white.opacity(0.12),
-                            lineWidth: appState.steeringNotedFlash ? 1.15 : 0.8
-                        )
-                        .animation(.easeInOut(duration: 0.2), value: appState.steeringNotedFlash)
-                )
-        )
+        .background {
+            // Real Liquid Glass on macOS 26+ (adapts to Light/Dark, Reduce Transparency,
+            // Increase Contrast, and the system glass-transparency slider); painted
+            // frosted-dark fallback on macOS 14–25. HIG "Materials"/"Adopting Liquid Glass".
+            if #available(macOS 26.0, *) {
+                Color.clear
+                    .glassEffect(BensonGlass.tintedRegular, in: Capsule())
+                    .overlay {
+                        if appState.steeringNotedFlash {
+                            Capsule()
+                                .strokeBorder(Color(red: 0.30, green: 0.86, blue: 0.54).opacity(0.85), lineWidth: 1.15)
+                                .animation(.easeInOut(duration: 0.2), value: appState.steeringNotedFlash)
+                        }
+                    }
+            } else {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .environment(\.colorScheme, .dark)
+                    .overlay(
+                        Capsule()
+                            .fill(BensonGlass.darkTint.opacity(BensonGlass.legacyScrimOpacity))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                appState.steeringNotedFlash
+                                    ? Color(red: 0.30, green: 0.86, blue: 0.54).opacity(0.85)
+                                    : Color.white.opacity(0.12),
+                                lineWidth: appState.steeringNotedFlash ? 1.15 : 0.8
+                            )
+                            .animation(.easeInOut(duration: 0.2), value: appState.steeringNotedFlash)
+                    )
+            }
+        }
         .shadow(color: Color.black.opacity(0.28), radius: 12, y: 4)
         .frame(maxWidth: 240)
     }
@@ -852,12 +871,17 @@ private struct SkydiveStatusWidgetView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background {
-            ZStack {
-                DarkGlassPillBackdrop(cornerRadius: 18, isActive: visibility.isVisible)
-                Capsule()
-                    .fill(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.88))
-                Capsule()
-                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
+            if #available(macOS 26.0, *) {
+                Color.clear
+                    .glassEffect(BensonGlass.tintedRegular, in: Capsule())
+            } else {
+                ZStack {
+                    DarkGlassPillBackdrop(cornerRadius: 18, isActive: visibility.isVisible)
+                    Capsule()
+                        .fill(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.88))
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
+                }
             }
         }
         .shadow(color: Color.black.opacity(0.28), radius: 14, y: 5)
@@ -882,19 +906,24 @@ private struct SkydiveStatusWidgetView: View {
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 7)
-            .background(
-                Capsule()
-                    .fill(.ultraThinMaterial)
-                    .environment(\.colorScheme, .dark)
-                    .overlay(
-                        Capsule()
-                            .fill(Color(red: 0.07, green: 0.08, blue: 0.11).opacity(0.84))
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
-                    )
-            )
+            .background {
+                if #available(macOS 26.0, *) {
+                    Color.clear
+                        .glassEffect(BensonGlass.tintedRegular, in: Capsule())
+                } else {
+                    Capsule()
+                        .fill(.ultraThinMaterial)
+                        .environment(\.colorScheme, .dark)
+                        .overlay(
+                            Capsule()
+                                .fill(BensonGlass.darkTint.opacity(BensonGlass.legacyScrimOpacity))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
+                        )
+                }
+            }
             .overlay(alignment: .bottom) {
                 DrainingHairlineBar(
                     startedAt: appState.undoChipStartedAt,
@@ -935,7 +964,7 @@ private struct SkydiveStatusWidgetView: View {
                         .truncationMode(.tail)
                     Spacer()
                     Image(systemName: "arrow.up.right.square")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Color.white.opacity(0.6))
                 }
                 .padding(.horizontal, 8)
@@ -962,117 +991,15 @@ private struct SkydiveStatusWidgetView: View {
 
     private func confirmPill(_ pending: PendingConfirmation) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(Color(red: 1.0, green: 0.74, blue: 0.30).opacity(0.16))
-                        .frame(width: 28, height: 28)
-                    Image(systemName: "exclamationmark.shield.fill")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.36))
-                }
-                .padding(.top, 1)
+            confirmHeader(pending)
 
-                VStack(alignment: .leading, spacing: 2.5) {
-                    Text(pending.summary)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.white)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if !pending.reason.isEmpty {
-                        Text(pending.reason)
-                            .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.68))
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-
-            if !pending.commandPreview.isEmpty {
-                Text(pending.commandPreview)
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.86))
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.white.opacity(0.06))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.7)
-                            )
-                    )
-            }
+            commandPreviewBox(pending)
 
             Rectangle()
                 .fill(Color.white.opacity(0.09))
                 .frame(height: 0.7)
 
-            HStack(spacing: 6) {
-                Button {
-                    SafetyGate.shared.resolveConfirmation(approved: false)
-                } label: {
-                    Text("Cancel")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.78))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5.5)
-                        .background(Color.white.opacity(0.09), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Spacer(minLength: 4)
-
-                if pending.allowSessionRemember {
-                    Button {
-                        guard confirmReady && isConfirmationCooldownElapsed() else { return }
-                        SafetyGate.shared.resolveConfirmation(approved: true, allowSession: true)
-                    } label: {
-                        Text("This session")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.90))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5.5)
-                            .background(
-                                Capsule()
-                                    .fill(Color.white.opacity(0.08))
-                                    .overlay(
-                                        Capsule()
-                                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
-                                    )
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .opacity(confirmReady ? 1.0 : 0.70)
-                    .animation(.easeOut(duration: 0.12), value: confirmReady)
-                    .help("Allow this action for the rest of the session")
-                }
-
-                Button {
-                    guard confirmReady && isConfirmationCooldownElapsed() else { return }
-                    SafetyGate.shared.resolveConfirmation(approved: true)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("Confirm")
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .foregroundStyle(Color(red: 0.06, green: 0.07, blue: 0.09))
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 5.5)
-                    .background(Color.white, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .opacity(confirmReady ? 1.0 : 0.70)
-                .animation(.easeOut(duration: 0.12), value: confirmReady)
-            }
+            confirmActionButtons(pending)
 
             if appState.requireVoiceConfirmation {
                 Text("Or say \"confirm\" or \"cancel\"")
@@ -1086,6 +1013,179 @@ private struct SkydiveStatusWidgetView: View {
         .padding(.vertical, 12)
         .frame(width: 344)
         .background {
+            confirmCardBackground()
+        }
+        .overlay(alignment: .bottom) {
+            DrainingHairlineBar(
+                startedAt: SafetyGate.shared.confirmationStartedAt ?? confirmArmedAt,
+                duration: SafetyGate.confirmationTimeoutSeconds,
+                isPaused: !visibility.isVisible,
+                color: Color(red: 1.0, green: 0.74, blue: 0.30).opacity(0.85)
+            )
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .shadow(color: Color.black.opacity(0.44), radius: 24, y: 10)
+        // Accessibility: this is the app's safety-critical surface, so it must be visible to
+        // VoiceOver (the panel itself is non-activating) and announced when it appears.
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityLabel("Confirmation required. \(pending.summary)")
+        .onAppear {
+            Self.postVoiceOverAnnouncement("Benson needs confirmation: \(pending.summary)")
+        }
+        .onChange(of: pending.summary) { _, newValue in
+            Self.postVoiceOverAnnouncement("Benson needs confirmation: \(newValue)")
+        }
+    }
+
+    /// Asks VoiceOver to speak `message` via the public AppKit announcement API
+    /// (`NSAccessibilityAnnouncementRequestedNotification`, macOS 10.7+). The confirmation
+    /// card lives in a non-activating panel, so a spoken announcement is the only way an
+    /// assistive user learns a destructive action is awaiting them.
+    private static func postVoiceOverAnnouncement(_ message: String) {
+        NSAccessibility.post(
+            element: NSApp,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSNumber(value: NSAccessibilityPriorityLevel.high.rawValue)
+            ]
+        )
+    }
+
+    /// Shield badge + summary/reason header of the confirmation card.
+    @ViewBuilder
+    private func confirmHeader(_ pending: PendingConfirmation) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(Color(red: 1.0, green: 0.74, blue: 0.30).opacity(0.16))
+                    .frame(width: 28, height: 28)
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.36))
+            }
+            .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text(pending.summary)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if !pending.reason.isEmpty {
+                    Text(pending.reason)
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.68))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// Monospaced preview of the command awaiting confirmation.
+    @ViewBuilder
+    private func commandPreviewBox(_ pending: PendingConfirmation) -> some View {
+        if !pending.commandPreview.isEmpty {
+            Text(pending.commandPreview)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.86))
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .accessibilityLabel("Command to run: \(pending.commandPreview)")
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.white.opacity(0.06))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.7)
+                        )
+                )
+        }
+    }
+
+    /// Cancel / This-session / Confirm triage row, extracted so the compiler type-checks
+    /// it independently of the (large) confirm-card expression.
+    @ViewBuilder
+    private func confirmActionButtons(_ pending: PendingConfirmation) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                SafetyGate.shared.resolveConfirmation(approved: false)
+            } label: {
+                Text("Cancel")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.78))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5.5)
+                    .background(Color.white.opacity(0.09), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cancel and do not run")
+
+            Spacer(minLength: 4)
+
+            if pending.allowSessionRemember {
+                Button {
+                    guard confirmReady && isConfirmationCooldownElapsed() else { return }
+                    SafetyGate.shared.resolveConfirmation(approved: true, allowSession: true)
+                } label: {
+                    Text("This session")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.90))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.08))
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .opacity(confirmReady ? 1.0 : 0.70)
+                .animation(.easeOut(duration: 0.12), value: confirmReady)
+                .help("Allow this action for the rest of the session")
+                .accessibilityLabel("Approve for the rest of this session")
+            }
+
+            Button {
+                guard confirmReady && isConfirmationCooldownElapsed() else { return }
+                SafetyGate.shared.resolveConfirmation(approved: true)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("Confirm")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(Color(red: 0.06, green: 0.07, blue: 0.09))
+                .padding(.horizontal, 13)
+                .padding(.vertical, 5.5)
+                .background(Color.white, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .opacity(confirmReady ? 1.0 : 0.70)
+            .animation(.easeOut(duration: 0.12), value: confirmReady)
+            .accessibilityLabel("Confirm and run now")
+        }
+    }
+
+    /// Real Liquid Glass card background on macOS 26+; the painted frosted-dark stack
+    /// (hudWindow backdrop + gradient + hairline stroke) below that, unchanged.
+    @ViewBuilder
+    private func confirmCardBackground() -> some View {
+        if #available(macOS 26.0, *) {
+            Color.clear
+                .glassEffect(BensonGlass.tintedRegular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        } else {
             ZStack {
                 DarkGlassPillBackdrop(cornerRadius: 20, isActive: visibility.isVisible)
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -1113,16 +1213,6 @@ private struct SkydiveStatusWidgetView: View {
                     )
             }
         }
-        .overlay(alignment: .bottom) {
-            DrainingHairlineBar(
-                startedAt: SafetyGate.shared.confirmationStartedAt ?? confirmArmedAt,
-                duration: SafetyGate.confirmationTimeoutSeconds,
-                isPaused: !visibility.isVisible,
-                color: Color(red: 1.0, green: 0.74, blue: 0.30).opacity(0.85)
-            )
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .shadow(color: Color.black.opacity(0.44), radius: 24, y: 10)
     }
 }
 

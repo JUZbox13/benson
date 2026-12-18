@@ -352,7 +352,7 @@ private struct NotchCommandBarView: View {
                     Image(systemName: "mic.fill")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.68))
-                        .frame(width: 26, height: 26)
+                        .frame(width: 28, height: 28)
                         .background(Color.white.opacity(0.08), in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -364,7 +364,7 @@ private struct NotchCommandBarView: View {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(.black)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 28, height: 28)
                         .background(
                             viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 ? Color.white.opacity(0.32)
@@ -379,16 +379,22 @@ private struct NotchCommandBarView: View {
             .padding(.bottom, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(
-            UnevenRoundedRectangle(
-                topLeadingRadius: 0,
-                bottomLeadingRadius: 20,
-                bottomTrailingRadius: 20,
-                topTrailingRadius: 0,
-                style: .continuous
-            )
-            .fill(Color.black)
-            .overlay(
+        .background {
+            // Real Liquid Glass on macOS 26+ (tinted near-black to keep the white foreground
+            // legible and the notch-flush identity); painted-black fallback on macOS 14–25.
+            if #available(macOS 26.0, *) {
+                Color.clear
+                    .glassEffect(
+                        BensonGlass.tintedRegular,
+                        in: UnevenRoundedRectangle(
+                            topLeadingRadius: 0,
+                            bottomLeadingRadius: 20,
+                            bottomTrailingRadius: 20,
+                            topTrailingRadius: 0,
+                            style: .continuous
+                        )
+                    )
+            } else {
                 UnevenRoundedRectangle(
                     topLeadingRadius: 0,
                     bottomLeadingRadius: 20,
@@ -396,9 +402,19 @@ private struct NotchCommandBarView: View {
                     topTrailingRadius: 0,
                     style: .continuous
                 )
-                .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
-            )
-        )
+                .fill(Color.black)
+                .overlay(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 0,
+                        bottomLeadingRadius: 20,
+                        bottomTrailingRadius: 20,
+                        topTrailingRadius: 0,
+                        style: .continuous
+                    )
+                    .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
+                )
+            }
+        }
         .task(id: viewModel.focusTrigger) {
             try? await Task.sleep(nanoseconds: 35_000_000)
             isFieldFocused = true

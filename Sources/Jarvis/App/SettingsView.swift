@@ -219,7 +219,7 @@ public struct SettingsView: View {
                 HStack(spacing: 3) {
                     Text("Download")
                     Image(systemName: "arrow.up.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                 }
                 .font(.caption2.weight(.semibold))
             }
@@ -332,7 +332,7 @@ public struct SettingsView: View {
                         LocalWatcherManager.shared.cancelAll()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 8.5, weight: .bold))
+                            .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(.secondary)
                             .frame(width: 16, height: 16)
                             .background(Color.primary.opacity(0.08), in: Circle())
