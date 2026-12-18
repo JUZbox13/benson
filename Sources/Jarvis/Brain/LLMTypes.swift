@@ -105,7 +105,7 @@ public enum ReasoningEffortLevel: String, CaseIterable, Identifiable, Codable, S
 }
 
 /// Coordinate space used by a vision model for image-relative `(x, y)` actions and annotations.
-public enum CoordinateSpace: String, CaseIterable, Identifiable, Codable, Sendable {
+public enum ModelCoordinateSpace: String, CaseIterable, Identifiable, Codable, Sendable {
     case auto = "auto"
     case pixels = "pixels"
     case normalized1000 = "normalized1000"
@@ -132,7 +132,7 @@ public enum CoordinateSpace: String, CaseIterable, Identifiable, Codable, Sendab
     }
 
     /// Resolves `.auto` to a concrete space based on model ID and optional base URL.
-    public func resolved(modelID: String, baseURL: String? = nil) -> CoordinateSpace {
+    public func resolved(modelID: String, baseURL: String? = nil) -> ModelCoordinateSpace {
         if self != .auto { return self }
         let m = modelID.lowercased()
         let u = (baseURL ?? "").lowercased()

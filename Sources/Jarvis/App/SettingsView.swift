@@ -1140,7 +1140,7 @@ public struct SettingsView: View {
                         Text("Coords")
                             .frame(width: 84, alignment: .leading)
                         Picker("Coords", selection: $appState.customCoordinateSpace) {
-                            ForEach(CoordinateSpace.allCases) { space in
+                            ForEach(ModelCoordinateSpace.allCases) { space in
                                 Text(space.shortLabel).tag(space)
                             }
                         }

@@ -306,7 +306,7 @@ public final class JarvisOrchestrator {
     private struct ActiveSpeculativeDraft {
         let normalizedCmd: String
         let fromOpenSession: Bool
-        let coordinateSpace: CoordinateSpace
+        let coordinateSpace: ModelCoordinateSpace
         let bridge: SpeculativeStreamBridge
         let perceptionTask: Task<SpeculativePerceptionBundle?, Never>
         let llmTask: Task<SpeculativeDraftOutcome?, Never>
@@ -1563,7 +1563,7 @@ public final class JarvisOrchestrator {
         privacyEnabled: Bool,
         excludedApps: Set<String>,
         taskID: UUID,
-        coordinateSpace: CoordinateSpace = .pixels
+        coordinateSpace: ModelCoordinateSpace = .pixels
     ) async {
         guard !planAnns.isEmpty else { return }
         let state = AppState.shared
@@ -4340,7 +4340,7 @@ public final class JarvisOrchestrator {
         return nil
     }
 
-    public nonisolated static func formatModelPoint(_ point: CGPoint, space: CoordinateSpace) -> String {
+    public nonisolated static func formatModelPoint(_ point: CGPoint, space: ModelCoordinateSpace) -> String {
         if space == .normalized1 {
             return String(format: "(%.3f,%.3f)", Double(point.x), Double(point.y))
         }
@@ -4350,7 +4350,7 @@ public final class JarvisOrchestrator {
     private nonisolated static func pointerLogicalPoint(
         for action: ActionStep,
         frame: CapturedFrame?,
-        coordinateSpace: CoordinateSpace = .pixels
+        coordinateSpace: ModelCoordinateSpace = .pixels
     ) -> CGPoint? {
         guard action.op == "click" || action.op == "double_click" || action.op == "right_click" || action.op == "hover" || action.op == "drag",
               let x = action.x, let y = action.y, x.isFinite, y.isFinite else {
@@ -4362,7 +4362,7 @@ public final class JarvisOrchestrator {
     private nonisolated static func dragEndLogicalPoint(
         for action: ActionStep,
         frame: CapturedFrame?,
-        coordinateSpace: CoordinateSpace = .pixels
+        coordinateSpace: ModelCoordinateSpace = .pixels
     ) -> CGPoint? {
         guard action.op == "drag",
               let ex = action.end_x, let ey = action.end_y, ex.isFinite, ey.isFinite else {
@@ -4410,7 +4410,7 @@ public final class JarvisOrchestrator {
         private let frame: CapturedFrame?
         private let initialFrontmostApp: String
         private let initialFrontmostBundleID: String
-        private let coordinateSpace: CoordinateSpace
+        private let coordinateSpace: ModelCoordinateSpace
         private let continuation: AsyncStream<ActionStep>.Continuation
         private var drainTask: Task<Void, Never>?
         private var haltedForPostStream = false
@@ -4430,7 +4430,7 @@ public final class JarvisOrchestrator {
             frame: CapturedFrame?,
             initialFrontmostApp: String,
             initialFrontmostBundleID: String,
-            coordinateSpace: CoordinateSpace = .pixels
+            coordinateSpace: ModelCoordinateSpace = .pixels
         ) {
             self.orchestrator = orchestrator
             self.taskID = taskID
@@ -4775,7 +4775,7 @@ public final class JarvisOrchestrator {
         _ action: ActionStep,
         frame: CapturedFrame?,
         alreadyDodged: Bool = false,
-        coordinateSpace: CoordinateSpace = .pixels
+        coordinateSpace: ModelCoordinateSpace = .pixels
     ) async -> ResolvedSafetyTarget {
         if (action.op == "ax_press" || action.op == "ax_set_value"), let id = action.id,
            let node = AccessibilityEngine.shared.cachedNode(id: id) {
@@ -4847,7 +4847,7 @@ public final class JarvisOrchestrator {
         frame: CapturedFrame?,
         initialFrontmostApp: String,
         initialFrontmostBundleID: String,
-        coordinateSpace: CoordinateSpace = .pixels
+        coordinateSpace: ModelCoordinateSpace = .pixels
     ) async -> (results: [String], didNavOrSearch: Bool, didHover: Bool, anyActionFailed: Bool, hitSecureInput: Bool, roiUnchanged: Bool, lastClickPoint: CGPoint?) {
         var log: [String] = []
         var didNavOrSearch = false
@@ -5047,7 +5047,7 @@ public final class JarvisOrchestrator {
                             allowConfirmation: true,
                             shouldVerifyROI: false,
                             clearExistingEphemeralDrawings: shouldClearDrawings,
-                            coordinateSpace: self.coordinateSpace
+                            coordinateSpace: coordinateSpace
                         )
                         if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
                         return (res, roi)
@@ -5216,7 +5216,7 @@ public final class JarvisOrchestrator {
         allowConfirmation: Bool = true,
         shouldVerifyROI: Bool = false,
         clearExistingEphemeralDrawings: Bool = true,
-        coordinateSpace: CoordinateSpace = .pixels
+        coordinateSpace: ModelCoordinateSpace = .pixels
     ) async -> SingleExecResult {
         let state = AppState.shared
         let privacyOn = state.enablePrivacyShield
@@ -5864,7 +5864,7 @@ public final class JarvisOrchestrator {
         let fastModel: String
         let visionModel: String
         let deepModel: String
-        let coordinateSpace: CoordinateSpace
+        let coordinateSpace: ModelCoordinateSpace
 
         func modelID(for tier: ModelTier) -> String {
             switch tier {
@@ -5962,7 +5962,7 @@ public final class JarvisOrchestrator {
     private func mapDrawingPairs(
         _ items: [PlanAnnotation],
         frame: CapturedFrame?,
-        coordinateSpace: CoordinateSpace = .pixels
+        coordinateSpace: ModelCoordinateSpace = .pixels
     ) -> [(spec: PlanAnnotation, drawing: HUDDrawing)] {
         let (sx, sy) = frame?.scaleFactors() ?? (1.0, 1.0)
         let (msx, msy) = frame?.modelScaleFactors(space: coordinateSpace) ?? (1.0, 1.0)
@@ -6845,7 +6845,7 @@ public final class JarvisOrchestrator {
         privacyEnabled: Bool,
         extraUntrustedContext: [String] = [],
         memorySnippet: String? = nil,
-        coordinateSpace: CoordinateSpace = .pixels
+        coordinateSpace: ModelCoordinateSpace = .pixels
     ) -> String {
         var parts: [String] = []
         if let command {

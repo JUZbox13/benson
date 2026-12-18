@@ -396,7 +396,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         if includeReasoningEffort, let effort = payload.reasoningEffort.customOpenAIValue(isLocal: isLocal) {
             body["reasoning_effort"] = effort
         }
-        if includeThinkingToggle && payload.reasoningEffort == .lowest && CoordinateSpace.supportsThinkingToggle(modelID: payload.modelID) {
+        if includeThinkingToggle && payload.reasoningEffort == .lowest && ModelCoordinateSpace.supportsThinkingToggle(modelID: payload.modelID) {
             body["chat_template_kwargs"] = ["enable_thinking": false]
         }
         return body

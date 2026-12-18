@@ -315,15 +315,15 @@ final class Tier2Tests: XCTestCase {
     }
 
     func testV055CoordinateSpaceAndMissedFinalClickGuard() {
-        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "Qwen/Qwen3.8-27B"), .normalized1000)
-        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "qwen3.5:9b"), .normalized1000)
-        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "Hcompany/Holo3.1-35B-A3B"), .normalized1000)
-        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "GUI-Owl-1.5-4B"), .normalized1000)
-        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "google/gemini-2.5-flash"), .normalized1000)
-        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "moondream3"), .normalized1)
-        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "qwen2.5vl:7b"), .pixels)
-        XCTAssertEqual(CoordinateSpace.auto.resolved(modelID: "anthropic/claude-haiku-5-5"), .pixels)
-        XCTAssertEqual(CoordinateSpace.pixels.resolved(modelID: "Qwen/Qwen3.8-27B"), .pixels)
+        XCTAssertEqual(ModelCoordinateSpace.auto.resolved(modelID: "Qwen/Qwen3.8-27B"), .normalized1000)
+        XCTAssertEqual(ModelCoordinateSpace.auto.resolved(modelID: "qwen3.5:9b"), .normalized1000)
+        XCTAssertEqual(ModelCoordinateSpace.auto.resolved(modelID: "Hcompany/Holo3.1-35B-A3B"), .normalized1000)
+        XCTAssertEqual(ModelCoordinateSpace.auto.resolved(modelID: "GUI-Owl-1.5-4B"), .normalized1000)
+        XCTAssertEqual(ModelCoordinateSpace.auto.resolved(modelID: "google/gemini-2.5-flash"), .normalized1000)
+        XCTAssertEqual(ModelCoordinateSpace.auto.resolved(modelID: "moondream3"), .normalized1)
+        XCTAssertEqual(ModelCoordinateSpace.auto.resolved(modelID: "qwen2.5vl:7b"), .pixels)
+        XCTAssertEqual(ModelCoordinateSpace.auto.resolved(modelID: "anthropic/claude-haiku-5-5"), .pixels)
+        XCTAssertEqual(ModelCoordinateSpace.pixels.resolved(modelID: "Qwen/Qwen3.8-27B"), .pixels)
 
         let frame = CapturedFrame(
             jpegData: Data(),

@@ -179,7 +179,7 @@ public struct CapturedFrame: Sendable {
         )
     }
 
-    public func toLogicalPoint(modelX: Double, modelY: Double, space: CoordinateSpace) -> CGPoint {
+    public func toLogicalPoint(modelX: Double, modelY: Double, space: ModelCoordinateSpace) -> CGPoint {
         guard encodedSize.width > 0, encodedSize.height > 0 else {
             return toLogicalPoint(imageX: modelX, imageY: modelY)
         }
@@ -199,7 +199,7 @@ public struct CapturedFrame: Sendable {
         }
     }
 
-    public func toModelPoint(imagePoint: CGPoint, space: CoordinateSpace) -> CGPoint {
+    public func toModelPoint(imagePoint: CGPoint, space: ModelCoordinateSpace) -> CGPoint {
         guard encodedSize.width > 0, encodedSize.height > 0 else { return imagePoint }
         switch space {
         case .normalized1000:
@@ -217,7 +217,7 @@ public struct CapturedFrame: Sendable {
         }
     }
 
-    public func modelScaleFactors(space: CoordinateSpace) -> (sx: Double, sy: Double) {
+    public func modelScaleFactors(space: ModelCoordinateSpace) -> (sx: Double, sy: Double) {
         switch space {
         case .normalized1000:
             return (Double(logicalBounds.width) / 1000.0, Double(logicalBounds.height) / 1000.0)
@@ -228,7 +228,7 @@ public struct CapturedFrame: Sendable {
         }
     }
 
-    public func promptCoordinateSize(space: CoordinateSpace) -> CGSize {
+    public func promptCoordinateSize(space: ModelCoordinateSpace) -> CGSize {
         switch space {
         case .normalized1000: return CGSize(width: 1000, height: 1000)
         case .normalized1: return CGSize(width: 1, height: 1)
