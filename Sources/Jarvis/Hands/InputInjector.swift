@@ -36,6 +36,8 @@ public final class InputInjector: @unchecked Sendable {
         var pttIsDown: Bool = false
         var rightCmdHeld: Bool = false
         var rightOptionHeld: Bool = false
+        var carbonNotchHotkeyActive: Bool = false
+        var lastNotchTriggerAt: CFAbsoluteTime = 0
     }
 
     private final class ClipboardRestoreState: @unchecked Sendable {
@@ -170,6 +172,24 @@ public final class InputInjector: @unchecked Sendable {
     private var isStartingTap = false
     private var eventTap: CFMachPort?
     private var tapThread: Thread?
+    private var carbonHotKeyHandler: EventHandlerRef?
+    private var carbonNotchHotKeyRef: EventHotKeyRef?
+    private static let carbonHotKeySignature: OSType = 0x424E_534E // 'BNSN'
+    private static let carbonNotchHotKeyID: UInt32 = 1
+
+    /// Maps a `NotchBarHotkey` to its Carbon `RegisterEventHotKey` `(keyCode, modifiers)` pair.
+    public static func carbonHotKeySpec(for hotkey: NotchBarHotkey) -> (keyCode: UInt32, modifiers: UInt32) {
+        switch hotkey {
+        case .optionSpace:
+            return (UInt32(kVK_Space), UInt32(optionKey))
+        case .cmdShiftSpace:
+            return (UInt32(kVK_Space), UInt32(cmdKey | shiftKey))
+        case .ctrlSpace:
+            return (UInt32(kVK_Space), UInt32(controlKey))
+        case .optionJ:
+            return (UInt32(kVK_ANSI_J), UInt32(optionKey))
+        }
+    }
 
     private init() {}
 
@@ -235,6 +255,96 @@ public final class InputInjector: @unchecked Sendable {
         if shouldEmitUp {
             onPushToTalkUp?()
         }
+        registerCarbonNotchHotKey(notch)
+    }
+
+    private func triggerNotchBarDebounced() {
+        let now = CFAbsoluteTimeGetCurrent()
+        let allowed: Bool = tapState.withLock { state in
+            if now - state.lastNotchTriggerAt < 0.18 {
+                return false
+            }
+            state.lastNotchTriggerAt = now
+            return true
+        }
+        if allowed {
+            onManualWakeHotkey?()
+        }
+    }
+
+    /// Registers the Notch Command Bar hotkey via Carbon `RegisterEventHotKey` so it works globally
+    /// without requiring macOS Input Monitoring permission and consumes the keystroke cleanly.
+    private func registerCarbonNotchHotKey(_ hotkey: NotchBarHotkey) {
+        let work: @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            self.lifecycleLock.lock()
+            if let existing = self.carbonNotchHotKeyRef {
+                UnregisterEventHotKey(existing)
+                self.carbonNotchHotKeyRef = nil
+            }
+            if self.carbonHotKeyHandler == nil {
+                var eventSpec = EventTypeSpec(
+                    eventClass: OSType(kEventClassKeyboard),
+                    eventKind: UInt32(kEventHotKeyPressed)
+                )
+                let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+                var handlerRef: EventHandlerRef?
+                let installStatus = InstallEventHandler(
+                    GetApplicationEventTarget(),
+                    { _, event, userInfo -> OSStatus in
+                        guard let userInfo, let event else { return OSStatus(eventNotHandledErr) }
+                        var hkID = EventHotKeyID()
+                        let status = GetEventParameter(
+                            event,
+                            EventParamName(kEventParamDirectObject),
+                            EventParamType(typeEventHotKeyID),
+                            nil,
+                            MemoryLayout<EventHotKeyID>.size,
+                            nil,
+                            &hkID
+                        )
+                        guard status == noErr,
+                              hkID.signature == InputInjector.carbonHotKeySignature,
+                              hkID.id == InputInjector.carbonNotchHotKeyID else {
+                            return OSStatus(eventNotHandledErr)
+                        }
+                        let injector = Unmanaged<InputInjector>.fromOpaque(userInfo).takeUnretainedValue()
+                        injector.triggerNotchBarDebounced()
+                        return noErr
+                    },
+                    1,
+                    &eventSpec,
+                    selfPtr,
+                    &handlerRef
+                )
+                if installStatus == noErr {
+                    self.carbonHotKeyHandler = handlerRef
+                }
+            }
+
+            let spec = Self.carbonHotKeySpec(for: hotkey)
+            let hkID = EventHotKeyID(signature: Self.carbonHotKeySignature, id: Self.carbonNotchHotKeyID)
+            var ref: EventHotKeyRef?
+            let regStatus = RegisterEventHotKey(
+                spec.keyCode,
+                spec.modifiers,
+                hkID,
+                GetApplicationEventTarget(),
+                0,
+                &ref
+            )
+            let isActive = (regStatus == noErr && ref != nil)
+            self.carbonNotchHotKeyRef = isActive ? ref : nil
+            self.lifecycleLock.unlock()
+
+            self.tapState.withLock { $0.carbonNotchHotkeyActive = isActive }
+        }
+
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
     }
 
     /// Current live cursor position in global macOS top-left logical coordinates (matches CGEvent & ScreenCaptureKit).
@@ -251,6 +361,9 @@ public final class InputInjector: @unchecked Sendable {
     // MARK: - Global Hardware Kill-Switch & Preemption Monitor
 
     public func startHardwareMonitor() {
+        let currentNotch = tapState.withLock { $0.notchHotkey }
+        registerCarbonNotchHotKey(currentNotch)
+
         lifecycleLock.lock()
         if eventTap != nil || isStartingTap {
             lifecycleLock.unlock()
@@ -434,20 +547,23 @@ public final class InputInjector: @unchecked Sendable {
                 }
             }
 
-            // Configurable Notch Command Bar toggle
-            let notchTriggered: Bool
-            switch notchHot {
-            case .optionSpace:
-                notchTriggered = (keyCode == Int64(kVK_Space)) && flags.contains(.maskAlternate) && !flags.contains(.maskCommand) && !flags.contains(.maskControl)
-            case .cmdShiftSpace:
-                notchTriggered = (keyCode == Int64(kVK_Space)) && flags.contains(.maskCommand) && flags.contains(.maskShift) && !flags.contains(.maskAlternate)
-            case .ctrlSpace:
-                notchTriggered = (keyCode == Int64(kVK_Space)) && flags.contains(.maskControl) && !flags.contains(.maskCommand) && !flags.contains(.maskAlternate)
-            case .optionJ:
-                notchTriggered = (keyCode == Int64(kVK_ANSI_J)) && flags.contains(.maskAlternate) && !flags.contains(.maskCommand) && !flags.contains(.maskControl)
-            }
-            if notchTriggered {
-                onManualWakeHotkey?()
+            // Configurable Notch Command Bar toggle (fallback when Carbon hotkey isn't registered)
+            let carbonActive = tapState.withLock { $0.carbonNotchHotkeyActive }
+            if !carbonActive {
+                let notchTriggered: Bool
+                switch notchHot {
+                case .optionSpace:
+                    notchTriggered = (keyCode == Int64(kVK_Space)) && flags.contains(.maskAlternate) && !flags.contains(.maskCommand) && !flags.contains(.maskControl)
+                case .cmdShiftSpace:
+                    notchTriggered = (keyCode == Int64(kVK_Space)) && flags.contains(.maskCommand) && flags.contains(.maskShift) && !flags.contains(.maskAlternate)
+                case .ctrlSpace:
+                    notchTriggered = (keyCode == Int64(kVK_Space)) && flags.contains(.maskControl) && !flags.contains(.maskCommand) && !flags.contains(.maskAlternate)
+                case .optionJ:
+                    notchTriggered = (keyCode == Int64(kVK_ANSI_J)) && flags.contains(.maskAlternate) && !flags.contains(.maskCommand) && !flags.contains(.maskControl)
+                }
+                if notchTriggered {
+                    triggerNotchBarDebounced()
+                }
             }
         }
     }

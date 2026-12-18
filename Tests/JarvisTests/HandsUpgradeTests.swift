@@ -411,4 +411,22 @@ final class HandsUpgradeTests: XCTestCase {
         XCTAssertEqual(SystemToolsEngine.canonicalSupportedBrowserName(appName: nil, bundleID: "com.brave.Browser"), "Brave Browser")
         XCTAssertNil(SystemToolsEngine.canonicalSupportedBrowserName(appName: "Notes", bundleID: "com.apple.Notes"))
     }
+
+    func testCarbonHotKeySpecCoversAllNotchBarHotkeys() {
+        let optSpace = InputInjector.carbonHotKeySpec(for: .optionSpace)
+        XCTAssertEqual(optSpace.keyCode, 49) // kVK_Space
+        XCTAssertNotEqual(optSpace.modifiers, 0)
+
+        let cmdShiftSpace = InputInjector.carbonHotKeySpec(for: .cmdShiftSpace)
+        XCTAssertEqual(cmdShiftSpace.keyCode, 49)
+        XCTAssertNotEqual(cmdShiftSpace.modifiers, optSpace.modifiers)
+
+        let ctrlSpace = InputInjector.carbonHotKeySpec(for: .ctrlSpace)
+        XCTAssertEqual(ctrlSpace.keyCode, 49)
+        XCTAssertNotEqual(ctrlSpace.modifiers, optSpace.modifiers)
+
+        let optJ = InputInjector.carbonHotKeySpec(for: .optionJ)
+        XCTAssertEqual(optJ.keyCode, 38) // kVK_ANSI_J
+        XCTAssertEqual(optJ.modifiers, optSpace.modifiers)
+    }
 }
