@@ -7385,18 +7385,50 @@ public final class JarvisOrchestrator {
         return clauses.count >= 2
     }
 
-    private nonisolated static func looksLikeCursorThisCommand(_ text: String) -> Bool {
-        let low = " \(text.lowercased()) "
-        let cues = [" this ", " this?", " this.", " here ", " here?", " that button", " that link", " under my cursor", " pointing at", " hovering"]
-        return cues.contains { low.contains($0) }
+    public nonisolated static func looksLikeCursorThisCommand(_ text: String) -> Bool {
+        let normalized = text
+            .replacingOccurrences(of: "’", with: "'")
+            .lowercased()
+        let low = " \(normalized) "
+        let explicitPointerCues = [
+            " under my cursor", " under the cursor", " under my mouse", " under the mouse",
+            " where my cursor", " where my mouse", " at my cursor", " at the cursor",
+            " pointing at", " hovering"
+        ]
+        if explicitPointerCues.contains(where: { low.contains($0) }) {
+            return true
+        }
+        let wholeViewCues = [
+            "this page", "this screen", "this window", "this tab", "this site", "this website",
+            "this app", "this view", "this feed", "this email", "this document", "this doc",
+            "this pdf", "this file", "this article", "this thread", "this chat", "this post",
+            "this tweet", "this video", "this table", "this list", "this sheet", "this chart",
+            "this graph", "this image", "this photo", "this screenshot", "this dashboard",
+            "this whole", "all of this", "the page", "the screen", "the window", "the whole",
+            "entire ", "going on here", "on here", "in here"
+        ]
+        if wholeViewCues.contains(where: { low.contains($0) }) {
+            return false
+        }
+        let deicticCursorCues = [
+            " right here", " click here", " tap here", " type here", " paste here",
+            " scroll here", " zoom here", " zoom in here",
+            " click this", " tap this", " press this", " double click this", " right click this",
+            " what is this", " what's this", " whats this", " who is this", " who's this", " whos this",
+            " circle this", " highlight this",
+            " this button", " this link", " this icon", " this one",
+            " that button", " that link", " that icon"
+        ]
+        return deicticCursorCues.contains { low.contains($0) }
     }
 
     private func shouldStartWithVision(command: String) -> Bool {
-        let low = command.lowercased()
+        let low = command.replacingOccurrences(of: "’", with: "'").lowercased()
         let visualTriggers = [
-            "what's on", "what is on", "look at", "see on", "screen", "circle", "highlight",
-            "point to", "arrow", "draw", "annotate", "describe", "this image", "this graph",
-            "this chart", "figma", "photoshop", "whatsapp", "twitter", " on x"
+            "what's on", "what is on", "what's going on", "whats going on", "look at", "see on",
+            "screen", "circle", "highlight", "point to", "arrow", "draw", "annotate", "describe",
+            "explain this", "this page", "this screen", "this window", "this tab",
+            "this image", "this graph", "this chart", "figma", "photoshop", "whatsapp", "twitter", " on x"
         ]
         return visualTriggers.contains { low.contains($0) }
     }

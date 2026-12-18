@@ -103,6 +103,27 @@ final class AudioUpgradeTests: XCTestCase {
             "close tab"
         )
 
+        // Expanded gated near-misses, greetings, action verbs & "can/could/would you"
+        XCTAssertEqual(
+            WakeAndSTTManager.extractAfterWakeWord(in: "hey incent", wakeWord: "benson"),
+            ""
+        )
+        XCTAssertEqual(
+            WakeAndSTTManager.extractAfterWakeWord(in: "hi enson, check flights", wakeWord: "benson"),
+            "check flights"
+        )
+        XCTAssertEqual(
+            WakeAndSTTManager.extractAfterWakeWord(in: "incent, can you annotate the page", wakeWord: "benson"),
+            "can you annotate the page"
+        )
+        XCTAssertEqual(
+            WakeAndSTTManager.extractAfterWakeWord(in: "venson, check my email", wakeWord: "benson"),
+            "check my email"
+        )
+        XCTAssertNil(WakeAndSTTManager.extractAfterWakeWord(in: "incent", wakeWord: "benson"))
+        XCTAssertNil(WakeAndSTTManager.extractAfterWakeWord(in: "vincent can drive", wakeWord: "benson"))
+        XCTAssertNil(WakeAndSTTManager.extractAfterWakeWord(in: "the incentive open now", wakeWord: "benson"))
+
         // Ungated mentions & sentence-boundary-separated vocatives remain strictly nil
         XCTAssertNil(WakeAndSTTManager.extractAfterWakeWord(in: "vincent went home", wakeWord: "benson"))
         XCTAssertNil(WakeAndSTTManager.extractAfterWakeWord(in: "penson went home", wakeWord: "benson"))
@@ -135,7 +156,7 @@ final class AudioUpgradeTests: XCTestCase {
         XCTAssertFalse(ids.contains(8)) // byte fallback skipped
         XCTAssertFalse(ids.contains(9))
         XCTAssertTrue(tokenizer.wakeBiasTokenIDs(for: "   ").isEmpty)
-        XCTAssertEqual(EarlybirdStream.dormantWakeLogitBias, 1.25, accuracy: 0.0001)
+        XCTAssertEqual(EarlybirdStream.dormantWakeLogitBias, 1.65, accuracy: 0.0001)
     }
 
     // MARK: - 4. SoundCuePlayer Cues

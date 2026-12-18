@@ -294,4 +294,23 @@ final class Tier2Tests: XCTestCase {
         let staysCentered = HUDCanvasView.unanchoredReplyCenter(avoidRectLocal: fullPage, cardSize: card, screenSize: screen, notchHeight: 32, desiredTop: 120)
         XCTAssertEqual(staysCentered.x, screen.width * 0.5, accuracy: 0.5)
     }
+
+    func testV054CursorThisCommandExcludesWholePage() {
+        XCTAssertFalse(JarvisOrchestrator.looksLikeCursorThisCommand("Can you annotate the page to explain what's going on here?"))
+        XCTAssertFalse(JarvisOrchestrator.looksLikeCursorThisCommand("annotate this page"))
+        XCTAssertFalse(JarvisOrchestrator.looksLikeCursorThisCommand("annotate this"))
+        XCTAssertFalse(JarvisOrchestrator.looksLikeCursorThisCommand("explain this page"))
+        XCTAssertFalse(JarvisOrchestrator.looksLikeCursorThisCommand("what's going on here?"))
+        XCTAssertFalse(JarvisOrchestrator.looksLikeCursorThisCommand("circle this chart"))
+        XCTAssertFalse(JarvisOrchestrator.looksLikeCursorThisCommand("highlight this screen"))
+        XCTAssertFalse(JarvisOrchestrator.looksLikeCursorThisCommand("summarize this"))
+
+        XCTAssertTrue(JarvisOrchestrator.looksLikeCursorThisCommand("what is this?"))
+        XCTAssertTrue(JarvisOrchestrator.looksLikeCursorThisCommand("what’s this"))
+        XCTAssertTrue(JarvisOrchestrator.looksLikeCursorThisCommand("click this"))
+        XCTAssertTrue(JarvisOrchestrator.looksLikeCursorThisCommand("click here"))
+        XCTAssertTrue(JarvisOrchestrator.looksLikeCursorThisCommand("circle this"))
+        XCTAssertTrue(JarvisOrchestrator.looksLikeCursorThisCommand("what is under my cursor on this page"))
+        XCTAssertTrue(JarvisOrchestrator.looksLikeCursorThisCommand("annotate what's right here"))
+    }
 }

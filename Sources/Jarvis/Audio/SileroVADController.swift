@@ -386,9 +386,9 @@ private actor SileroVADWorker {
     private var streamState: VadStreamState = .initial()
     private var consumerTask: Task<Void, Never>?
 
-    private let vadConfig = VadConfig(defaultThreshold: 0.40, debugMode: false, computeUnits: .cpuOnly)
+    private let vadConfig = VadConfig(defaultThreshold: 0.32, debugMode: false, computeUnits: .cpuOnly)
     private let segConfig = VadSegmentationConfig(
-        minSpeechDuration: 0.12,
+        minSpeechDuration: 0.08,
         minSilenceDuration: 0.0, // WakeAndSTTManager owns endpoint silence timing; avoid stacking 768–1,024 ms of Silero hangover.
         maxSpeechDuration: 30.0,
         speechPadding: 0.08,

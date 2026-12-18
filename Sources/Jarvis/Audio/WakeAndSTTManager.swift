@@ -208,6 +208,20 @@ private final class AudioRequestBox: @unchecked Sendable {
         }
     }
 
+    /// Confirms the dormant gate is still closed and the 1.6s idle-reset latch is still armed
+    /// before resetting Earlybird's KV cache. Keeps `emittedIdleResetForSilence = true` and leaves
+    /// `lastEarlybirdFedCursor` at the end of the closed trailing window so idle silence triggers
+    /// only ONE reset instead of resetting every 20 ms and wiping the 550 ms speech-onset pre-roll.
+    func resetEarlybirdGateIfIdle() -> Bool {
+        lock.withLock {
+            guard !isCommandActiveGate, !earlybirdGateOpen, emittedIdleResetForSilence else {
+                return false
+            }
+            earlybirdTrailingLeft = 0
+            return true
+        }
+    }
+
     func setMuted(_ muted: Bool) {
         lock.withLock {
             isMutedForTTS = muted
@@ -612,9 +626,9 @@ private final class AudioRequestBox: @unchecked Sendable {
             }
             prevSileroVoiceActive = silero.isVoiceActive
             if speechActive {
-                isSpeech = silero.isVoiceActive || (rms > thresholds.onset * 1.6 && silero.probability >= 0.25)
+                isSpeech = silero.isVoiceActive || (rms > thresholds.onset * 1.4 && silero.probability >= 0.15)
             } else {
-                isSpeech = silero.isVoiceActive || (rms > thresholds.onset * 2.2 && silero.probability >= 0.20)
+                isSpeech = silero.isVoiceActive || (rms > thresholds.onset * 1.6 && silero.probability >= 0.15)
             }
         } else {
             prevSileroVoiceActive = false
@@ -640,10 +654,10 @@ private final class AudioRequestBox: @unchecked Sendable {
                 let chunkStart: Int64
                 if !earlybirdGateOpen {
                     earlybirdGateOpen = true
-                    earlybirdTrailingLeft = 5_600 // 350 ms trailing audio so soft final syllables finish cleanly
+                    earlybirdTrailingLeft = 7_200 // 450 ms trailing audio so 320 ms encoder lookahead + 80 ms step buffer drain cleanly
                     chunkStart = max(lastEarlybirdFedCursor, totalWritten - Int64(convertedCount) - 8_800)
                 } else {
-                    earlybirdTrailingLeft = 5_600
+                    earlybirdTrailingLeft = 7_200
                     chunkStart = max(lastEarlybirdFedCursor, totalWritten - Int64(convertedCount))
                 }
                 if totalWritten > chunkStart {
@@ -679,7 +693,7 @@ private final class AudioRequestBox: @unchecked Sendable {
                         lastEarlybirdFedCursor = totalWritten
                     }
                     earlybirdGateOpen = true
-                    earlybirdTrailingLeft = 5_600
+                    earlybirdTrailingLeft = 7_200
                 } else if earlybirdGateOpen {
                     if earlybirdTrailingLeft > 0 {
                         let take = min(convertedCount, earlybirdTrailingLeft)
@@ -2388,9 +2402,9 @@ public final class WakeAndSTTManager {
 
     private func handleEarlybirdIdleSilence() {
         guard isRunning, usingEarlybird, !isCommandActive, AppState.shared.phase != .confirming else { return }
+        guard requestBox.resetEarlybirdGateIfIdle() else { return }
         resetSmartTurnPauseState(clearAudio: true)
         EarlybirdLocalSTT.shared.resetStream()
-        requestBox.resetEarlybirdGate()
         latestEarlybirdUpdate = nil
         lastProcessedTranscriptLength = 0
     }
@@ -4684,7 +4698,10 @@ public final class WakeAndSTTManager {
             return ["drivers", "office", "travis", "davis", "chavis", "jovis"]
         }
         if base == "benson" {
-            return ["penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson"]
+            return [
+                "penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson",
+                "incent", "enson", "ensen", "inson", "venson", "vinson", "menson", "fenson"
+            ]
         }
         return []
     }
@@ -4944,10 +4961,17 @@ public final class WakeAndSTTManager {
     }
 
     private nonisolated static let wakeVocativeGreetings: Set<String> = [
-        "hey", "yo", "ok", "okay"
+        "hey", "hi", "yo", "ok", "okay", "hello"
     ]
     private nonisolated static let wakeCoreActionVerbs: Set<String> = [
-        "open", "scroll", "close", "pause", "play", "search", "stop", "sleep", "type", "click", "go"
+        "open", "scroll", "close", "pause", "play", "search", "stop", "sleep", "type", "click", "go",
+        "check", "find", "show", "tell", "write", "send", "make", "create", "navigate", "pull", "bring",
+        "switch", "refresh", "reload", "read", "look", "clear", "undo", "redo", "copy", "paste",
+        "start", "quit", "mute", "unmute", "save", "zoom", "annotate", "circle", "highlight", "draw",
+        "explain", "summarize", "translate", "rewrite", "reply", "message", "please"
+    ]
+    private nonisolated static let wakePoliteModalStarters: Set<String> = [
+        "can", "could", "would"
     ]
 
     private nonisolated static func findWakeMatchRanges(
@@ -4980,6 +5004,12 @@ public final class WakeAndSTTManager {
             if endIdx + 1 < tokens.count, isInlineGap(tokens[endIdx].range.upperBound, tokens[endIdx + 1].range.lowerBound) {
                 let nextNorm = normalizeWakeLetters(tokens[endIdx + 1].text)
                 if wakeCoreActionVerbs.contains(nextNorm) {
+                    return true
+                }
+                if wakePoliteModalStarters.contains(nextNorm),
+                   endIdx + 2 < tokens.count,
+                   isInlineGap(tokens[endIdx + 1].range.upperBound, tokens[endIdx + 2].range.lowerBound),
+                   normalizeWakeLetters(tokens[endIdx + 2].text) == "you" {
                     return true
                 }
             }

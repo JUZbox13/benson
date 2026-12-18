@@ -1783,7 +1783,7 @@ public final class EarlybirdStream {
         }
     }
 
-    public static let dormantWakeLogitBias: Float = 1.25
+    public static let dormantWakeLogitBias: Float = 1.65
 
     private let model: EarlybirdModel
     private let nGuess: Int
