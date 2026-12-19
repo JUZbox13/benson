@@ -120,6 +120,8 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 hasOpenAIKey: state.hasOpenAIKey,
                 hasCustomKey: state.hasCustomKey,
                 hasOpenRouterKey: state.hasOpenRouterKey,
+                hasGeminiKey: state.hasGeminiKey,
+                hasChatGPTPlan: state.chatGPTSignedIn && state.chatGPTPlanEnabled,
                 customBaseURL: state.customBaseURL,
                 customModelID: state.customModelID,
                 hasAccessibility: state.permissions.accessibility,
@@ -397,6 +399,8 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         hasOpenAIKey: Bool,
         hasCustomKey: Bool,
         hasOpenRouterKey: Bool = false,
+        hasGeminiKey: Bool = false,
+        hasChatGPTPlan: Bool = false,
         customBaseURL: String,
         customModelID: String,
         hasAccessibility: Bool,
@@ -410,9 +414,13 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
             return CustomOpenAIClient.isLocalEndpoint(endpoint)
         }()
-        let hasConfiguredProvider = providerChoice == .openRouter
-            ? hasOpenRouterKey
-            : hasAnthropicKey || hasOpenAIKey || hasCustomKey || hasLocalCustomEndpoint
+        let hasConfiguredProvider: Bool
+        switch providerChoice {
+        case .openRouter: hasConfiguredProvider = hasOpenRouterKey
+        case .gemini: hasConfiguredProvider = hasGeminiKey
+        case .chatGPT: hasConfiguredProvider = hasChatGPTPlan
+        default: hasConfiguredProvider = hasAnthropicKey || hasOpenAIKey || hasCustomKey || hasLocalCustomEndpoint
+        }
         return !hasConfiguredProvider || !hasAccessibility || !hasScreenRecording
     }
 

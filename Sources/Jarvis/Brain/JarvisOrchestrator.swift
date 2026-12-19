@@ -416,7 +416,8 @@ public final class JarvisOrchestrator {
                     )
                 }
             }
-        case "Custom", "OpenRouter": CustomOpenAIClient.shared.prewarmConnection(rawBaseURL: route.customBaseURL)
+        case "ChatGPT": OpenAIClient.chatGPTPlan.prewarmConnection()
+        case "Custom", "OpenRouter", "Gemini": CustomOpenAIClient.shared.prewarmConnection(rawBaseURL: route.customBaseURL)
         default: break
         }
     }
@@ -1640,12 +1641,20 @@ public final class JarvisOrchestrator {
         guard let route = resolveProviderRoute() else {
             cancelDraftIfUnused()
             state.phase = .error
+            let setupHint: String
+            switch state.providerChoice {
+            case .openRouter: setupHint = "Add your OpenRouter key in Benson to continue."
+            case .gemini: setupHint = "Add your Gemini API key in Benson to continue."
+            case .chatGPT:
+                setupHint = state.chatGPTSignedIn && !state.chatGPTPlanEnabled
+                    ? "ChatGPT plan usage isn't allowed for Benson. Sign in again and allow it."
+                    : "Open Benson and choose Continue with ChatGPT."
+            default: setupHint = "Open Benson to choose a model and add an API key."
+            }
             state.showReply(
-                state.providerChoice == .openRouter
-                    ? "Add your OpenRouter key in Benson to continue."
-                    : "Open Benson to choose a model and add an API key.",
+                setupHint,
                 autoHideAfter: 5.0,
-                actionLabel: "Add Key"
+                actionLabel: state.providerChoice == .chatGPT ? "Open Benson" : "Add Key"
             ) {
                 PopoverMetricsState.shared.onRequestOpenSettingsPopover?()
             }
@@ -5879,7 +5888,7 @@ public final class JarvisOrchestrator {
         var cacheTTLSeconds: TimeInterval {
             switch label {
             case "Anthropic": return AnthropicClient.messageCacheTTLSeconds
-            case "OpenAI": return 600
+            case "OpenAI", "ChatGPT": return 600
             default: return 300
             }
         }
@@ -5889,7 +5898,7 @@ public final class JarvisOrchestrator {
             switch label {
             case "Anthropic":
                 return effort.anthropicValue(modelID: model, tier: tier)
-            case "OpenAI":
+            case "OpenAI", "ChatGPT":
                 return effort.openAIValue(modelID: model, tier: tier)
             default:
                 let isLocal = CustomOpenAIClient.resolvedEndpointURL(from: customBaseURL)
@@ -5899,8 +5908,48 @@ public final class JarvisOrchestrator {
         }
     }
 
+    /// Sign in with ChatGPT: Responses API with the user's ChatGPT plan (token fetched per request).
+    private func chatGPTRoute(_ state: AppState) -> ProviderRoute? {
+        guard let session = ChatGPTAuth.loadSession(), session.planUsageEnabled else { return nil }
+        let model = state.chatGPTModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else { return nil }
+        return ProviderRoute(
+            label: "ChatGPT",
+            apiKey: "chatgpt-plan",
+            customBaseURL: nil,
+            client: OpenAIClient.chatGPTPlan,
+            fastModel: model,
+            visionModel: model,
+            deepModel: model,
+            coordinateSpace: .pixels
+        )
+    }
+
+    /// Google Gemini (AI Studio key) through the OpenAI-compatible endpoint; Gemini uses 0-1000 coordinates.
+    private func geminiRoute(_ state: AppState) -> ProviderRoute? {
+        guard let key = KeychainStore.load(.gemini), !key.isEmpty else { return nil }
+        let model = state.geminiModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else { return nil }
+        return ProviderRoute(
+            label: "Gemini",
+            apiKey: key,
+            customBaseURL: GeminiCatalog.baseURL,
+            client: CustomOpenAIClient.shared,
+            fastModel: model,
+            visionModel: model,
+            deepModel: model,
+            coordinateSpace: ModelCoordinateSpace.auto.resolved(modelID: model, baseURL: GeminiCatalog.baseURL)
+        )
+    }
+
     private func resolveProviderRoute() -> ProviderRoute? {
         let state = AppState.shared
+        // OpenRouter, Gemini and ChatGPT are explicit choices: never silently fall back to another paid key.
+        switch state.providerChoice {
+        case .chatGPT: return chatGPTRoute(state)
+        case .gemini: return geminiRoute(state)
+        default: break
+        }
         let usingRouter = state.providerChoice == .openRouter
         let oaKey = usingRouter ? nil : KeychainStore.load(.openAI)
         let anKey = usingRouter ? nil : KeychainStore.load(.anthropic)
@@ -5955,6 +6004,7 @@ public final class JarvisOrchestrator {
         }()
 
         switch state.providerChoice {
+        case .chatGPT, .gemini: return nil
         case .openRouter: return customRoute
         case .anthropic: return anthropicRoute ?? openAIRoute ?? customRoute
         case .openAI: return openAIRoute ?? anthropicRoute ?? customRoute

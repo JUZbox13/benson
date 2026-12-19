@@ -12,13 +12,16 @@ public struct SettingsView: View {
     private let onQuit: (() -> Void)?
 
     private enum FocusField: Hashable {
-        case anthropicKey, openAIKey, openRouterKey, customBaseURL, customModelID, customKey, jevKey, geminiDecisionKey, groqKey
+        case anthropicKey, openAIKey, openRouterKey, geminiKey, customBaseURL, customModelID, customKey, jevKey, geminiDecisionKey, groqKey
         case wakeWord, manualCommand, newBlockedApp, cdpPort
     }
 
     @FocusState private var focusedField: FocusField?
     @State private var openAIInput: String = ""
     @State private var openRouterInput = ""
+    @State private var geminiInput = ""
+    @State private var chatGPTStatus = ""
+    @State private var chatGPTBusy = false
     @State private var anthropicInput: String = ""
     @State private var customKeyInput: String = ""
     @State private var jevKeyInput: String = ""
@@ -61,6 +64,8 @@ public struct SettingsView: View {
             hasOpenAIKey: appState.hasOpenAIKey,
             hasCustomKey: appState.hasCustomKey,
             hasOpenRouterKey: appState.hasOpenRouterKey,
+            hasGeminiKey: appState.hasGeminiKey,
+            hasChatGPTPlan: appState.chatGPTSignedIn && appState.chatGPTPlanEnabled,
             customBaseURL: appState.customBaseURL,
             customModelID: appState.customModelID,
             hasAccessibility: appState.permissions.accessibility,
@@ -118,6 +123,7 @@ public struct SettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .bensonSettingsPopoverClosed)) { _ in
             openAIInput = ""
             openRouterInput = ""
+            geminiInput = ""
             anthropicInput = ""
             customKeyInput = ""
             jevKeyInput = ""
@@ -373,10 +379,10 @@ public struct SettingsView: View {
     }
 
     private var effortNote: String {
-        if appState.providerChoice == .openAI {
+        if appState.providerChoice == .openAI || appState.providerChoice == .chatGPT {
             return "On GPT-6 Luna, Lowest skips thinking (fastest), Low adds a little, and Max equals High."
         }
-        if appState.providerChoice == .custom || appState.providerChoice == .openRouter {
+        if appState.providerChoice == .custom || appState.providerChoice == .openRouter || appState.providerChoice == .gemini {
             return "Lowest omits the reasoning setting. Low to High send it; Max sends High."
         }
         return "On Anthropic, Lowest and Low are the same (both use low). Medium is the first step up."
@@ -409,19 +415,27 @@ public struct SettingsView: View {
                 }
             } else {
                 Picker("Provider", selection: $appState.providerChoice) {
-                    Text("Anthropic").tag(LLMProviderChoice.anthropic)
-                    Text("OpenAI").tag(LLMProviderChoice.openAI)
-                    Text("OpenRouter").tag(LLMProviderChoice.openRouter)
+                    Text("ChatGPT (sign in)").tag(LLMProviderChoice.chatGPT)
+                    Text("Gemini (API key)").tag(LLMProviderChoice.gemini)
+                    Text("OpenRouter (API key)").tag(LLMProviderChoice.openRouter)
+                    Divider()
+                    Text("OpenAI (API key)").tag(LLMProviderChoice.openAI)
+                    Text("Anthropic (API key)").tag(LLMProviderChoice.anthropic)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                .pickerStyle(.menu)
                 .onChange(of: appState.providerChoice) { _, _ in
                     keyStatusNote = ""
                     openRouterInput = ""
+                    geminiInput = ""
+                    chatGPTStatus = ""
                     dismissFocus()
                 }
 
-                if appState.providerChoice == .openRouter {
+                if appState.providerChoice == .chatGPT {
+                    chatGPTSettings
+                } else if appState.providerChoice == .gemini {
+                    geminiSettings
+                } else if appState.providerChoice == .openRouter {
                     openRouterSettings
                 } else if appState.providerChoice == .openAI {
                     HStack(spacing: 6) {
@@ -563,6 +577,178 @@ public struct SettingsView: View {
             }
             Divider()
             OpenRouterModelPicker(selection: $appState.openRouterModelID)
+        }
+    }
+
+    // MARK: - Sign in with ChatGPT
+
+    private var chatGPTSettings: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if appState.chatGPTSignedIn {
+                HStack(spacing: 8) {
+                    Image(systemName: appState.chatGPTPlanEnabled ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .foregroundStyle(appState.chatGPTPlanEnabled ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(appState.chatGPTAccountLabel)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(appState.chatGPTPlanEnabled ? "Using ChatGPT plan" : "Plan usage not allowed for Benson")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Sign Out", role: .destructive) { signOutOfChatGPT() }
+                        .controlSize(.small)
+                        .disabled(chatGPTBusy)
+                }
+                if !appState.chatGPTPlanEnabled {
+                    Text("Sign in again and allow plan usage so Benson can run on your ChatGPT plan.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    continueWithChatGPTButton
+                }
+                Text("Eligible AI requests from Benson use your ChatGPT plan or credits balance. This is separate from any API keys you add here. Voice recognition still runs on your Mac.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 14) {
+                    Link("Manage usage", destination: ChatGPTAuth.manageUsageURL).font(.caption)
+                    Link("Learn more", destination: ChatGPTAuth.learnMoreURL).font(.caption)
+                }
+                if appState.chatGPTPlanEnabled {
+                    Divider()
+                    ProviderModelPicker(providerName: "ChatGPT", selection: $appState.chatGPTModelID) {
+                        try await ChatGPTAuth.shared.fetchModels().map { ProviderModelPicker.Entry(id: $0.id, name: $0.name) }
+                    }
+                }
+            } else {
+                Text("Use your ChatGPT plan")
+                    .font(.subheadline.weight(.medium))
+                Text("Sign in with your ChatGPT account and eligible AI requests in Benson use your ChatGPT plan. No API key needed.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                continueWithChatGPTButton
+                Link("Learn more", destination: ChatGPTAuth.learnMoreURL).font(.caption)
+            }
+            if !chatGPTStatus.isEmpty {
+                Text(chatGPTStatus)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var continueWithChatGPTButton: some View {
+        HStack(spacing: 8) {
+            Button {
+                startChatGPTSignIn()
+            } label: {
+                Text(chatGPTBusy ? "Waiting for browser…" : "Continue with ChatGPT")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.black, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(chatGPTBusy)
+            if chatGPTBusy {
+                Button("Cancel") {
+                    Task { await ChatGPTAuth.shared.cancelSignIn() }
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private func startChatGPTSignIn() {
+        chatGPTStatus = ""
+        chatGPTBusy = true
+        Task { @MainActor in
+            defer { chatGPTBusy = false }
+            do {
+                let session = try await ChatGPTAuth.shared.signIn()
+                appState.refreshKeychainStatus()
+                if session.planUsageEnabled {
+                    if ChatGPTAuth.consumeFirstPlanWelcome() {
+                        appState.showReply(
+                            "You're using your ChatGPT plan. Eligible AI requests in Benson now count toward it, and you can manage this in ChatGPT settings.",
+                            autoHideAfter: 9.0,
+                            speak: false,
+                            actionLabel: "Got it"
+                        ) {
+                            appState.dismissReply()
+                        }
+                    }
+                } else {
+                    chatGPTStatus = ChatGPTAuthError.planNotEnabled.localizedDescription
+                }
+            } catch ChatGPTAuthError.declined {
+                chatGPTStatus = ""
+            } catch {
+                chatGPTStatus = error.localizedDescription
+            }
+        }
+    }
+
+    private func signOutOfChatGPT() {
+        chatGPTBusy = true
+        Task { @MainActor in
+            let confirmed = await ChatGPTAuth.shared.signOut()
+            appState.refreshKeychainStatus()
+            chatGPTBusy = false
+            chatGPTStatus = confirmed
+                ? ""
+                : "Signed out of Benson, but ChatGPT didn't confirm it. You can disconnect Benson in ChatGPT Settings."
+        }
+    }
+
+    // MARK: - Gemini (Google AI Studio key)
+
+    private var geminiSettings: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            keyRow(
+                label: "API key",
+                placeholder: "AIza…",
+                field: .geminiKey,
+                isSaved: appState.hasGeminiKey,
+                input: $geminiInput,
+                onSave: {
+                    guard !geminiInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                    let status = KeychainStore.saveWithStatus(geminiInput, for: .gemini)
+                    guard status == errSecSuccess else {
+                        keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
+                        return
+                    }
+                    geminiInput = ""
+                    keyStatusNote = ""
+                    appState.refreshKeychainStatus()
+                    dismissFocus()
+                },
+                onClear: {
+                    let removed = KeychainStore.delete(.gemini)
+                    keyStatusNote = removed ? "" : "Could not remove Gemini key."
+                    appState.refreshKeychainStatus()
+                    dismissFocus()
+                }
+            )
+            if !appState.hasGeminiKey {
+                Link("Get a free Gemini key in Google AI Studio", destination: GeminiCatalog.keyPageURL).font(.caption)
+            }
+            Text("Free-tier keys: Google may use prompts and screenshots to improve its products. Turn on billing in AI Studio to stop that.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if appState.hasGeminiKey {
+                Divider()
+                ProviderModelPicker(providerName: "Gemini", selection: $appState.geminiModelID) {
+                    guard let key = KeychainStore.load(.gemini) else { throw URLError(.userAuthenticationRequired) }
+                    return try await GeminiCatalog.fetch(apiKey: key).map { ProviderModelPicker.Entry(id: $0.id, name: $0.name) }
+                }
+            }
         }
     }
 

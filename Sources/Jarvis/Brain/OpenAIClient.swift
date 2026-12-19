@@ -8,6 +8,10 @@ import os
 /// (`prompt_cache_key`), model-aware `reasoning.effort`, & telemetry.
 public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
     public static let shared = OpenAIClient()
+    /// Same Responses API client, authenticated with a Sign in with ChatGPT token so requests use the
+    /// user's ChatGPT plan. Plan rules: `store: false`, `stream: true`, no WebSocket, no `service_tier`,
+    /// no `max_output_tokens` (see developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
+    public static let chatGPTPlan = OpenAIClient(chatGPTPlan: true)
 
     private static let endpointURL = URL(string: "https://api.openai.com/v1/responses")!
     fileprivate static let webSocketURL = URL(string: "wss://api.openai.com/v1/responses")!
@@ -22,7 +26,106 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
     private let configLock = OSAllocatedUnfairLock(initialState: ClientConfig())
     private let wsSession = OpenAIWebSocketSession()
 
-    internal init() {}
+    private let usesChatGPTPlan: Bool
+
+    internal init(chatGPTPlan: Bool = false) {
+        self.usesChatGPTPlan = chatGPTPlan
+    }
+
+    /// Swaps the placeholder key for a fresh ChatGPT access token (refreshing when near expiry).
+    private func withPlanToken(_ payload: LLMRequestPayload, forceRefresh: Bool = false) async throws -> LLMRequestPayload {
+        let token: String
+        if forceRefresh {
+            token = try await ChatGPTAuth.shared.forceRefresh()
+        } else {
+            token = try await ChatGPTAuth.shared.validAccessToken()
+        }
+        return LLMRequestPayload(
+            systemPrompt: payload.systemPrompt,
+            messages: payload.messages,
+            tier: payload.tier,
+            modelID: payload.modelID,
+            apiKey: token,
+            customBaseURL: payload.customBaseURL,
+            reasoningEffort: payload.reasoningEffort
+        )
+    }
+
+    /// Plan usage is covered by the ChatGPT subscription, so report $0 instead of API list prices.
+    private static func zeroCost(_ result: LLMResponseResult) -> LLMResponseResult {
+        guard let u = result.usage else { return result }
+        return LLMResponseResult(
+            plan: result.plan,
+            latencyMs: result.latencyMs,
+            modelUsed: result.modelUsed,
+            usage: LLMTokenUsage(
+                inputTokens: u.inputTokens,
+                cachedReadTokens: u.cachedReadTokens,
+                cacheWriteTokens: u.cacheWriteTokens,
+                outputTokens: u.outputTokens,
+                estimatedUSD: 0
+            )
+        )
+    }
+
+    /// Plan-mode request: always streamed over REST SSE; one refresh-and-retry on 401; plan errors mapped.
+    private func executePlanUsingChatGPT(
+        _ original: LLMRequestPayload,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMResponseResult {
+        var payload = try await withPlanToken(original)
+        var refreshed = false
+        let clock = ContinuousClock()
+        let start = clock.now
+        var currentEffort = payload.reasoningEffort.openAIValue(modelID: payload.modelID, tier: payload.tier)
+        var currentDetail = Self.defaultImageDetail
+        var retriedDetail = false
+        var retriedEffort = false
+        let hasImage = payload.messages.contains(where: \.hasImage)
+
+        while true {
+            do {
+                let result = try await streamResponsesRequest(
+                    payload: payload,
+                    effortOverride: currentEffort,
+                    imageDetailOverride: currentDetail,
+                    fastMode: false,
+                    start: start,
+                    clock: clock,
+                    onActionReady: onActionReady,
+                    onSayDelta: onSayDelta
+                )
+                return Self.zeroCost(result)
+            } catch LLMClientError.httpError(401, let errText) {
+                if let mapped = ChatGPTPlanError.from(errText), !errText.contains("subscription_sharing_invalid_user") {
+                    throw mapped
+                }
+                guard !refreshed else {
+                    throw ChatGPTPlanError.from(errText) ?? ChatGPTAuthError.signInExpired
+                }
+                refreshed = true
+                payload = try await withPlanToken(original, forceRefresh: true)
+                continue
+            } catch LLMClientError.httpError(400, let errText) {
+                if !retriedDetail && hasImage && currentDetail == Self.defaultImageDetail && Self.isImageDetailError(errText) {
+                    retriedDetail = true
+                    currentDetail = "high"
+                    continue
+                }
+                if !retriedEffort && (currentEffort == "xhigh" || currentEffort == "none") {
+                    retriedEffort = true
+                    currentEffort = currentEffort == "xhigh" ? "high" : "low"
+                    continue
+                }
+                throw ChatGPTPlanError.from(errText) ?? LLMClientError.httpError(400, errText)
+            } catch LLMClientError.httpError(let status, let errText) {
+                throw ChatGPTPlanError.from(errText) ?? LLMClientError.httpError(status, errText)
+            } catch LLMClientError.invalidResponse(let detail) {
+                throw ChatGPTPlanError.from(detail) ?? LLMClientError.invalidResponse(detail)
+            }
+        }
+    }
 
     /// When `true`, sends `"service_tier": "fast"` (2× token multiplier) on Responses API requests.
     public var useFastMode: Bool {
@@ -80,6 +183,9 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
     }
 
     public func executePlan(_ payload: LLMRequestPayload) async throws -> LLMResponseResult {
+        if usesChatGPTPlan {
+            return try await executePlanUsingChatGPT(payload, onActionReady: { _ in }, onSayDelta: { _ in })
+        }
         guard !payload.apiKey.isEmpty else { throw LLMClientError.missingAPIKey }
 
         let clock = ContinuousClock()
@@ -144,6 +250,9 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         onActionReady: @escaping @Sendable (ActionStep) -> Void,
         onSayDelta: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponseResult {
+        if usesChatGPTPlan {
+            return try await executePlanUsingChatGPT(payload, onActionReady: onActionReady, onSayDelta: onSayDelta)
+        }
         guard !payload.apiKey.isEmpty else { throw LLMClientError.missingAPIKey }
 
         let clock = ContinuousClock()
@@ -491,6 +600,12 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         body["max_output_tokens"] = maxOut
         body["reasoning"] = ["effort": effort]
 
+        if usesChatGPTPlan {
+            // ChatGPT plan route rejects these fields; streaming is set by the caller.
+            body.removeValue(forKey: "max_output_tokens")
+            return body
+        }
+
         if fastModeOverride ?? useFastMode {
             body["service_tier"] = "fast"
         }
@@ -680,7 +795,8 @@ private struct ResponsesStreamAccumulator {
             isTerminal = true
             let respObj = event["response"] as? [String: Any]
             let errObj = respObj?["error"] as? [String: Any]
-            let errMsg = (errObj?["message"] as? String) ?? "OpenAI response failed"
+            var errMsg = (errObj?["message"] as? String) ?? "OpenAI response failed"
+            if let code = errObj?["code"] as? String, !code.isEmpty { errMsg = "\(code): \(errMsg)" }
             throw LLMClientError.invalidResponse(LLMNetworking.scrubErrorBody(errMsg, secretKey: secretKey))
         case "response.incomplete":
             isTerminal = true
@@ -689,8 +805,12 @@ private struct ResponsesStreamAccumulator {
             throw LLMClientError.invalidResponse("OpenAI response incomplete (\(reason))")
         case "error":
             isTerminal = true
-            let nestedErr = (event["error"] as? [String: Any])?["message"] as? String
-            let errMsg = nestedErr ?? (event["message"] as? String) ?? "OpenAI stream error"
+            let nestedObj = event["error"] as? [String: Any]
+            let nestedErr = nestedObj?["message"] as? String
+            var errMsg = nestedErr ?? (event["message"] as? String) ?? "OpenAI stream error"
+            if let code = (nestedObj?["code"] as? String) ?? (event["code"] as? String), !code.isEmpty {
+                errMsg = "\(code): \(errMsg)"
+            }
             throw LLMClientError.invalidResponse(LLMNetworking.scrubErrorBody(errMsg, secretKey: secretKey))
         default:
             break

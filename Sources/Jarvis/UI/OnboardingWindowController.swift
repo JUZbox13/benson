@@ -138,9 +138,11 @@ private struct OnboardingPalette {
 }
 
 private enum OnboardingProvider: String, CaseIterable, Identifiable {
+    case chatGPT = "ChatGPT"
+    case gemini = "Gemini"
+    case openRouter = "OpenRouter"
     case anthropic = "Anthropic"
     case openAI = "OpenAI"
-    case openRouter = "OpenRouter"
     case local = "Local"
     var id: String { rawValue }
 }
@@ -251,6 +253,7 @@ private struct OnboardingRootView: View {
     @State private var localHostInput: String
     @State private var localModelInput: String
     @State private var keyError: String? = nil
+    @State private var chatGPTBusy = false
 
     // Step 3 voice pack
     @State private var useCloudSTT: Bool
@@ -272,6 +275,8 @@ private struct OnboardingRootView: View {
             switch appState.providerChoice {
             case .openAI: return .openAI
             case .openRouter: return .openRouter
+            case .chatGPT: return .chatGPT
+            case .gemini: return .gemini
             case .custom: return .local
             case .anthropic, .auto: return .anthropic
             }
@@ -295,6 +300,8 @@ private struct OnboardingRootView: View {
         case .anthropic: return appState.hasAnthropicKey
         case .openAI: return appState.hasOpenAIKey
         case .openRouter: return appState.hasOpenRouterKey
+        case .gemini: return appState.hasGeminiKey
+        case .chatGPT: return appState.chatGPTSignedIn && appState.chatGPTPlanEnabled
         case .local:
             let modelOK = !localModelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let endpointOK = CustomOpenAIClient.resolvedEndpointURL(from: localHostInput).map(CustomOpenAIClient.isLocalEndpoint) ?? false
@@ -304,7 +311,7 @@ private struct OnboardingRootView: View {
 
     private var hasKeyOrLocalReady: Bool {
         if selectedKeySaved { return true }
-        if provider == .local { return false }
+        if provider == .local || provider == .chatGPT { return false }
         return apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).count >= 6
     }
 
@@ -599,12 +606,50 @@ private struct OnboardingRootView: View {
                     inputField(label: "Endpoint URL", placeholder: "http://localhost:11434/v1", text: $localHostInput, isSecure: false)
                     inputField(label: "Model ID", placeholder: "qwen2.5vl:7b", text: $localModelInput, isSecure: false)
                     Text(isGemini
-                         ? "Gemini isn't supported as the main brain yet (different click coordinates than Haiku 5.5)."
+                         ? "For Gemini, use the Gemini tab with a Google AI Studio key."
                          : "Experimental. No API key needed for localhost (Ollama, LM Studio, MLX). Smaller local models miss clicks more often than Haiku 5.5.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(isGemini ? Color.orange : p.textTertiary)
                 }
                 .padding(.top, 20)
+            } else if provider == .chatGPT {
+                VStack(alignment: .leading, spacing: 10) {
+                    if selectedKeySaved {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(Color.green)
+                            Text("Signed in as \(appState.chatGPTAccountLabel)")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(p.textPrimary)
+                            Spacer()
+                        }
+                        Text("Using ChatGPT plan. Pick a model from the Benson menu.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.textTertiary)
+                    } else {
+                        Text("Use your ChatGPT plan")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(p.textPrimary)
+                        Text("Sign in with your ChatGPT account and eligible AI requests in Benson use your ChatGPT plan. No API key needed.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.textTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button {
+                            onboardingChatGPTSignIn()
+                        } label: {
+                            Text(chatGPTBusy ? "Waiting for browser…" : "Continue with ChatGPT")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .frame(height: 36)
+                                .background(Color.black, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(chatGPTBusy)
+                    }
+                }
+                .padding(.top, 22)
             } else {
                 let (placeholder, modelHint) = cloudKeyDetails
                 VStack(alignment: .leading, spacing: 8) {
@@ -693,13 +738,51 @@ private struct OnboardingRootView: View {
         case .anthropic: return ("sk-ant-api03-...", "Recommended. Benson is tuned for Claude Haiku 5.5.")
         case .openAI: return ("sk-proj-...", "Uses GPT-6 Luna. Benson is tuned best for Claude Haiku 5.5.")
         case .openRouter: return ("sk-or-v1-...", "Uses \(appState.openRouterModelID). Change models from the Benson menu.")
-        case .local: return ("", "")
+        case .gemini: return ("AIza...", "Free key from aistudio.google.com/apikey. Uses \(appState.geminiModelID); change it from the Benson menu.")
+        case .chatGPT, .local: return ("", "")
+        }
+    }
+
+    private func onboardingChatGPTSignIn() {
+        keyError = nil
+        chatGPTBusy = true
+        Task { @MainActor in
+            defer { chatGPTBusy = false }
+            do {
+                let session = try await ChatGPTAuth.shared.signIn()
+                appState.refreshKeychainStatus()
+                if session.planUsageEnabled {
+                    appState.providerChoice = .chatGPT
+                    _ = ChatGPTAuth.consumeFirstPlanWelcome()
+                    keyError = nil
+                } else {
+                    keyError = ChatGPTAuthError.planNotEnabled.localizedDescription
+                }
+            } catch ChatGPTAuthError.declined {
+                keyError = nil
+            } catch {
+                keyError = error.localizedDescription
+            }
         }
     }
 
     private func commitProviderAndContinue() {
         keyError = nil
         switch provider {
+        case .chatGPT:
+            if selectedKeySaved { appState.providerChoice = .chatGPT }
+        case .gemini:
+            let trimmed = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let status = KeychainStore.saveWithStatus(trimmed, for: .gemini)
+                guard status == errSecSuccess else {
+                    keyError = KeychainStore.describeError(status)
+                    return
+                }
+                apiKeyInput = ""
+                appState.refreshKeychainStatus()
+            }
+            appState.providerChoice = .gemini
         case .anthropic:
             let trimmed = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {

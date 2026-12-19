@@ -29,6 +29,9 @@ public enum KeychainStore {
         case jev = "jev_api_key"
         case geminiDecision = "gemini_decision_api_key"
         case groq = "groq_api_key"
+        case gemini = "gemini_api_key"
+        case chatGPTSession = "chatgpt_session"
+        case chatGPTRegistration = "chatgpt_registration"
     }
 
     @discardableResult

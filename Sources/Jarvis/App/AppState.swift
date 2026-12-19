@@ -8,6 +8,8 @@ public enum LLMProviderChoice: String, CaseIterable, Identifiable, Codable, Send
     case auto = "auto"
     case anthropic = "anthropic"
     case openAI = "openai"
+    case chatGPT = "chatgpt"
+    case gemini = "gemini"
     case openRouter = "openrouter"
     case custom = "custom"
 
@@ -18,6 +20,8 @@ public enum LLMProviderChoice: String, CaseIterable, Identifiable, Codable, Send
         case .auto: return "Auto"
         case .anthropic: return "Anthropic"
         case .openAI: return "OpenAI"
+        case .chatGPT: return "ChatGPT"
+        case .gemini: return "Gemini"
         case .openRouter: return "OpenRouter"
         case .custom: return "Custom"
         }
@@ -665,6 +669,12 @@ public final class AppState: ObservableObject {
     @Published public var openRouterModelID: String {
         didSet { UserDefaults.standard.set(openRouterModelID, forKey: "jarvis.openRouter.modelID") }
     }
+    @Published public var geminiModelID: String {
+        didSet { UserDefaults.standard.set(geminiModelID, forKey: "jarvis.gemini.modelID") }
+    }
+    @Published public var chatGPTModelID: String {
+        didSet { UserDefaults.standard.set(chatGPTModelID, forKey: "jarvis.chatgpt.modelID") }
+    }
     @Published public var customBaseURL: String {
         didSet { UserDefaults.standard.set(customBaseURL, forKey: "jarvis.custom.baseURL") }
     }
@@ -680,6 +690,11 @@ public final class AppState: ObservableObject {
     @Published public var hasAnthropicKey: Bool = false
     @Published public var hasCustomKey: Bool = false
     @Published public var hasOpenRouterKey: Bool = false
+    @Published public var hasGeminiKey: Bool = false
+    /// Signed in with ChatGPT and plan usage granted.
+    @Published public var chatGPTSignedIn: Bool = false
+    @Published public var chatGPTAccountLabel: String = ""
+    @Published public var chatGPTPlanEnabled: Bool = false
     @Published public var hasJevKey: Bool = false
     @Published public var hasGeminiDecisionKey: Bool = false
     @Published public var hasGroqKey: Bool = false
@@ -745,6 +760,8 @@ public final class AppState: ObservableObject {
         self.anthropicFastModel = "claude-haiku-5-5"
         self.anthropicDeepModel = "claude-haiku-5-5"
         self.openRouterModelID = defaults.string(forKey: "jarvis.openRouter.modelID") ?? OpenRouterCatalog.defaultModel
+        self.geminiModelID = defaults.string(forKey: "jarvis.gemini.modelID") ?? GeminiCatalog.defaultModel
+        self.chatGPTModelID = defaults.string(forKey: "jarvis.chatgpt.modelID") ?? "gpt-6-luna"
         self.customBaseURL = defaults.string(forKey: "jarvis.custom.baseURL") ?? "https://openrouter.ai/api/v1"
         self.customModelID = defaults.string(forKey: "jarvis.custom.modelID") ?? "anthropic/claude-haiku-5-5"
         self.customCoordinateSpace = ModelCoordinateSpace(rawValue: defaults.string(forKey: "jarvis.custom.coordinateSpace") ?? "") ?? .auto
@@ -761,6 +778,13 @@ public final class AppState: ObservableObject {
         self.parakeetModelChoice = resolvedParakeet
 
         refreshKeychainStatus()
+        NotificationCenter.default.addObserver(
+            forName: .bensonChatGPTSessionChanged,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { AppState.shared.refreshKeychainStatus() }
+        }
         self.isParakeetInstalled = ParakeetLocalSTT.isModelDownloaded(resolvedParakeet)
         self.isSileroVADInstalled = SileroVADController.isModelCachedOnDisk()
         self.isSmartTurnInstalled = SmartTurnController.isModelCachedOnDisk()
@@ -811,6 +835,11 @@ public final class AppState: ObservableObject {
         hasAnthropicKey = KeychainStore.exists(.anthropic)
         hasCustomKey = KeychainStore.exists(.custom)
         hasOpenRouterKey = KeychainStore.exists(.openRouter)
+        hasGeminiKey = KeychainStore.exists(.gemini)
+        let chatGPT = ChatGPTAuth.loadSession()
+        chatGPTSignedIn = chatGPT != nil
+        chatGPTAccountLabel = chatGPT?.displayLabel ?? ""
+        chatGPTPlanEnabled = chatGPT?.planUsageEnabled ?? false
         hasJevKey = KeychainStore.exists(.jev)
         hasGeminiDecisionKey = KeychainStore.exists(.geminiDecision)
         hasGroqKey = KeychainStore.exists(.groq)

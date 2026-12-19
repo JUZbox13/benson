@@ -15,6 +15,14 @@
 
 https://github.com/user-attachments/assets/a097c641-787c-4eeb-92fe-eb5b4cdb278a
 
+
+## ChatGPT, Gemini and OpenRouter (this fork)
+
+- **ChatGPT (sign in):** choose *ChatGPT (sign in)* in the Benson menu and click **Continue with ChatGPT**. Benson uses OpenAI's official *Sign in with ChatGPT* flow for open-source apps, so eligible requests count toward your ChatGPT plan instead of an API key. Manage or cap Benson's usage in ChatGPT → Settings → Usage.
+- **Gemini (API key):** paste a free key from [Google AI Studio](https://aistudio.google.com/apikey). Gemini CLI / Antigravity sign-ins are not used, because Google's terms forbid third-party apps from reusing them.
+- **OpenRouter (API key):** paste an OpenRouter key and pick any vision + tool-calling model.
+- Claude subscription sign-in is not offered: Anthropic's terms only allow Claude Free/Pro/Max OAuth in Claude's own apps. Use an Anthropic API key or OpenRouter for Claude models.
+
 ## Features
 
 - **Fast & low cost (BYOK):** Tuned for **Anthropic Claude Haiku 5.5** *(strongly recommended for accurate clicking; also works via OpenRouter as `anthropic/claude-haiku-5-5`)*. Also supports **OpenAI GPT-6 Luna** (stateless `store: false`), plus **experimental** custom/local endpoints (**Ollama**, **LM Studio**, **MLX**, **OpenRouter**, plus a 1-click **Vercel DeepSeek 1k/s** preset) under Advanced. Non-Haiku models (especially Gemini via custom OpenAI-compatible endpoints) currently miss clicks more often; Gemini Decision 2 is an optional helper only, not a supported main brain yet. Includes opt-in **Deep Model Escalation** (Sonnet 5.5 / Sol on hard or stuck turns), **OpenAI Fast Mode** (`service_tier: fast`, ~2x token cost), **OpenAI WebSocket Mode (Beta)** (persistent connection with automatic REST fallback), **Speculative Open-Mic Overlap**, a faster static-screen and Turn-1 pipeline, adaptive screenshot resolution (`1024px` routine, `1280px` detail/annotations), and deterministic prompt caching.
