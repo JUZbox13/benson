@@ -416,7 +416,7 @@ public final class JarvisOrchestrator {
                     )
                 }
             }
-        case "Custom": CustomOpenAIClient.shared.prewarmConnection(rawBaseURL: route.customBaseURL)
+        case "Custom", "OpenRouter": CustomOpenAIClient.shared.prewarmConnection(rawBaseURL: route.customBaseURL)
         default: break
         }
     }
@@ -1641,7 +1641,9 @@ public final class JarvisOrchestrator {
             cancelDraftIfUnused()
             state.phase = .error
             state.showReply(
-                "No API key saved. Click Benson in the menu bar to add Anthropic or OpenAI.",
+                state.providerChoice == .openRouter
+                    ? "Add your OpenRouter key in Benson to continue."
+                    : "Open Benson to choose a model and add an API key.",
                 autoHideAfter: 5.0,
                 actionLabel: "Add Key"
             ) {
@@ -5899,9 +5901,10 @@ public final class JarvisOrchestrator {
 
     private func resolveProviderRoute() -> ProviderRoute? {
         let state = AppState.shared
-        let oaKey = KeychainStore.load(.openAI)
-        let anKey = KeychainStore.load(.anthropic)
-        let customKey = KeychainStore.load(.custom)
+        let usingRouter = state.providerChoice == .openRouter
+        let oaKey = usingRouter ? nil : KeychainStore.load(.openAI)
+        let anKey = usingRouter ? nil : KeychainStore.load(.anthropic)
+        let customKey = KeychainStore.load(usingRouter ? .openRouter : .custom)
 
         let anthropicRoute: ProviderRoute? = anKey.map {
             ProviderRoute(
@@ -5928,28 +5931,31 @@ public final class JarvisOrchestrator {
             )
         }
         let customRoute: ProviderRoute? = {
-            guard let url = CustomOpenAIClient.resolvedEndpointURL(from: state.customBaseURL),
-                  !state.customModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let baseURL = usingRouter ? OpenRouterCatalog.baseURL : state.customBaseURL
+            let model = usingRouter ? state.openRouterModelID : state.customModelID
+            let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = CustomOpenAIClient.resolvedEndpointURL(from: baseURL), !m.isEmpty else {
                 return nil
             }
             let isLocal = CustomOpenAIClient.isLocalEndpoint(url)
             guard isLocal || (customKey != nil && !(customKey?.isEmpty ?? true)) else {
                 return nil
             }
-            let m = state.customModelID.trimmingCharacters(in: .whitespacesAndNewlines)
             return ProviderRoute(
-                label: "Custom",
+                label: usingRouter ? "OpenRouter" : "Custom",
                 apiKey: customKey ?? "",
-                customBaseURL: state.customBaseURL,
+                customBaseURL: baseURL,
                 client: CustomOpenAIClient.shared,
                 fastModel: m,
                 visionModel: m,
                 deepModel: m,
-                coordinateSpace: state.customCoordinateSpace.resolved(modelID: m, baseURL: state.customBaseURL)
+                coordinateSpace: (usingRouter ? ModelCoordinateSpace.auto : state.customCoordinateSpace)
+                    .resolved(modelID: m, baseURL: baseURL)
             )
         }()
 
         switch state.providerChoice {
+        case .openRouter: return customRoute
         case .anthropic: return anthropicRoute ?? openAIRoute ?? customRoute
         case .openAI: return openAIRoute ?? anthropicRoute ?? customRoute
         case .custom: return customRoute ?? anthropicRoute ?? openAIRoute

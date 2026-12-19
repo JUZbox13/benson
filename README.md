@@ -47,9 +47,11 @@ open build/Benson.app
 ```
 
 1. Click **Benson** in the menu bar.
-2. Add an **Anthropic** API key *(recommended, runs Claude Haiku 5.5; OpenAI is also supported, and local/custom models are experimental)*.
+2. Add an **Anthropic** API key *(recommended, runs Claude Haiku 5.5; OpenAI and OpenRouter are also supported, and local/custom models are experimental)*.
 3. Grant **Microphone**, **Accessibility**, and **Screen Recording** permissions.
 4. Say **"Benson, open YouTube"** or press **`Option + Space`** to type.
+
+For **OpenRouter**, save your [API key](https://openrouter.ai/settings/keys) and search by model name or ID in the Benson menu. The picker shows interactive models with image input and tool calling. OpenRouter stores its key and selection separately from Custom.
 
 > Tip: Create a self-signed code-signing certificate named `Benson Local Dev` in Keychain Access so `./scripts/build_app.sh` preserves macOS Accessibility, Screen Recording, and Keychain permissions across rebuilds. Without it, ad-hoc signing asks you to re-grant permissions after updates.
 

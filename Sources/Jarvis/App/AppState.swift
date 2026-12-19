@@ -8,6 +8,7 @@ public enum LLMProviderChoice: String, CaseIterable, Identifiable, Codable, Send
     case auto = "auto"
     case anthropic = "anthropic"
     case openAI = "openai"
+    case openRouter = "openrouter"
     case custom = "custom"
 
     public var id: String { rawValue }
@@ -17,6 +18,7 @@ public enum LLMProviderChoice: String, CaseIterable, Identifiable, Codable, Send
         case .auto: return "Auto"
         case .anthropic: return "Anthropic"
         case .openAI: return "OpenAI"
+        case .openRouter: return "OpenRouter"
         case .custom: return "Custom"
         }
     }
@@ -660,6 +662,9 @@ public final class AppState: ObservableObject {
     @Published public var anthropicDeepModel: String {
         didSet { UserDefaults.standard.set(anthropicDeepModel, forKey: "jarvis.anthropic.deep") }
     }
+    @Published public var openRouterModelID: String {
+        didSet { UserDefaults.standard.set(openRouterModelID, forKey: "jarvis.openRouter.modelID") }
+    }
     @Published public var customBaseURL: String {
         didSet { UserDefaults.standard.set(customBaseURL, forKey: "jarvis.custom.baseURL") }
     }
@@ -674,6 +679,7 @@ public final class AppState: ObservableObject {
     @Published public var hasOpenAIKey: Bool = false
     @Published public var hasAnthropicKey: Bool = false
     @Published public var hasCustomKey: Bool = false
+    @Published public var hasOpenRouterKey: Bool = false
     @Published public var hasJevKey: Bool = false
     @Published public var hasGeminiDecisionKey: Bool = false
     @Published public var hasGroqKey: Bool = false
@@ -738,6 +744,7 @@ public final class AppState: ObservableObject {
         self.openAIDeepModel = "gpt-6-luna"
         self.anthropicFastModel = "claude-haiku-5-5"
         self.anthropicDeepModel = "claude-haiku-5-5"
+        self.openRouterModelID = defaults.string(forKey: "jarvis.openRouter.modelID") ?? OpenRouterCatalog.defaultModel
         self.customBaseURL = defaults.string(forKey: "jarvis.custom.baseURL") ?? "https://openrouter.ai/api/v1"
         self.customModelID = defaults.string(forKey: "jarvis.custom.modelID") ?? "anthropic/claude-haiku-5-5"
         self.customCoordinateSpace = ModelCoordinateSpace(rawValue: defaults.string(forKey: "jarvis.custom.coordinateSpace") ?? "") ?? .auto
@@ -803,6 +810,7 @@ public final class AppState: ObservableObject {
         hasOpenAIKey = KeychainStore.exists(.openAI)
         hasAnthropicKey = KeychainStore.exists(.anthropic)
         hasCustomKey = KeychainStore.exists(.custom)
+        hasOpenRouterKey = KeychainStore.exists(.openRouter)
         hasJevKey = KeychainStore.exists(.jev)
         hasGeminiDecisionKey = KeychainStore.exists(.geminiDecision)
         hasGroqKey = KeychainStore.exists(.groq)

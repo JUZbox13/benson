@@ -140,6 +140,7 @@ private struct OnboardingPalette {
 private enum OnboardingProvider: String, CaseIterable, Identifiable {
     case anthropic = "Anthropic"
     case openAI = "OpenAI"
+    case openRouter = "OpenRouter"
     case local = "Local"
     var id: String { rawValue }
 }
@@ -270,6 +271,7 @@ private struct OnboardingRootView: View {
         let initialProv: OnboardingProvider = {
             switch appState.providerChoice {
             case .openAI: return .openAI
+            case .openRouter: return .openRouter
             case .custom: return .local
             case .anthropic, .auto: return .anthropic
             }
@@ -292,6 +294,7 @@ private struct OnboardingRootView: View {
         switch provider {
         case .anthropic: return appState.hasAnthropicKey
         case .openAI: return appState.hasOpenAIKey
+        case .openRouter: return appState.hasOpenRouterKey
         case .local:
             let modelOK = !localModelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let endpointOK = CustomOpenAIClient.resolvedEndpointURL(from: localHostInput).map(CustomOpenAIClient.isLocalEndpoint) ?? false
@@ -603,10 +606,7 @@ private struct OnboardingRootView: View {
                 }
                 .padding(.top, 20)
             } else {
-                let placeholder = provider == .anthropic ? "sk-ant-api03-..." : "sk-proj-..."
-                let modelHint = provider == .anthropic
-                    ? "Recommended. Benson is tuned for Claude Haiku 5.5."
-                    : "Uses GPT-6 Luna. Benson is tuned best for Claude Haiku 5.5."
+                let (placeholder, modelHint) = cloudKeyDetails
                 VStack(alignment: .leading, spacing: 8) {
                     Text("\(provider.rawValue) API key")
                         .font(.system(size: 12, weight: .medium))
@@ -688,6 +688,15 @@ private struct OnboardingRootView: View {
         }
     }
 
+    private var cloudKeyDetails: (String, String) {
+        switch provider {
+        case .anthropic: return ("sk-ant-api03-...", "Recommended. Benson is tuned for Claude Haiku 5.5.")
+        case .openAI: return ("sk-proj-...", "Uses GPT-6 Luna. Benson is tuned best for Claude Haiku 5.5.")
+        case .openRouter: return ("sk-or-v1-...", "Uses \(appState.openRouterModelID). Change models from the Benson menu.")
+        case .local: return ("", "")
+        }
+    }
+
     private func commitProviderAndContinue() {
         keyError = nil
         switch provider {
@@ -703,10 +712,10 @@ private struct OnboardingRootView: View {
                 appState.refreshKeychainStatus()
             }
             appState.providerChoice = .anthropic
-        case .openAI:
+        case .openAI, .openRouter:
             let trimmed = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                let status = KeychainStore.saveWithStatus(trimmed, for: .openAI)
+                let status = KeychainStore.saveWithStatus(trimmed, for: provider == .openRouter ? .openRouter : .openAI)
                 guard status == errSecSuccess else {
                     keyError = KeychainStore.describeError(status)
                     return
@@ -714,7 +723,7 @@ private struct OnboardingRootView: View {
                 apiKeyInput = ""
                 appState.refreshKeychainStatus()
             }
-            appState.providerChoice = .openAI
+            appState.providerChoice = provider == .openRouter ? .openRouter : .openAI
         case .local:
             let url = localHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
             let model = localModelInput.trimmingCharacters(in: .whitespacesAndNewlines)

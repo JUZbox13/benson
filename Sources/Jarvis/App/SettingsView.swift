@@ -12,12 +12,13 @@ public struct SettingsView: View {
     private let onQuit: (() -> Void)?
 
     private enum FocusField: Hashable {
-        case anthropicKey, openAIKey, customBaseURL, customModelID, customKey, jevKey, geminiDecisionKey, groqKey
+        case anthropicKey, openAIKey, openRouterKey, customBaseURL, customModelID, customKey, jevKey, geminiDecisionKey, groqKey
         case wakeWord, manualCommand, newBlockedApp, cdpPort
     }
 
     @FocusState private var focusedField: FocusField?
     @State private var openAIInput: String = ""
+    @State private var openRouterInput = ""
     @State private var anthropicInput: String = ""
     @State private var customKeyInput: String = ""
     @State private var jevKeyInput: String = ""
@@ -59,6 +60,7 @@ public struct SettingsView: View {
             hasAnthropicKey: appState.hasAnthropicKey,
             hasOpenAIKey: appState.hasOpenAIKey,
             hasCustomKey: appState.hasCustomKey,
+            hasOpenRouterKey: appState.hasOpenRouterKey,
             customBaseURL: appState.customBaseURL,
             customModelID: appState.customModelID,
             hasAccessibility: appState.permissions.accessibility,
@@ -115,6 +117,7 @@ public struct SettingsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .bensonSettingsPopoverClosed)) { _ in
             openAIInput = ""
+            openRouterInput = ""
             anthropicInput = ""
             customKeyInput = ""
             jevKeyInput = ""
@@ -373,7 +376,7 @@ public struct SettingsView: View {
         if appState.providerChoice == .openAI {
             return "On GPT-6 Luna, Lowest skips thinking (fastest), Low adds a little, and Max equals High."
         }
-        if appState.providerChoice == .custom {
+        if appState.providerChoice == .custom || appState.providerChoice == .openRouter {
             return "Lowest omits the reasoning setting. Low to High send it; Max sends High."
         }
         return "On Anthropic, Lowest and Low are the same (both use low). Medium is the first step up."
@@ -406,16 +409,21 @@ public struct SettingsView: View {
                 }
             } else {
                 Picker("Provider", selection: $appState.providerChoice) {
-                    Text("Anthropic (Recommended)").tag(LLMProviderChoice.anthropic)
+                    Text("Anthropic").tag(LLMProviderChoice.anthropic)
                     Text("OpenAI").tag(LLMProviderChoice.openAI)
+                    Text("OpenRouter").tag(LLMProviderChoice.openRouter)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .onChange(of: appState.providerChoice) { _, _ in
+                    keyStatusNote = ""
+                    openRouterInput = ""
                     dismissFocus()
                 }
 
-                if appState.providerChoice == .openAI {
+                if appState.providerChoice == .openRouter {
+                    openRouterSettings
+                } else if appState.providerChoice == .openAI {
                     HStack(spacing: 6) {
                         Text("Model")
                             .font(.caption)
@@ -520,6 +528,41 @@ public struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .help("How hard the model thinks before acting (also controllable by voice)")
+        }
+    }
+
+    private var openRouterSettings: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            keyRow(
+                label: "API key",
+                placeholder: "sk-or-v1-…",
+                field: .openRouterKey,
+                isSaved: appState.hasOpenRouterKey,
+                input: $openRouterInput,
+                onSave: {
+                    guard !openRouterInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                    let status = KeychainStore.saveWithStatus(openRouterInput, for: .openRouter)
+                    guard status == errSecSuccess else {
+                        keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
+                        return
+                    }
+                    openRouterInput = ""
+                    keyStatusNote = ""
+                    appState.refreshKeychainStatus()
+                    dismissFocus()
+                },
+                onClear: {
+                    let removed = KeychainStore.delete(.openRouter)
+                    keyStatusNote = removed ? "" : "Could not remove OpenRouter key."
+                    appState.refreshKeychainStatus()
+                    dismissFocus()
+                }
+            )
+            if !appState.hasOpenRouterKey, let url = URL(string: "https://openrouter.ai/settings/keys") {
+                Link("Get an OpenRouter key", destination: url).font(.caption)
+            }
+            Divider()
+            OpenRouterModelPicker(selection: $appState.openRouterModelID)
         }
     }
 
@@ -1072,7 +1115,6 @@ public struct SettingsView: View {
                     presetChip("Ollama", url: "http://localhost:11434/v1", model: "qwen3.5:9b")
                     presetChip("LM Studio", url: "http://localhost:1234/v1", model: "local-model")
                     presetChip("MLX", url: "http://localhost:8080/v1", model: "mlx-community/Qwen3.5-4B-4bit")
-                    presetChip("OpenRouter", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-haiku-5-5")
                     Spacer()
                     Button {
                         detectOllamaModels()
