@@ -1,0 +1,45 @@
+name: Fork release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/releases/fork-version.txt"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: v
+        run: echo "tag=$(tr -d '[:space:]' < .github/releases/fork-version.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Build Benson.app (arm64, ad-hoc signed)
+        env:
+          BENSON_SIGN_IDENTITY: "-"
+          BENSON_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.v.outputs.tag }}"
+          export BENSON_VERSION="${TAG#v}"
+          zsh ./scripts/build_app.sh
+
+      - name: Package and publish prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.v.outputs.tag }}"
+          ARCHIVE="Benson-${TAG}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/Benson.app "$ARCHIVE"
+          shasum -a 256 "$ARCHIVE" > SHA256SUMS.txt
+          gh release create "$TAG" "$ARCHIVE" SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "$TAG" --prerelease \
+            --notes "Adds Sign in with ChatGPT (plan usage) and Google Gemini (AI Studio key) as providers, plus OpenRouter."
